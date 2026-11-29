@@ -8162,6 +8162,180 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
         return null;
     }
 
+    // 快速判断是否为可打开的纯文本代码文件（排除二进制/媒体/备份/已移植侧挂文件，兼容任意自定义后缀）
+    private boolean isLikelyTextCodeFile(File f) {
+        if (f == null || !f.exists() || !f.isFile() || f.isHidden()) return false;
+        long len = f.length();
+        if (len <= 0 || len > 6L * 1024L * 1024L) return false;
+        String low = f.getName().toLowerCase();
+        if (low.endsWith(".bak") || low.startsWith("ik_cloned_skills.")) return false;
+        String[] binExts = {
+            ".sff", ".snd", ".act", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".pcx", ".webp",
+            ".wav", ".mp3", ".ogg", ".flac", ".mid", ".midi", ".xm", ".mod", ".it", ".s3m",
+            ".mp4", ".avi", ".mkv", ".webm", ".zip", ".rar", ".7z", ".tar", ".gz",
+            ".ttf", ".otf", ".fnt", ".exe", ".dll", ".so", ".jar", ".class", ".pdf",
+            ".psd", ".glb", ".gltf", ".obj", ".fbx", ".3ds", ".dae", ".stl", ".ply"
+        };
+        for (String ext : binExts) {
+            if (low.endsWith(ext)) return false;
+        }
+        try (FileInputStream fis = new FileInputStream(f)) {
+            byte[] probe = new byte[(int) Math.min(len, 1024L)];
+            int n = fis.read(probe);
+            if (n <= 0) return false;
+            // 允许 UTF-16 BOM 文本
+            if (n >= 2 && (((probe[0] & 0xFF) == 0xFF && (probe[1] & 0xFF) == 0xFE)
+                    || ((probe[0] & 0xFF) == 0xFE && (probe[1] & 0xFF) == 0xFF))) {
+                return true;
+            }
+            for (int i = 0; i < n; i++) {
+                if (probe[i] == 0) return false;
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    // 递归扫描角色根目录及所有子文件夹内全部可识别的文本代码文件（分散的 CNS/ST/ZSS/CMD/TXT/INC/自定义后缀与补充 AIR）
+    private void scanCharDirCodeFiles(File rootDir, int maxDepth, java.util.LinkedHashSet<File> outStateFiles, java.util.LinkedHashSet<File> outAirFiles) {
+        if (rootDir == null || !rootDir.exists() || !rootDir.isDirectory()) return;
+        java.util.ArrayDeque<File> dirQ = new java.util.ArrayDeque<>();
+        java.util.ArrayDeque<Integer> depQ = new java.util.ArrayDeque<>();
+        dirQ.add(rootDir);
+        depQ.add(0);
+        java.util.regex.Pattern sdCheck = java.util.regex.Pattern.compile("(?im)^\\s*\\[\\s*statedef\\s+-?\\d+");
+        java.util.regex.Pattern airCheck = java.util.regex.Pattern.compile("(?im)^\\s*\\[\\s*begin\\s+action\\s+-?\\d+");
+        while (!dirQ.isEmpty()) {
+            File d = dirQ.poll();
+            int dep = depQ.poll();
+            File[] list = d.listFiles();
+            if (list == null) continue;
+            Arrays.sort(list, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+            for (File f : list) {
+                if (f.isDirectory()) {
+                    if (!f.isHidden() && dep < maxDepth) {
+                        dirQ.add(f);
+                        depQ.add(dep + 1);
+                    }
+                    continue;
+                }
+                if (!isLikelyTextCodeFile(f)) continue;
+                String low = f.getName().toLowerCase();
+                if (low.endsWith(".def")) continue;
+                String txt = readTextAutoCharset(f);
+                if (txt.isEmpty()) continue;
+                if (outAirFiles != null && (low.endsWith(".air") || airCheck.matcher(txt).find())) {
+                    if (airCheck.matcher(txt).find()) outAirFiles.add(f);
+                }
+                if (outStateFiles != null && sdCheck.matcher(txt).find()) {
+                    outStateFiles.add(f);
+                }
+            }
+        }
+    }
+
+    // 增强版 AIR 解析器：兼容 \r\n、Clsn 冒号/中括号空格、省略偏移(g,i,,,t)、浮点偏移、4项简写帧行、并防止空重复 Action 覆盖完整动作
+    private void parseAirFileIntoMaps(File airFile, java.util.Map<Integer, List<AirFrameSpec>> airActionFrames, java.util.Map<Integer, String> airActionRawText) {
+        if (airFile == null || !airFile.exists() || !airFile.isFile()) return;
+        String airTxt = readTextAutoCharset(airFile).replace("\r\n", "\n").replace("\r", "\n");
+        if (airTxt.isEmpty()) return;
+        int curAct = -1;
+        StringBuilder curAirBlock = new StringBuilder();
+        List<AirFrameSpec> curActFrames = new ArrayList<>();
+        boolean curActHasCopy = false;
+        List<int[]> defClsn1 = new ArrayList<>(), defClsn2 = new ArrayList<>();
+        List<int[]> curClsn1 = null, curClsn2 = null;
+        int readingBoxMode = 0; // 1=defC1, 2=defC2, 3=curC1, 4=curC2
+        java.util.regex.Pattern actPat = java.util.regex.Pattern.compile("^\\[\\s*begin\\s+action\\s+(-?\\d+)");
+        java.util.regex.Pattern clsnIdxPat = java.util.regex.Pattern.compile("^clsn[12](?:default)?\\s*\\[\\s*\\d+\\s*\\]\\s*=\\s*(.+)$");
+
+        for (String raw : airTxt.split("\n", -1)) {
+            int ci = raw.indexOf(';');
+            String t = (ci >= 0 ? raw.substring(0, ci) : raw).trim();
+            String low = t.toLowerCase();
+            java.util.regex.Matcher actM = actPat.matcher(low);
+            if (actM.find()) {
+                if (curAct >= 0 && curAirBlock.length() > 0) {
+                    boolean hasContent = !curActFrames.isEmpty() || curActHasCopy;
+                    if (hasContent || !airActionRawText.containsKey(curAct)) {
+                        airActionRawText.put(curAct, curAirBlock.toString().trim());
+                        if (!curActFrames.isEmpty() || !airActionFrames.containsKey(curAct)) {
+                            airActionFrames.put(curAct, new ArrayList<>(curActFrames));
+                        }
+                    }
+                }
+                curAirBlock.setLength(0);
+                curAirBlock.append(raw).append("\n");
+                curActFrames.clear();
+                curActHasCopy = false;
+                defClsn1.clear(); defClsn2.clear(); curClsn1 = null; curClsn2 = null; readingBoxMode = 0;
+                try { curAct = Integer.parseInt(actM.group(1)); } catch (Exception e) { curAct = -1; }
+                continue;
+            }
+            if (curAct >= 0) curAirBlock.append(raw).append("\n");
+            if (t.isEmpty() || curAct < 0) continue;
+
+            if (low.matches("^copy\\s+action\\s+\\d+.*")) {
+                curActHasCopy = true;
+            } else if (low.matches("^clsn1default\\s*:.*")) {
+                defClsn1.clear(); readingBoxMode = 1;
+            } else if (low.matches("^clsn2default\\s*:.*")) {
+                defClsn2.clear(); readingBoxMode = 2;
+            } else if (low.matches("^clsn1\\s*:.*")) {
+                curClsn1 = new ArrayList<>(); readingBoxMode = 3;
+            } else if (low.matches("^clsn2\\s*:.*")) {
+                curClsn2 = new ArrayList<>(); readingBoxMode = 4;
+            } else if (low.startsWith("clsn") && t.contains("=")) {
+                java.util.regex.Matcher cm = clsnIdxPat.matcher(low);
+                if (cm.find()) {
+                    String[] bs = cm.group(1).split(",");
+                    if (bs.length >= 4) {
+                        try {
+                            int[] box = new int[]{
+                                (int) Math.round(Double.parseDouble(bs[0].trim())),
+                                (int) Math.round(Double.parseDouble(bs[1].trim())),
+                                (int) Math.round(Double.parseDouble(bs[2].trim())),
+                                (int) Math.round(Double.parseDouble(bs[3].trim()))
+                            };
+                            if (readingBoxMode == 1) defClsn1.add(box);
+                            else if (readingBoxMode == 2) defClsn2.add(box);
+                            else if (readingBoxMode == 3 && curClsn1 != null) curClsn1.add(box);
+                            else if (readingBoxMode == 4 && curClsn2 != null) curClsn2.add(box);
+                        } catch (Exception ignored) {}
+                    }
+                }
+            } else if (t.matches("^-?\\d+\\s*,\\s*-?\\d+\\s*,.*")) {
+                String[] ps = t.split(",", -1);
+                if (ps.length >= 4) {
+                    try {
+                        AirFrameSpec af = new AirFrameSpec();
+                        af.group = Integer.parseInt(ps[0].trim());
+                        af.item = Integer.parseInt(ps[1].trim());
+                        String oxT = ps[2].trim(), oyT = ps[3].trim();
+                        af.offX = oxT.isEmpty() ? 0 : (int) Math.round(Double.parseDouble(oxT));
+                        af.offY = oyT.isEmpty() ? 0 : (int) Math.round(Double.parseDouble(oyT));
+                        String tkT = (ps.length >= 5) ? ps[4].trim() : "1";
+                        af.ticks = tkT.isEmpty() ? 1 : (int) Math.round(Double.parseDouble(tkT));
+                        if (curClsn1 != null) af.clsn1.addAll(curClsn1); else af.clsn1.addAll(defClsn1);
+                        if (curClsn2 != null) af.clsn2.addAll(curClsn2); else af.clsn2.addAll(defClsn2);
+                        curActFrames.add(af);
+                    } catch (Exception ignored) {}
+                }
+                curClsn1 = null; curClsn2 = null; readingBoxMode = 0;
+            }
+        }
+        if (curAct >= 0 && curAirBlock.length() > 0) {
+            boolean hasContent = !curActFrames.isEmpty() || curActHasCopy;
+            if (hasContent || !airActionRawText.containsKey(curAct)) {
+                airActionRawText.put(curAct, curAirBlock.toString().trim());
+                if (!curActFrames.isEmpty() || !airActionFrames.containsKey(curAct)) {
+                    airActionFrames.put(curAct, new ArrayList<>(curActFrames));
+                }
+            }
+        }
+    }
+
     private String prettifyCmdSequence(String raw) {
         if (raw == null) return "";
         String[] parts = raw.split(",");
@@ -10414,11 +10588,28 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                     for (AirFrameSpec af : framesToPlay) {
                                         if (af.group >= 0 && af.item >= 0) uniqSff.put(af.group + "," + af.item, new int[]{af.group, af.item});
                                     }
+                                    java.util.regex.Pattern rawAirFramePat = java.util.regex.Pattern.compile("^\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,");
                                     for (int oa : animRemap.keySet()) {
                                         List<AirFrameSpec> subFs = airActionFrames.get(oa);
                                         if (subFs != null) {
                                             for (AirFrameSpec af : subFs) {
                                                 if (af.group >= 0 && af.item >= 0) uniqSff.put(af.group + "," + af.item, new int[]{af.group, af.item});
+                                            }
+                                        }
+                                        // 同步直扫 AIR 原文，确保省略偏移/浮点偏移等所有非负帧号 100% 收录，一帧不漏
+                                        String rawActTxt = airActionRawText.get(oa);
+                                        if (rawActTxt != null && !rawActTxt.isEmpty()) {
+                                            for (String rl : rawActTxt.replace("\r\n", "\n").split("\n")) {
+                                                int ci = rl.indexOf(';');
+                                                String cl = (ci >= 0 ? rl.substring(0, ci) : rl).trim();
+                                                java.util.regex.Matcher fm = rawAirFramePat.matcher(cl);
+                                                if (fm.find()) {
+                                                    try {
+                                                        int rg = Integer.parseInt(fm.group(1));
+                                                        int ri = Integer.parseInt(fm.group(2));
+                                                        if (rg >= 0 && ri >= 0) uniqSff.put(rg + "," + ri, new int[]{rg, ri});
+                                                    } catch (Exception ignored) {}
+                                                }
                                             }
                                         }
                                     }
@@ -10436,6 +10627,16 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                         UniversalSffDecoder srcSffDecoder = new UniversalSffDecoder(sffFileRef[0], tmpDir, srcActPath, srcDefPalNo);
                                         for (java.util.Map.Entry<String, int[]> en : uniqSff.entrySet()) {
                                             int og = en.getValue()[0], oi = en.getValue()[1];
+                                            // 统一全格式无损解码为真彩 PNG32（兼容 SFFv1 本体/独立PCX色表链、SFFv2.00/2.01 Raw/RLE8/RLE5/LZ5/PNG8/PNG24/PNG32）
+                                            byte[] pngBytes = srcSffDecoder.decodeFrameToPng(og, oi, useForcedAct);
+                                            if (pngBytes == null || pngBytes.length == 0) {
+                                                // 源 SFF 中本就不存在的空占位帧（如 9999,99）：改映射到安全空白号，绝不撞上目标角色已有贴图
+                                                if (occSff.contains(og + "," + oi)) {
+                                                    sffRemap.put(og + "," + oi, new int[]{-1, 0});
+                                                }
+                                                if (sffFrameLookup.containsKey(og + "," + oi)) sffFail++;
+                                                continue;
+                                            }
                                             int ng = og, ni = oi;
                                             if (occSff.contains(ng + "," + ni)) {
                                                 boolean found = false;
@@ -10451,45 +10652,55 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                             }
                                             occSff.add(ng + "," + ni);
                                             sffRemap.put(og + "," + oi, new int[]{ng, ni});
-                                            // 统一全格式无损解码为真彩 PNG32（兼容 SFFv1 本体/独立PCX色表链、SFFv2.00/2.01 Raw/RLE8/RLE5/LZ5/PNG8/PNG24/PNG32）
-                                            byte[] pngBytes = srcSffDecoder.decodeFrameToPng(og, oi, useForcedAct);
-                                            if (pngBytes != null && pngBytes.length > 0) {
-                                                File tmpPng = new File(tmpDir, "f_" + og + "_" + oi + ".png");
-                                                GoEngineBridge.SffFrame srcMeta = sffFrameLookup.get(og + "," + oi);
-                                                short ax = (srcMeta != null) ? (short) srcMeta.x : 0;
-                                                short ay = (srcMeta != null) ? (short) srcMeta.y : 0;
-                                                boolean wroteScaled = false;
-                                                if (scaleActive) {
-                                                    try {
-                                                        Bitmap origBmp = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.length);
-                                                        if (origBmp != null && origBmp.getWidth() > 0 && origBmp.getHeight() > 0) {
-                                                            int nw = Math.max(1, Math.round(origBmp.getWidth() * fScaleX));
-                                                            int nh = Math.max(1, Math.round(origBmp.getHeight() * fScaleY));
-                                                            // 关闭双线性滤波（false = 最近邻采样），彻底保持像素画锐利不模糊！
-                                                            Bitmap scaledBmp = Bitmap.createScaledBitmap(origBmp, nw, nh, false);
-                                                            try (FileOutputStream fos = new FileOutputStream(tmpPng)) {
-                                                                scaledBmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
-                                                            }
-                                                            ax = (short) Math.round(ax * fScaleX);
-                                                            ay = (short) Math.round(ay * fScaleY);
-                                                            if (scaledBmp != origBmp) scaledBmp.recycle();
-                                                            origBmp.recycle();
-                                                            wroteScaled = true;
+
+                                            File tmpPng = new File(tmpDir, "f_" + og + "_" + oi + ".png");
+                                            GoEngineBridge.SffFrame srcMeta = sffFrameLookup.get(og + "," + oi);
+                                            short ax = (srcMeta != null) ? (short) srcMeta.x : 0;
+                                            short ay = (srcMeta != null) ? (short) srcMeta.y : 0;
+                                            boolean wroteScaled = false;
+                                            if (scaleActive) {
+                                                try {
+                                                    Bitmap origBmp = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.length);
+                                                    if (origBmp != null && origBmp.getWidth() > 0 && origBmp.getHeight() > 0) {
+                                                        int nw = Math.max(1, Math.round(origBmp.getWidth() * fScaleX));
+                                                        int nh = Math.max(1, Math.round(origBmp.getHeight() * fScaleY));
+                                                        // 关闭双线性滤波（false = 最近邻采样），彻底保持像素画锐利不模糊！
+                                                        Bitmap scaledBmp = Bitmap.createScaledBitmap(origBmp, nw, nh, false);
+                                                        try (FileOutputStream fos = new FileOutputStream(tmpPng)) {
+                                                            scaledBmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
                                                         }
-                                                    } catch (Exception ignored) {}
-                                                }
-                                                if (!wroteScaled) {
-                                                    try (FileOutputStream fos = new FileOutputStream(tmpPng)) { fos.write(pngBytes); }
-                                                }
-                                                if (Api.addSffFrame(tSff.getAbsolutePath(), ng, ni, ax, ay, tmpPng.getAbsolutePath())) sffOk++;
-                                                else sffFail++;
-                                                tmpPng.delete();
-                                            } else {
-                                                sffFail++;
+                                                        ax = (short) Math.round(ax * fScaleX);
+                                                        ay = (short) Math.round(ay * fScaleY);
+                                                        if (scaledBmp != origBmp) scaledBmp.recycle();
+                                                        origBmp.recycle();
+                                                        wroteScaled = true;
+                                                    }
+                                                } catch (Exception ignored) {}
                                             }
+                                            if (!wroteScaled) {
+                                                try (FileOutputStream fos = new FileOutputStream(tmpPng)) { fos.write(pngBytes); }
+                                            }
+                                            boolean added = Api.addSffFrame(tSff.getAbsolutePath(), ng, ni, ax, ay, tmpPng.getAbsolutePath());
+                                            if (!added) {
+                                                // 若首次注入因隐式号段冲突失败，自动分配全新空闲组号重试一次并同步更新 sffRemap
+                                                int retryG = Math.max(maxG + 1, 7000);
+                                                int retryI = 0;
+                                                while (occSff.contains(retryG + "," + retryI)) retryI++;
+                                                maxG = retryG;
+                                                occSff.add(retryG + "," + retryI);
+                                                if (Api.addSffFrame(tSff.getAbsolutePath(), retryG, retryI, ax, ay, tmpPng.getAbsolutePath())) {
+                                                    sffRemap.put(og + "," + oi, new int[]{retryG, retryI});
+                                                    if (ng == og && ni == oi) sffRemapped++;
+                                                    added = true;
+                                                }
+                                            }
+                                            if (added) sffOk++;
+                                            else sffFail++;
+                                            tmpPng.delete();
                                         }
                                         if (sffOk > 0) ensureCrispPngSpriteFilter();
                                     }
+
                                 }
 
                                 // ② SND 绑定音效提取注入 + 冲突自动改号（同时兼容 CNS 与 ZSS 语法，跳过 F 公共音效）
@@ -10739,6 +10950,10 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
 
                                     // 同步改写所有捆绑父子状态间的交叉调用号、StateNo±N 相对跳转、区间触发器以及触发器中的 StateNo/Anim 引用
                                     String cnsBodyStr = rewriteSkillCrossStateRefs(cnsOut.toString().trim(), bsIsZss, stateRemap, animRemap, bs.stateNo);
+                                    // 必须在注入 IK_HelperAutoDestroy / IK_AntiSoftlockReturn 兜底块【之前】检测原状态自身是否含 DestroySelf 或退出路径，彻底根治误插 AutoReturnIdle 导致技能没放完就被打断的 Bug！
+                                    String origCodeNoCmt = bsIsZss ? bsRaw.replaceAll("#[^\\n]*", "") : bsRaw.replaceAll(";[^\\n]*", "");
+                                    boolean bsOrigHasDestroy = java.util.regex.Pattern.compile("(?i)(?:type\\s*=\\s*destroyself\\b|destroyself\\s*\\{)").matcher(origCodeNoCmt).find();
+                                    boolean bsOrigHasStateExit = java.util.regex.Pattern.compile("(?i)(?:type\\s*=\\s*(?:changestate|selfstate)\\b|(?:changestate|selfstate)\\s*\\{)").matcher(origCodeNoCmt).find();
 
                                     // 全面防卡死 + 根治残影/分身/滞留飞刀/偏色保护（已捆绑的父子状态完整保留）
                                     if (!bsIsZss) {
@@ -10858,9 +11073,9 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                     }
 
 
-                                    boolean bsHasDestroy = cnsBodyStr.toLowerCase().contains("destroyself");
+                                    boolean bsHasDestroy = bsOrigHasDestroy;
                                     boolean bsIsAir = "A".equalsIgnoreCase(bs.type)
-                                            || java.util.regex.Pattern.compile("(?im)^\\s*type\\s*=\\s*A\\b").matcher(cnsBodyStr).find();
+                                            || java.util.regex.Pattern.compile("(?im)^\\s*type\\s*=\\s*A\\b").matcher(origCodeNoCmt).find();
                                     if (bs.stateNo == entryStateItem.stateNo) {
                                         entryIsAirOrHelper = bsIsAir || bsHasDestroy;
                                         if (recoveryFrames > 0 && !bsIsZss) {
@@ -10878,8 +11093,8 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                             }
                                             cnsBodyStr = recovSb.toString().trim();
                                         }
-                                        // 仅当入口状态本身没有任何 ChangeState/SelfState 退出路径（或未勾父技能直接触发的 Helper）时才追加兜底，绝不强插 Time>=90 斩断正常多段技能！
-                                        boolean hasAnyStateExit = java.util.regex.Pattern.compile("(?i)(?:type\\s*=\\s*(?:changestate|selfstate)|(?:changestate|selfstate)\\s*\\{)").matcher(cnsBodyStr).find();
+                                        // 仅当原入口状态本身没有任何 ChangeState/SelfState 退出路径（或未勾父技能直接触发的纯 Helper）时才追加兜底，绝不误斩正常多段/循环/ChangeAnim 技能！
+                                        boolean hasAnyStateExit = bsOrigHasStateExit;
                                         if ((bsHasDestroy && !hasBundledParent) || (!bsHasDestroy && !hasAnyStateExit)) {
                                             if (bsIsZss) {
                                                 cnsBodyStr += "\n# [IK防卡死兜底] 仅在动画结束时回站立\nif !isHelper && animTime = 0 {\n\tchangeState{value: ifelse(pos y < 0, 50, 0); ctrl: 1}\n}";
@@ -11046,42 +11261,48 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                         if (airRaw.isEmpty()) continue;
                                         StringBuilder rewrittenAir = new StringBuilder();
                                         String lastSpriteFrameForRecov = null;
-                                        java.util.regex.Pattern clsnLinePat = java.util.regex.Pattern.compile("(?i)^(\\s*clsn[12](?:default)?\\[\\d+\\]\\s*=\\s*)(-?\\d+)(\\s*,\\s*)(-?\\d+)(\\s*,\\s*)(-?\\d+)(\\s*,\\s*)(-?\\d+)(.*)$");
+                                        java.util.regex.Pattern clsnLinePat = java.util.regex.Pattern.compile("(?i)^(\\s*clsn[12](?:default)?\\s*\\[\\s*\\d+\\s*\\]\\s*=\\s*)(-?\\d+(?:\\.\\d+)?)(\\s*,\\s*)(-?\\d+(?:\\.\\d+)?)(\\s*,\\s*)(-?\\d+(?:\\.\\d+)?)(\\s*,\\s*)(-?\\d+(?:\\.\\d+)?)(.*)$");
                                         for (String line : airRaw.split("\n", -1)) {
-                                            String trimmed = line.trim();
-                                            if (trimmed.toLowerCase().matches("^\\[\\s*begin\\s+action\\b.*")) {
-                                                line = "[Begin Action " + na + "]";
-                                            } else if (trimmed.toLowerCase().matches("^copy\\s+action\\s+\\d+.*")) {
-                                                java.util.regex.Matcher cpm = airCopyRepPat.matcher(line);
+                                            int lci = line.indexOf(';');
+                                            String codePart = (lci >= 0 ? line.substring(0, lci) : line);
+                                            String cmtPart = (lci >= 0 ? line.substring(lci) : "");
+                                            String trimmed = codePart.trim();
+                                            String lowTrim = trimmed.toLowerCase();
+                                            if (lowTrim.matches("^\\[\\s*begin\\s+action\\b.*")) {
+                                                line = "[Begin Action " + na + "]" + (cmtPart.isEmpty() ? "" : " " + cmtPart);
+                                            } else if (lowTrim.matches("^copy\\s+action\\s+\\d+.*")) {
+                                                java.util.regex.Matcher cpm = airCopyRepPat.matcher(codePart);
                                                 if (cpm.find()) {
                                                     try {
                                                         Integer mappedCopy = animRemap.get(Integer.parseInt(cpm.group(2)));
-                                                        if (mappedCopy != null) line = cpm.group(1) + mappedCopy + cpm.group(3);
+                                                        if (mappedCopy != null) line = cpm.group(1) + mappedCopy + cpm.group(3) + cmtPart;
                                                     } catch (Exception ignored) {}
                                                 }
-                                            } else if (scaleActive && trimmed.toLowerCase().startsWith("clsn")) {
-                                                java.util.regex.Matcher cm = clsnLinePat.matcher(line);
+                                            } else if (scaleActive && lowTrim.startsWith("clsn")) {
+                                                java.util.regex.Matcher cm = clsnLinePat.matcher(codePart);
                                                 if (cm.find()) {
                                                     try {
-                                                        int x1 = Math.round(Integer.parseInt(cm.group(2)) * fScaleX);
-                                                        int y1 = Math.round(Integer.parseInt(cm.group(4)) * fScaleY);
-                                                        int x2 = Math.round(Integer.parseInt(cm.group(6)) * fScaleX);
-                                                        int y2 = Math.round(Integer.parseInt(cm.group(8)) * fScaleY);
-                                                        line = cm.group(1) + x1 + cm.group(3) + y1 + cm.group(5) + x2 + cm.group(7) + y2 + cm.group(9);
+                                                        int x1 = (int) Math.round(Double.parseDouble(cm.group(2)) * fScaleX);
+                                                        int y1 = (int) Math.round(Double.parseDouble(cm.group(4)) * fScaleY);
+                                                        int x2 = (int) Math.round(Double.parseDouble(cm.group(6)) * fScaleX);
+                                                        int y2 = (int) Math.round(Double.parseDouble(cm.group(8)) * fScaleY);
+                                                        line = cm.group(1) + x1 + cm.group(3) + y1 + cm.group(5) + x2 + cm.group(7) + y2 + cm.group(9) + cmtPart;
                                                     } catch (Exception ignored) {}
                                                 }
                                             } else if (trimmed.matches("^-?\\d+\\s*,\\s*-?\\d+\\s*,.*")) {
                                                 String[] ps = trimmed.split(",", 6);
-                                                if (ps.length >= 5) {
+                                                if (ps.length >= 4) {
                                                     String gStr = ps[0].trim(), iStr = ps[1].trim();
                                                     int[] mapped = sffRemap.get(gStr + "," + iStr);
                                                     if (mapped != null) { gStr = String.valueOf(mapped[0]); iStr = String.valueOf(mapped[1]); }
-                                                    String oxStr = ps[2].trim(), oyStr = ps[3].trim();
+                                                    String oxStr = ps[2].trim().isEmpty() ? "0" : ps[2].trim();
+                                                    String oyStr = ps[3].trim().isEmpty() ? "0" : ps[3].trim();
                                                     if (scaleActive) {
-                                                        try { oxStr = String.valueOf(Math.round(Integer.parseInt(oxStr) * fScaleX)); } catch (Exception ignored) {}
-                                                        try { oyStr = String.valueOf(Math.round(Integer.parseInt(oyStr) * fScaleY)); } catch (Exception ignored) {}
+                                                        try { oxStr = String.valueOf((int) Math.round(Double.parseDouble(oxStr) * fScaleX)); } catch (Exception ignored) {}
+                                                        try { oyStr = String.valueOf((int) Math.round(Double.parseDouble(oyStr) * fScaleY)); } catch (Exception ignored) {}
                                                     }
-                                                    line = gStr + ", " + iStr + ", " + oxStr + ", " + oyStr + ", " + ps[4].trim() + (ps.length > 5 ? "," + ps[5] : "");
+                                                    String tkStr = (ps.length >= 5 && !ps[4].trim().isEmpty()) ? ps[4].trim() : "1";
+                                                    line = gStr + ", " + iStr + ", " + oxStr + ", " + oyStr + ", " + tkStr + (ps.length > 5 ? "," + ps[5] : "") + (cmtPart.isEmpty() ? "" : " " + cmtPart);
                                                     if (!gStr.equals("-1")) lastSpriteFrameForRecov = gStr + ", " + iStr + ", " + oxStr + ", " + oyStr;
                                                 }
                                             }
@@ -11097,9 +11318,11 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                     }
 
                                     if (airWrittenCnt > 0) {
+                                        ensureFileUtf8IfNeeded(tAir);
                                         File airBak = new File(tAir.getAbsolutePath() + ".bak");
                                         if (!airBak.exists()) copyFileToSandbox(tAir, airBak);
                                         String wrappedAir = "\n; [IK_CLONE_BEGIN:" + activeSkillKey + "]" + allAirAppend.toString() + "; [IK_CLONE_END:" + activeSkillKey + "]\n";
+
                                         if (doOverwrite) {
                                             String cleanedAir = stripClonedSkillBlocks(readTextAutoCharset(tAir), activeSkillKey, existOldCmd);
                                             try (FileOutputStream fos = new FileOutputStream(tAir, false)) { fos.write((cleanedAir + wrappedAir).getBytes("UTF-8")); }
@@ -11599,20 +11822,32 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                 airFileRef[0] = resolveCharSubFile(baseDir, defFilesMap.get("anim"));
                 cmdFileRef[0] = resolveCharSubFile(baseDir, defFilesMap.get("cmd"));
 
-                java.util.LinkedHashSet<File> stSet = new java.util.LinkedHashSet<>();
+                // 先递归扫描角色根目录及全部子文件夹内所有可识别的文本代码文件（分散的 CNS/ST/ZSS/TXT/INC/自定义后缀与补充 AIR）
+                java.util.LinkedHashSet<File> dirExtraStateFiles = new java.util.LinkedHashSet<>();
+                java.util.LinkedHashSet<File> dirExtraAirFiles = new java.util.LinkedHashSet<>();
+                scanCharDirCodeFiles(baseDir, 6, dirExtraStateFiles, dirExtraAirFiles);
+
+                // 按“先补充分散文件、后当前 .def 显式声明文件”的顺序挂载，确保 100% 识别分散代码且 .def 主文件同名状态优先级最高
+                java.util.LinkedHashSet<File> defDeclaredSt = new java.util.LinkedHashSet<>();
                 if (defFilesMap.containsKey("stcommon")) {
                     File stc = resolveCharSubFile(baseDir, defFilesMap.get("stcommon"));
-                    if (stc != null && stc.exists()) stSet.add(stc);
+                    if (stc != null && stc.exists()) defDeclaredSt.add(stc);
                 }
-                if (cnsFileRef[0] != null) stSet.add(cnsFileRef[0]);
+                if (cnsFileRef[0] != null) defDeclaredSt.add(cnsFileRef[0]);
                 for (java.util.Map.Entry<String, String> en : defFilesMap.entrySet()) {
                     String k = en.getKey();
                     if (k.equals("st") || k.matches("^st\\d+$") || k.equals("cns")) {
                         File sf = resolveCharSubFile(baseDir, en.getValue());
-                        if (sf != null) stSet.add(sf);
+                        if (sf != null) defDeclaredSt.add(sf);
                     }
                 }
-                if (cmdFileRef[0] != null) stSet.add(cmdFileRef[0]);
+                if (cmdFileRef[0] != null) defDeclaredSt.add(cmdFileRef[0]);
+
+                java.util.LinkedHashSet<File> stSet = new java.util.LinkedHashSet<>();
+                for (File ef : dirExtraStateFiles) {
+                    if (!defDeclaredSt.contains(ef)) stSet.add(ef);
+                }
+                stSet.addAll(defDeclaredSt);
                 allStateFiles.addAll(stSet);
 
                 // 优先查 .def movelist* -> 再查同目录出招表文件
@@ -11725,70 +11960,13 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                     } catch (Throwable ignored) {}
                 }
 
-                // 解析 AIR 完整动作块 + Clsn1/Clsn2/Default 判定框
+                // 解析 AIR 完整动作块 + Clsn1/Clsn2/Default 判定框（先载入子目录补充 AIR，最后载入主 .def 指定的 AIR 保证最高优先级）
+                for (File extraAir : dirExtraAirFiles) {
+                    if (airFileRef[0] != null && extraAir.equals(airFileRef[0])) continue;
+                    parseAirFileIntoMaps(extraAir, airActionFrames, airActionRawText);
+                }
                 if (airFileRef[0] != null) {
-                    String airTxt = readTextAutoCharset(airFileRef[0]);
-                    int curAct = -1;
-                    StringBuilder curAirBlock = new StringBuilder();
-                    List<int[]> defClsn1 = new ArrayList<>(), defClsn2 = new ArrayList<>();
-                    List<int[]> curClsn1 = null, curClsn2 = null;
-                    int readingBoxMode = 0; // 1=defC1, 2=defC2, 3=curC1, 4=curC2
-                    for (String raw : airTxt.split("\n")) {
-                        int ci = raw.indexOf(';');
-                        String t = (ci >= 0 ? raw.substring(0, ci) : raw).trim();
-                        String low = t.toLowerCase();
-                        java.util.regex.Matcher actM = java.util.regex.Pattern.compile("^\\[\\s*begin\\s+action\\s+(-?\\d+)").matcher(low);
-                        if (actM.find()) {
-                            if (curAct >= 0 && curAirBlock.length() > 0) airActionRawText.put(curAct, curAirBlock.toString().trim());
-                            curAirBlock.setLength(0);
-                            curAirBlock.append(raw).append("\n");
-                            defClsn1.clear(); defClsn2.clear(); curClsn1 = null; curClsn2 = null; readingBoxMode = 0;
-                            try { curAct = Integer.parseInt(actM.group(1)); } catch (Exception e) { curAct = -1; }
-                            continue;
-                        }
-                        if (curAct >= 0) curAirBlock.append(raw).append("\n");
-                        if (t.isEmpty() || curAct < 0) continue;
-
-                        if (low.startsWith("clsn1default:")) { defClsn1.clear(); readingBoxMode = 1; }
-                        else if (low.startsWith("clsn2default:")) { defClsn2.clear(); readingBoxMode = 2; }
-                        else if (low.startsWith("clsn1:")) { curClsn1 = new ArrayList<>(); readingBoxMode = 3; }
-                        else if (low.startsWith("clsn2:")) { curClsn2 = new ArrayList<>(); readingBoxMode = 4; }
-                        else if ((low.startsWith("clsn1[") || low.startsWith("clsn2[")) && t.contains("=")) {
-                            String rhs = t.substring(t.indexOf('=') + 1).trim();
-                            String[] bs = rhs.split(",");
-                            if (bs.length >= 4) {
-                                try {
-                                    int[] box = new int[]{
-                                        Integer.parseInt(bs[0].trim()), Integer.parseInt(bs[1].trim()),
-                                        Integer.parseInt(bs[2].trim()), Integer.parseInt(bs[3].trim())
-                                    };
-                                    if (readingBoxMode == 1) defClsn1.add(box);
-                                    else if (readingBoxMode == 2) defClsn2.add(box);
-                                    else if (readingBoxMode == 3 && curClsn1 != null) curClsn1.add(box);
-                                    else if (readingBoxMode == 4 && curClsn2 != null) curClsn2.add(box);
-                                } catch (Exception ignored) {}
-                            }
-                        } else if (t.matches("^-?\\d+\\s*,\\s*-?\\d+\\s*,.*")) {
-                            String[] ps = t.split(",");
-                            if (ps.length >= 5) {
-                                try {
-                                    AirFrameSpec af = new AirFrameSpec();
-                                    af.group = Integer.parseInt(ps[0].trim());
-                                    af.item = Integer.parseInt(ps[1].trim());
-                                    af.offX = Integer.parseInt(ps[2].trim());
-                                    af.offY = Integer.parseInt(ps[3].trim());
-                                    af.ticks = Integer.parseInt(ps[4].trim());
-                                    if (curClsn1 != null) af.clsn1.addAll(curClsn1); else af.clsn1.addAll(defClsn1);
-                                    if (curClsn2 != null) af.clsn2.addAll(curClsn2); else af.clsn2.addAll(defClsn2);
-                                    List<AirFrameSpec> fl = airActionFrames.get(curAct);
-                                    if (fl == null) { fl = new ArrayList<>(); airActionFrames.put(curAct, fl); }
-                                    fl.add(af);
-                                } catch (Exception ignored) {}
-                            }
-                            curClsn1 = null; curClsn2 = null; readingBoxMode = 0;
-                        }
-                    }
-                    if (curAct >= 0 && curAirBlock.length() > 0) airActionRawText.put(curAct, curAirBlock.toString().trim());
+                    parseAirFileIntoMaps(airFileRef[0], airActionFrames, airActionRawText);
                 }
 
                  // 额外扫描 ZSS 文件（如 command.zss）中的 [StateDef -1] 出招映射：command = "..." -> changeState{value: N}
@@ -11966,6 +12144,13 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                             continue;
                         }
                         if (curSt != null) {
+                            if (low.startsWith("[") && !isCnsStateHeader(low) && !isCnsStatedefHeader(low)) {
+                                curSt.codePreview = curCode.toString().trim();
+                                stateItems.add(curSt);
+                                curSt = null;
+                                curCtrlType = ""; curHit = null;
+                                continue;
+                            }
                             curCode.append(raw).append("\n");
                             if (isCnsStateHeader(low)) {
                                 curCtrlType = ""; curHit = null;
