@@ -8106,12 +8106,57 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
         if (clean.isEmpty()) return null;
         File direct = new File(baseDir, clean);
         if (direct.exists() && direct.isFile()) return direct;
-        // Linux 大小写不敏感容错匹配
-        File[] list = baseDir.listFiles();
-        if (list != null) {
-            String targetName = new File(clean).getName();
+        // 1) Android/Linux 逐级目录大小写不敏感匹配（兼容 st1 = CNS/Specials.cns 等子目录写法）
+        File cur = baseDir;
+        String[] segs = clean.split("/");
+        for (String seg : segs) {
+            if (seg == null || seg.isEmpty() || ".".equals(seg)) continue;
+            if ("..".equals(seg)) {
+                cur = cur.getParentFile();
+                if (cur == null) break;
+                continue;
+            }
+            File exact = new File(cur, seg);
+            if (exact.exists()) {
+                cur = exact;
+                continue;
+            }
+            File[] children = cur.listFiles();
+            File matched = null;
+            if (children != null) {
+                for (File c : children) {
+                    if (c.getName().equalsIgnoreCase(seg)) {
+                        matched = c;
+                        break;
+                    }
+                }
+            }
+            if (matched == null) { cur = null; break; }
+            cur = matched;
+        }
+        if (cur != null && cur.exists() && cur.isFile()) return cur;
+        // 2) 根目录与最多 3 层子目录同名文件兜底查找
+        String targetName = new File(clean).getName();
+        return findFileIgnoreCaseBFS(baseDir, targetName, 3);
+    }
+
+    private File findFileIgnoreCaseBFS(File rootDir, String targetName, int maxDepth) {
+        if (rootDir == null || targetName == null || targetName.isEmpty()) return null;
+        java.util.ArrayDeque<File> dirQ = new java.util.ArrayDeque<>();
+        java.util.ArrayDeque<Integer> depQ = new java.util.ArrayDeque<>();
+        dirQ.add(rootDir);
+        depQ.add(0);
+        while (!dirQ.isEmpty()) {
+            File d = dirQ.poll();
+            int dep = depQ.poll();
+            File[] list = d.listFiles();
+            if (list == null) continue;
             for (File f : list) {
                 if (f.isFile() && f.getName().equalsIgnoreCase(targetName)) return f;
+                if (f.isDirectory() && dep < maxDepth) {
+                    dirQ.add(f);
+                    depQ.add(dep + 1);
+                }
             }
         }
         return null;
@@ -8225,6 +8270,52 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
         return low != null && low.matches("^\\[\\s*statedef\\b.*");
     }
 
+    // 区分真正不能跨角色搬运的标准公共基础状态，保留 101..199 等自定义派生状态（如 Astolfo 180->181/182/183->1880）
+    private static boolean isStandardCommonStateNo(int n) {
+        if (n < 0) return true;
+        if (n >= 5000 && n <= 5999) return true;
+        return n == 0 || n == 10 || n == 11 || n == 12 || n == 20 || n == 21
+                || n == 40 || n == 45 || n == 47 || n == 50 || n == 51 || n == 52
+                || n == 100 || n == 105 || n == 106 || n == 120 || n == 130
+                || n == 131 || n == 132 || n == 140
+                || (n >= 150 && n <= 155);
+    }
+
+    // 按 [Statedef] / [State] 拆分成独立块，彻底兼容“参数写在 type = ... 之前”的任意 CNS 写法
+    private static java.util.ArrayList<String> splitCnsBlocks(String code) {
+        java.util.ArrayList<String> blocks = new java.util.ArrayList<>();
+        if (code == null || code.isEmpty()) return blocks;
+        StringBuilder cur = new StringBuilder();
+        for (String line : code.replace("\r\n", "\n").replace("\r", "\n").split("\n", -1)) {
+            int ci = line.indexOf(';');
+            String low = (ci >= 0 ? line.substring(0, ci) : line).trim().toLowerCase();
+            if ((isCnsStateHeader(low) || isCnsStatedefHeader(low)) && cur.length() > 0) {
+                blocks.add(cur.toString());
+                cur.setLength(0);
+            }
+            cur.append(line).append("\n");
+        }
+        if (cur.length() > 0) blocks.add(cur.toString());
+        return blocks;
+    }
+
+    // 提取单个 [State] 块的控制器类型（忽略 [Statedef] 里的 type = S/C/A/L/U），与参数顺序无关
+    private static String detectCnsBlockType(String blk) {
+        if (blk == null || blk.isEmpty()) return "";
+        boolean isDef = false;
+        for (String line : blk.split("\n", -1)) {
+            int ci = line.indexOf(';');
+            String low = (ci >= 0 ? line.substring(0, ci) : line).trim().toLowerCase();
+            if (low.isEmpty()) continue;
+            if (isCnsStatedefHeader(low)) { isDef = true; continue; }
+            if (isCnsStateHeader(low)) { isDef = false; continue; }
+            if (!isDef && low.matches("^type\\s*=\\s*[a-z0-9_]+$")) {
+                return low.substring(low.indexOf('=') + 1).trim();
+            }
+        }
+        return "";
+    }
+
     // 单趟安全替换整数映射，彻底避免 3500->3502 再 3502->7500 的串联污染
     private static String replaceIntTokensWithMap(String text, java.util.Map<Integer, Integer> map, boolean allowSPrefix) {
         if (text == null || text.isEmpty() || map == null || map.isEmpty()) return text;
@@ -8270,7 +8361,81 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
         return sb.toString();
     }
 
-    // 静态分析单个状态调用的所有子状态号（兼容 Win/1.0/1.1 CNS 与 Ikemen GO ZSS，支持 ifelse/cond 及 StateNo±N 相对跳转）
+    // 安全改写区间触发器（如 StateNo = [750, 751] / Root, StateNo != [750, 755] / Anim = [750, 752]）：
+    // 若改号后仍保持连续平移则直接输出新区间；若发生分裂/倒挂（如 [3502, 751]），自动展开成合法的 || / && 组合，彻底杜绝死区间导致 Helper 自毁或条件永假！
+    private static String rewriteRangeTriggers(String s, String fieldRegex, java.util.Map<Integer, Integer> map) {
+        if (s == null || s.isEmpty() || map == null || map.isEmpty()) return s;
+        java.util.regex.Pattern rangePat = java.util.regex.Pattern.compile(
+                "(?i)((?:\\b(?:root|parent|p2|enemy(?:near)?(?:\\([^)]*\\))?|partner|target(?:\\([^)]*\\))?|helper(?:\\([^)]*\\))?|playerid\\([^)]*\\))\\s*,\\s*)*\\b(?:" + fieldRegex + "))\\s*(=|!=)\\s*([\\[\\(])\\s*(\\d+)\\s*,\\s*(\\d+)\\s*([\\]\\)])");
+        java.util.regex.Matcher m = rangePat.matcher(s);
+        StringBuffer sb = new StringBuffer();
+        while (m.find()) {
+            String lhs = m.group(1);
+            String op = m.group(2);
+            String lb = m.group(3);
+            String rb = m.group(6);
+            try {
+                int lo = Integer.parseInt(m.group(4));
+                int hi = Integer.parseInt(m.group(5));
+                if (lo > hi) {
+                    m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(m.group(0)));
+                    continue;
+                }
+                int effLo = "(".equals(lb) ? lo + 1 : lo;
+                int effHi = ")".equals(rb) ? hi - 1 : hi;
+                java.util.ArrayList<Integer> mappedVals = new java.util.ArrayList<>();
+                boolean anyRemapped = false;
+                for (java.util.Map.Entry<Integer, Integer> en : map.entrySet()) {
+                    int k = en.getKey();
+                    if (k >= effLo && k <= effHi) {
+                        mappedVals.add(en.getValue());
+                        if (en.getValue() != k) anyRemapped = true;
+                    }
+                }
+                if (!anyRemapped) {
+                    m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(m.group(0)));
+                    continue;
+                }
+                Integer mLo = map.get(lo);
+                Integer mHi = map.get(hi);
+                if (mLo != null && mHi != null && (mHi - mLo) == (hi - lo)) {
+                    boolean allMatchShift = true;
+                    int delta = mLo - lo;
+                    for (java.util.Map.Entry<Integer, Integer> en : map.entrySet()) {
+                        int k = en.getKey();
+                        if (k >= effLo && k <= effHi && en.getValue() != k + delta) {
+                            allMatchShift = false;
+                            break;
+                        }
+                    }
+                    if (allMatchShift) {
+                        m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(lhs + " " + op + " " + lb + mLo + ", " + mHi + rb));
+                        continue;
+                    }
+                }
+                // 非连续或倒挂映射：展开为精确枚举条件
+                java.util.Collections.sort(mappedVals);
+                java.util.LinkedHashSet<Integer> uniq = new java.util.LinkedHashSet<>(mappedVals);
+                if (!uniq.isEmpty()) {
+                    String joiner = "=".equals(op) ? " || " : " && ";
+                    StringBuilder exp = new StringBuilder("(");
+                    int idx = 0;
+                    for (int v : uniq) {
+                        if (idx++ > 0) exp.append(joiner);
+                        exp.append(lhs).append(" ").append(op).append(" ").append(v);
+                    }
+                    exp.append(")");
+                    m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(exp.toString()));
+                    continue;
+                }
+            } catch (Exception ignored) {}
+            m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(m.group(0)));
+        }
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
+    // 静态分析单个状态调用的所有子状态号（兼容 Win/1.0/1.1 CNS 与 Ikemen GO ZSS、任意参数顺序、Projectile p1/p2stateno、ifelse/cond、StateNo±N 及 VarSet 动态跳转）
     private java.util.LinkedHashMap<Integer, String> extractSkillCallRefs(CharStateItem st) {
         java.util.LinkedHashMap<Integer, String> refs = new java.util.LinkedHashMap<>();
         if (st == null || st.codePreview == null || st.codePreview.isEmpty()) return refs;
@@ -8278,17 +8443,19 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
         boolean isZss = (st.sourceFile != null && st.sourceFile.getName().toLowerCase().endsWith(".zss"))
                 || java.util.regex.Pattern.compile("(?i)\\[\\s*statedef\\s+-?\\d+\\s*;").matcher(code).find();
         java.util.regex.Pattern relStPat = java.util.regex.Pattern.compile("(?i)\\bstateno\\s*([+-])\\s*(\\d+)");
+        java.util.regex.Pattern numPat = java.util.regex.Pattern.compile("(?<![A-Za-z0-9_])(\\d+)(?![A-Za-z0-9_])");
+        java.util.regex.Pattern varRefPat = java.util.regex.Pattern.compile("(?i)\\bvar\\s*\\(\\s*(\\d+)\\s*\\)");
+        java.util.HashMap<Integer, String> refVarIdxToRel = new java.util.HashMap<>();
 
         if (isZss) {
             String[][] zPats = new String[][] {
                 {"(?i)helper\\s*\\{[^}]*?\\bstateno\\s*:\\s*([^;}\\n]+)", "Helper发射"},
                 {"(?i)(?:changestate|selfstate)\\s*\\{[^}]*?\\bvalue\\s*:\\s*([^;}\\n]+)", "ChangeState跳转"},
                 {"(?i)hitoverride\\s*\\{[^}]*?\\bstateno\\s*:\\s*([^;}\\n]+)", "HitOverride拦截"},
-                {"(?i)(?:hitdef|reversaldef)\\s*\\{[^}]*?\\bp1stateno\\s*:\\s*([^;}\\n]+)", "p1stateno命中派生"},
-                {"(?i)(?:hitdef|reversaldef)\\s*\\{[^}]*?\\bp2stateno\\s*:\\s*([^;}\\n]+)", "p2stateno受击状态"},
+                {"(?i)(?:hitdef|reversaldef|projectile)\\s*\\{[^}]*?\\bp1stateno\\s*:\\s*([^;}\\n]+)", "p1stateno命中派生"},
+                {"(?i)(?:hitdef|reversaldef|projectile)\\s*\\{[^}]*?\\bp2stateno\\s*:\\s*([^;}\\n]+)", "p2stateno受击状态"},
                 {"(?i)targetstate\\s*\\{[^}]*?\\bvalue\\s*:\\s*([^;}\\n]+)", "TargetState受击"}
             };
-            java.util.regex.Pattern numPat = java.util.regex.Pattern.compile("(?<![A-Za-z0-9_])(\\d+)(?![A-Za-z0-9_])");
             for (String[] zp : zPats) {
                 java.util.regex.Matcher m = java.util.regex.Pattern.compile(zp[0]).matcher(code);
                 while (m.find()) {
@@ -8298,7 +8465,7 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                         try {
                             int d = Integer.parseInt(rm.group(2));
                             int n = "+".equals(rm.group(1)) ? (st.stateNo + d) : (st.stateNo - d);
-                            if (n != st.stateNo && n >= 200 && !(n >= 5000 && n <= 5999) && !refs.containsKey(n)) {
+                            if (n != st.stateNo && !isStandardCommonStateNo(n) && !refs.containsKey(n)) {
                                 refs.put(n, zp[1]);
                             }
                         } catch (Exception ignored) {}
@@ -8307,7 +8474,7 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                     while (nm.find()) {
                         try {
                             int n = Integer.parseInt(nm.group(1));
-                            if (n != st.stateNo && n >= 200 && !(n >= 5000 && n <= 5999) && !refs.containsKey(n)) {
+                            if (n != st.stateNo && !isStandardCommonStateNo(n) && !refs.containsKey(n)) {
                                 refs.put(n, zp[1]);
                             }
                         } catch (Exception ignored) {}
@@ -8315,19 +8482,48 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                 }
             }
         } else {
-            String curType = "";
             java.util.regex.Pattern pKv = java.util.regex.Pattern.compile("(?i)^\\s*(stateno|value|p1stateno|p2stateno)\\s*=\\s*(.+)$");
-            java.util.regex.Pattern numPat = java.util.regex.Pattern.compile("(?<![A-Za-z0-9_])(\\d+)(?![A-Za-z0-9_])");
-            for (String line : code.split("\n")) {
-                int ci = line.indexOf(';');
-                String clean = (ci >= 0 ? line.substring(0, ci) : line).trim();
-                if (clean.isEmpty()) continue;
-                String low = clean.toLowerCase();
-                if (isCnsStateHeader(low) || isCnsStatedefHeader(low)) {
-                    curType = "";
-                } else if (low.matches("^type\\s*=\\s*[a-z0-9_]+$")) {
-                    curType = low.substring(low.indexOf('=') + 1).trim();
-                } else {
+            java.util.ArrayList<String> blocks = splitCnsBlocks(code);
+            // 收集块内 VarSet 对各 var(N) 的候选赋值，用于反查 value = var(N) 动态跳转
+            java.util.HashMap<Integer, java.util.ArrayList<String>> varAssigns = new java.util.HashMap<>();
+            java.util.regex.Pattern pVarKey = java.util.regex.Pattern.compile("(?i)^\\s*var\\s*\\(\\s*(\\d+)\\s*\\)\\s*=\\s*(.+)$");
+            java.util.regex.Pattern pVIdx = java.util.regex.Pattern.compile("(?i)^\\s*v\\s*=\\s*(\\d+)\\s*$");
+            java.util.regex.Pattern pValLine = java.util.regex.Pattern.compile("(?i)^\\s*value\\s*=\\s*(.+)$");
+
+            for (String blk : blocks) {
+                String curType = detectCnsBlockType(blk);
+                if (curType.isEmpty()) continue;
+                if ("varset".equals(curType)) {
+                    int vIdx = -1;
+                    String vExpr = null;
+                    for (String line : blk.split("\n")) {
+                        int ci = line.indexOf(';');
+                        String clean = (ci >= 0 ? line.substring(0, ci) : line).trim();
+                        if (clean.isEmpty()) continue;
+                        java.util.regex.Matcher mv = pVarKey.matcher(clean);
+                        if (mv.find()) {
+                            try {
+                                int idx = Integer.parseInt(mv.group(1));
+                                varAssigns.computeIfAbsent(idx, k -> new java.util.ArrayList<>()).add(mv.group(2).trim());
+                            } catch (Exception ignored) {}
+                        } else {
+                            java.util.regex.Matcher mvi = pVIdx.matcher(clean);
+                            if (mvi.find()) { try { vIdx = Integer.parseInt(mvi.group(1)); } catch (Exception ignored) {} }
+                            java.util.regex.Matcher mvl = pValLine.matcher(clean);
+                            if (mvl.find()) vExpr = mvl.group(1).trim();
+                        }
+                    }
+                    if (vIdx >= 0 && vExpr != null) {
+                        varAssigns.computeIfAbsent(vIdx, k -> new java.util.ArrayList<>()).add(vExpr);
+                    }
+                    continue;
+                }
+                for (String line : blk.split("\n")) {
+                    int ci = line.indexOf(';');
+                    String clean = (ci >= 0 ? line.substring(0, ci) : line).trim();
+                    if (clean.isEmpty()) continue;
+                    String low = clean.toLowerCase();
+                    if (isCnsStateHeader(low) || isCnsStatedefHeader(low) || low.startsWith("trigger")) continue;
                     java.util.regex.Matcher m = pKv.matcher(clean);
                     if (m.find()) {
                         String k = m.group(1).toLowerCase();
@@ -8335,17 +8531,21 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                         if (k.equals("stateno") && curType.equals("helper")) rel = "Helper发射";
                         else if (k.equals("value") && (curType.equals("changestate") || curType.equals("selfstate"))) rel = "ChangeState跳转";
                         else if (k.equals("stateno") && curType.equals("hitoverride")) rel = "HitOverride拦截";
-                        else if (k.equals("p1stateno") && (curType.equals("hitdef") || curType.equals("reversaldef"))) rel = "p1stateno命中派生";
-                        else if (k.equals("p2stateno") && (curType.equals("hitdef") || curType.equals("reversaldef"))) rel = "p2stateno受击状态";
+                        else if (k.equals("p1stateno") && (curType.equals("hitdef") || curType.equals("reversaldef") || curType.equals("projectile"))) rel = "p1stateno命中派生";
+                        else if (k.equals("p2stateno") && (curType.equals("hitdef") || curType.equals("reversaldef") || curType.equals("projectile"))) rel = "p2stateno受击状态";
                         else if (k.equals("value") && curType.equals("targetstate")) rel = "TargetState受击";
                         if (rel != null) {
                             String rhs = m.group(2).trim();
+                            java.util.regex.Matcher vm = varRefPat.matcher(rhs);
+                            while (vm.find()) {
+                                try { refVarIdxToRel.putIfAbsent(Integer.parseInt(vm.group(1)), rel); } catch (Exception ignored) {}
+                            }
                             java.util.regex.Matcher rm = relStPat.matcher(rhs);
                             while (rm.find()) {
                                 try {
                                     int d = Integer.parseInt(rm.group(2));
                                     int n = "+".equals(rm.group(1)) ? (st.stateNo + d) : (st.stateNo - d);
-                                    if (n != st.stateNo && n >= 200 && !(n >= 5000 && n <= 5999) && !refs.containsKey(n)) {
+                                    if (n != st.stateNo && !isStandardCommonStateNo(n) && !refs.containsKey(n)) {
                                         refs.put(n, rel);
                                     }
                                 } catch (Exception ignored) {}
@@ -8354,7 +8554,7 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                             while (nm.find()) {
                                 try {
                                     int n = Integer.parseInt(nm.group(1));
-                                    if (n != st.stateNo && n >= 200 && !(n >= 5000 && n <= 5999) && !refs.containsKey(n)) {
+                                    if (n != st.stateNo && !isStandardCommonStateNo(n) && !refs.containsKey(n)) {
                                         refs.put(n, rel);
                                     }
                                 } catch (Exception ignored) {}
@@ -8363,11 +8563,27 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                     }
                 }
             }
+            // 反查由本状态 VarSet 写入的动态跳转状态号
+            for (java.util.Map.Entry<Integer, String> ve : refVarIdxToRel.entrySet()) {
+                java.util.ArrayList<String> exprs = varAssigns.get(ve.getKey());
+                if (exprs == null) continue;
+                for (String expr : exprs) {
+                    java.util.regex.Matcher nm = numPat.matcher(expr);
+                    while (nm.find()) {
+                        try {
+                            int n = Integer.parseInt(nm.group(1));
+                            if (n != st.stateNo && !isStandardCommonStateNo(n) && !refs.containsKey(n)) {
+                                refs.put(n, ve.getValue());
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                }
+            }
         }
         return refs;
     }
 
-    // 捆绑多状态移植时，单趟同步改写跨状态调用号、StateNo±N 相对跳转及触发器中的 StateNo/PrevStateNo/P2StateNo/Anim 引用
+    // 捆绑多状态移植时，按块单趟同步改写跨状态调用号、StateNo±N 相对跳转、区间触发器（防倒挂）及触发器中的 StateNo/PrevStateNo/P2StateNo/Anim 引用
     private String rewriteSkillCrossStateRefs(String code, boolean isZss, java.util.Map<Integer, Integer> stateRemap, java.util.Map<Integer, Integer> animRemap) {
         return rewriteSkillCrossStateRefs(code, isZss, stateRemap, animRemap, Integer.MIN_VALUE);
     }
@@ -8375,10 +8591,8 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
     private String rewriteSkillCrossStateRefs(String code, boolean isZss, java.util.Map<Integer, Integer> stateRemap, java.util.Map<Integer, Integer> animRemap, int curOrigStateNo) {
         if (code == null) return "";
         if ((stateRemap == null || stateRemap.isEmpty()) && (animRemap == null || animRemap.isEmpty())) return code;
-        java.util.regex.Pattern stTrigPat = java.util.regex.Pattern.compile("(?i)(\\b(?:stateno|prevstateno|p2stateno)\\s*(?:=|!=|>=|<=|>|<)\\s*(?:[\\[\\(]\\s*)?)(\\d+)(\\b)");
-        java.util.regex.Pattern stRangeHiPat = java.util.regex.Pattern.compile("(?i)(\\b(?:stateno|prevstateno|p2stateno)\\s*(?:=|!=)\\s*[\\[\\(][^\\]\\)\\r\\n]*,\\s*)(\\d+)(\\s*[\\]\\)])");
-        java.util.regex.Pattern anTrigPat = java.util.regex.Pattern.compile("(?i)(\\banim\\s*(?:=|!=|>=|<=|>|<)\\s*(?:[\\[\\(]\\s*)?)(\\d+)(\\b)");
-        java.util.regex.Pattern anRangeHiPat = java.util.regex.Pattern.compile("(?i)(\\banim\\s*(?:=|!=)\\s*[\\[\\(][^\\]\\)\\r\\n]*,\\s*)(\\d+)(\\s*[\\]\\)])");
+        java.util.regex.Pattern stTrigPat = java.util.regex.Pattern.compile("(?i)(\\b(?:stateno|prevstateno|p2stateno)\\s*(?:=|!=|>=|<=|>|<)\\s*)(\\d+)(\\b)");
+        java.util.regex.Pattern anTrigPat = java.util.regex.Pattern.compile("(?i)(\\banim\\s*(?:=|!=|>=|<=|>|<)\\s*)(\\d+)(\\b)");
         java.util.regex.Pattern anExistPat = java.util.regex.Pattern.compile("(?i)(\\b(?:selfanimexist|animexist)\\s*\\(\\s*)(\\d+)(\\s*\\))");
         java.util.regex.Pattern relStPat = java.util.regex.Pattern.compile("(?i)\\bstateno\\s*([+-])\\s*(\\d+)");
 
@@ -8420,72 +8634,74 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                     zm.appendTail(zsb);
                     out = zsb.toString();
                 }
+                out = rewriteRangeTriggers(out, "stateno|prevstateno|p2stateno", stateRemap);
                 out = rewriteTrigTokens(out, stTrigPat, stateRemap);
-                out = rewriteTrigTokens(out, stRangeHiPat, stateRemap);
             }
             if (animRemap != null && !animRemap.isEmpty()) {
+                out = rewriteRangeTriggers(out, "anim", animRemap);
                 out = rewriteTrigTokens(out, anTrigPat, animRemap);
-                out = rewriteTrigTokens(out, anRangeHiPat, animRemap);
                 out = rewriteTrigTokens(out, anExistPat, animRemap);
             }
             return out;
         } else {
             StringBuilder sb = new StringBuilder();
-            String curType = "";
             java.util.regex.Pattern pKv = java.util.regex.Pattern.compile("(?i)^(\\s*(?:stateno|value|p1stateno|p2stateno)\\s*=\\s*)(.+)$");
-            for (String line : code.split("\n", -1)) {
-                int ci = line.indexOf(';');
-                String cp = (ci >= 0 ? line.substring(0, ci) : line);
-                String cm = (ci >= 0 ? line.substring(ci) : "");
-                String tr = cp.trim();
-                String low = tr.toLowerCase();
-                if (isCnsStateHeader(low) || isCnsStatedefHeader(low)) {
-                    curType = "";
-                } else if (low.matches("^type\\s*=\\s*[a-z0-9_]+$")) {
-                    curType = low.substring(low.indexOf('=') + 1).trim();
-                } else if (low.startsWith("trigger")) {
-                    cp = rewriteTrigTokens(cp, stTrigPat, stateRemap);
-                    cp = rewriteTrigTokens(cp, stRangeHiPat, stateRemap);
-                    cp = rewriteTrigTokens(cp, anTrigPat, animRemap);
-                    cp = rewriteTrigTokens(cp, anRangeHiPat, animRemap);
-                    cp = rewriteTrigTokens(cp, anExistPat, animRemap);
-                } else if (stateRemap != null && !stateRemap.isEmpty()) {
-                    java.util.regex.Matcher m = pKv.matcher(cp);
-                    if (m.find()) {
-                        String kl = m.group(1).trim().toLowerCase();
-                        boolean isRefKey = (kl.startsWith("stateno") && (curType.equals("helper") || curType.equals("hitoverride")))
-                                || (kl.startsWith("value") && (curType.equals("changestate") || curType.equals("selfstate") || curType.equals("targetstate")))
-                                || kl.startsWith("p1stateno") || kl.startsWith("p2stateno");
-                        if (isRefKey) {
-                            String rhs = m.group(2);
-                            if (curOrigStateNo != Integer.MIN_VALUE) {
-                                java.util.regex.Matcher rm = relStPat.matcher(rhs);
-                                StringBuffer rsb = new StringBuffer();
-                                while (rm.find()) {
-                                    try {
-                                        int d = Integer.parseInt(rm.group(2));
-                                        int origTgt = "+".equals(rm.group(1)) ? (curOrigStateNo + d) : (curOrigStateNo - d);
-                                        Integer mappedTgt = stateRemap.get(origTgt);
-                                        if (mappedTgt != null) {
-                                            rm.appendReplacement(rsb, String.valueOf(mappedTgt));
-                                            continue;
-                                        }
-                                    } catch (Exception ignored) {}
-                                    rm.appendReplacement(rsb, java.util.regex.Matcher.quoteReplacement(rm.group(0)));
+            for (String blk : splitCnsBlocks(code)) {
+                String curType = detectCnsBlockType(blk);
+                String[] blkLines = blk.split("\n", -1);
+                int lastIdx = (blkLines.length > 0 && blkLines[blkLines.length - 1].isEmpty()) ? blkLines.length - 1 : blkLines.length;
+                for (int li = 0; li < lastIdx; li++) {
+                    String line = blkLines[li];
+                    int ci = line.indexOf(';');
+                    String cp = (ci >= 0 ? line.substring(0, ci) : line);
+                    String cm = (ci >= 0 ? line.substring(ci) : "");
+                    String tr = cp.trim();
+                    String low = tr.toLowerCase();
+                    if (low.startsWith("trigger")) {
+                        cp = rewriteRangeTriggers(cp, "stateno|prevstateno|p2stateno", stateRemap);
+                        cp = rewriteTrigTokens(cp, stTrigPat, stateRemap);
+                        cp = rewriteRangeTriggers(cp, "anim", animRemap);
+                        cp = rewriteTrigTokens(cp, anTrigPat, animRemap);
+                        cp = rewriteTrigTokens(cp, anExistPat, animRemap);
+                    } else if (!isCnsStateHeader(low) && !isCnsStatedefHeader(low) && stateRemap != null && !stateRemap.isEmpty()) {
+                        java.util.regex.Matcher m = pKv.matcher(cp);
+                        if (m.find()) {
+                            String kl = m.group(1).trim().toLowerCase();
+                            boolean isRefKey = (kl.startsWith("stateno") && (curType.equals("helper") || curType.equals("hitoverride")))
+                                    || (kl.startsWith("value") && (curType.equals("changestate") || curType.equals("selfstate") || curType.equals("targetstate")))
+                                    || kl.startsWith("p1stateno") || kl.startsWith("p2stateno");
+                            if (isRefKey) {
+                                String rhs = m.group(2);
+                                if (curOrigStateNo != Integer.MIN_VALUE) {
+                                    java.util.regex.Matcher rm = relStPat.matcher(rhs);
+                                    StringBuffer rsb = new StringBuffer();
+                                    while (rm.find()) {
+                                        try {
+                                            int d = Integer.parseInt(rm.group(2));
+                                            int origTgt = "+".equals(rm.group(1)) ? (curOrigStateNo + d) : (curOrigStateNo - d);
+                                            Integer mappedTgt = stateRemap.get(origTgt);
+                                            if (mappedTgt != null) {
+                                                rm.appendReplacement(rsb, String.valueOf(mappedTgt));
+                                                continue;
+                                            }
+                                        } catch (Exception ignored) {}
+                                        rm.appendReplacement(rsb, java.util.regex.Matcher.quoteReplacement(rm.group(0)));
+                                    }
+                                    rm.appendTail(rsb);
+                                    rhs = rsb.toString();
                                 }
-                                rm.appendTail(rsb);
-                                rhs = rsb.toString();
+                                rhs = replaceIntTokensWithMap(rhs, stateRemap, false);
+                                cp = m.group(1) + rhs;
                             }
-                            rhs = replaceIntTokensWithMap(rhs, stateRemap, false);
-                            cp = m.group(1) + rhs;
                         }
                     }
+                    sb.append(cp).append(cm).append("\n");
                 }
-                sb.append(cp).append(cm).append("\n");
             }
             return sb.toString().trim();
         }
     }
+
 
 
     // 覆盖旧移植技能时，精准清除目标文件（CNS/ZSS/AIR/CMD）中属于同一旧移植的区块（兼容新边界标记与旧版注释标记）
@@ -9457,7 +9673,7 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                     tAllStFiles.add(tCns);
                     for (java.util.Map.Entry<String, String> tEn : tFiles.entrySet()) {
                         String tk = tEn.getKey();
-                        if (tk.equals("st") || tk.matches("^st\\d+$") || tk.equals("cns")) {
+                        if (tk.equals("st") || tk.matches("^st\\d+$") || tk.equals("cns") || tk.equals("stcommon") || tk.equals("cmd")) {
                             File tsf = resolveCharSubFile(tBaseDir, tEn.getValue());
                             if (tsf != null && tsf.exists()) tAllStFiles.add(tsf);
                         }
@@ -9504,15 +9720,58 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                     java.util.regex.Matcher amt = java.util.regex.Pattern.compile("(?i)\\[\\s*begin\\s+action\\s+(-?\\d+)").matcher(tAirRaw);
                     while (amt.find()) { try { usedAnims.add(Integer.parseInt(amt.group(1))); } catch (Exception ignored) {} }
 
+                    // 预估本技能及其子状态的连续号段跨度，若发生撞号则自动寻找一整段连续空闲区（优先让 State 与 Anim 同号，彻底避免 750->3502 / 751->751 撕裂！）
+                    int estSpan = 0;
+                    for (CharStateItem ch : childLinks.keySet()) {
+                        int d = ch.stateNo - st.stateNo;
+                        if (d > 0 && d <= 50 && d > estSpan) estSpan = d;
+                    }
                     int recState = st.stateNo;
-                    if (recState < 200 || usedStates.contains(recState)) {
-                        recState = 3500;
-                        while (usedStates.contains(recState)) recState++;
+                    boolean needRelocState = (isStandardCommonStateNo(recState) || usedStates.contains(recState));
+                    if (!needRelocState && estSpan > 0) {
+                        for (CharStateItem ch : childLinks.keySet()) {
+                            if (ch.stateNo > st.stateNo && ch.stateNo <= st.stateNo + estSpan && usedStates.contains(ch.stateNo)) {
+                                needRelocState = true; break;
+                            }
+                        }
+                    }
+                    if (needRelocState) {
+                        int cand = 3500;
+                        // 优先寻找 State 与 Anim 同时整段空闲的号段（保证 StateNo == Anim）
+                        int alignedCand = -1;
+                        for (int tryBase = 3500; tryBase <= 29000; tryBase++) {
+                            boolean okBoth = true;
+                            for (int off = 0; off <= estSpan; off++) {
+                                if (usedStates.contains(tryBase + off) || usedAnims.contains(tryBase + off)) { okBoth = false; break; }
+                            }
+                            if (okBoth) { alignedCand = tryBase; break; }
+                        }
+                        if (alignedCand >= 3500) {
+                            recState = alignedCand;
+                        } else {
+                            while (true) {
+                                boolean okBlock = true;
+                                for (int off = 0; off <= estSpan; off++) {
+                                    if (usedStates.contains(cand + off)) { okBlock = false; break; }
+                                }
+                                if (okBlock) break;
+                                cand++;
+                            }
+                            recState = cand;
+                        }
                     }
                     int recAnim = (finalResolvedAnim >= 0) ? finalResolvedAnim : recState;
-                    if (usedAnims.contains(recAnim)) {
-                        recAnim = recState;
-                        while (usedAnims.contains(recAnim)) recAnim++;
+                    if (usedAnims.contains(recAnim) || (recState != st.stateNo && finalResolvedAnim == st.stateNo)) {
+                        int aCand = recState;
+                        while (true) {
+                            boolean okBlock = true;
+                            for (int off = 0; off <= estSpan; off++) {
+                                if (usedAnims.contains(aCand + off)) { okBlock = false; break; }
+                            }
+                            if (okBlock) break;
+                            aCand++;
+                        }
+                        recAnim = aCand;
                     }
                     final int freshRecState = recState;
                     final int freshRecAnim = recAnim;
@@ -9781,16 +10040,23 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                 File tmpDir = new File(getContext().getCacheDir(), "skill_clone_tmp");
                                 if (!tmpDir.exists()) tmpDir.mkdirs();
 
-                                // 0. 为捆绑包里的全部状态统一分配不冲突的新 StateNo，确保父子跨状态引用 100% 同步改号
+                                // 0. 为捆绑包里的全部状态统一分配不冲突的新 StateNo：若入口改号或有撞号，优先按原相对偏移整段连续平移（如 750->3502, 751->3503），绝不撕裂连续状态号！
                                 java.util.LinkedHashMap<Integer, Integer> stateRemap = new java.util.LinkedHashMap<>();
                                 java.util.HashSet<Integer> allocUsedStates = new java.util.HashSet<>(usedStates);
                                 stateRemap.put(entryStateItem.stateNo, newStateNo);
                                 allocUsedStates.add(newStateNo);
+                                int entryStateShift = newStateNo - entryStateItem.stateNo;
                                 int nextStateCursor = Math.max(newStateNo + 1, 3501);
                                 for (CharStateItem bs : bundleStates) {
                                     if (stateRemap.containsKey(bs.stateNo)) continue;
                                     int mappedSt = bs.stateNo;
-                                    if (mappedSt < 200 || allocUsedStates.contains(mappedSt)) {
+                                    if (entryStateShift != 0 && Math.abs(bs.stateNo - entryStateItem.stateNo) <= 200) {
+                                        int shifted = bs.stateNo + entryStateShift;
+                                        if (shifted >= 200 && !isStandardCommonStateNo(shifted) && !allocUsedStates.contains(shifted)) {
+                                            mappedSt = shifted;
+                                        }
+                                    }
+                                    if (isStandardCommonStateNo(mappedSt) || allocUsedStates.contains(mappedSt) || (entryStateShift != 0 && mappedSt == bs.stateNo && Math.abs(bs.stateNo - entryStateItem.stateNo) <= 50)) {
                                         while (allocUsedStates.contains(nextStateCursor)) nextStateCursor++;
                                         mappedSt = nextStateCursor++;
                                     }
@@ -9799,49 +10065,39 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                 }
                                 final int entryNewStateNo = stateRemap.get(entryStateItem.stateNo);
 
-                                // 0-B 扫描源角色 [Statedef -2] / [Statedef -3] 中与本技能状态号、Helper ID、Explod ID 或专属动画号强绑定的全局特效/判定控制器，一并打包并补齐其调用的二级子状态
+                                // 0-B 扫描源角色 [Statedef -2] / [-3] / [-4] 中与本技能状态号、Helper ID、Explod ID 或专属动画号强绑定的全局特效/判定控制器，一并打包并补齐其调用的二级子状态
                                 java.util.HashSet<Integer> origSkillHelperIds = new java.util.HashSet<>();
                                 java.util.HashSet<Integer> origSkillExplodIds = new java.util.HashSet<>();
                                 java.util.HashSet<Integer> origSkillSeedAnims = new java.util.HashSet<>();
                                 for (CharStateItem bs : bundleStates) {
                                     if (bs.anim >= 200) origSkillSeedAnims.add(bs.anim);
                                     for (int ca : bs.changeAnimTargets) if (ca >= 200) origSkillSeedAnims.add(ca);
-                                    String bc = bs.codePreview.replace("\r\n", "\n").replace("\r", "\n");
-                                    String scT = "";
-                                    for (String bl : bc.split("\n")) {
-                                        int ci = bl.indexOf(';');
-                                        String tr = (ci >= 0 ? bl.substring(0, ci) : bl).trim().toLowerCase();
-                                        if (isCnsStateHeader(tr) || isCnsStatedefHeader(tr)) scT = "";
-                                        else if (tr.matches("^type\\s*=\\s*[a-z0-9_]+$")) scT = tr.substring(tr.indexOf('=') + 1).trim();
-                                        else if (tr.matches("^id\\s*=\\s*\\d+$")) {
-                                            try {
-                                                int cid = Integer.parseInt(tr.substring(tr.indexOf('=') + 1).trim());
-                                                if (cid >= 100) {
-                                                    if ("helper".equals(scT)) origSkillHelperIds.add(cid);
-                                                    else if ("explod".equals(scT)) origSkillExplodIds.add(cid);
-                                                }
-                                            } catch (Exception ignored) {}
+                                    for (String blk : splitCnsBlocks(bs.codePreview)) {
+                                        String scT = detectCnsBlockType(blk);
+                                        if (!"helper".equals(scT) && !"explod".equals(scT)) continue;
+                                        for (String bl : blk.split("\n")) {
+                                            int ci = bl.indexOf(';');
+                                            String tr = (ci >= 0 ? bl.substring(0, ci) : bl).trim().toLowerCase();
+                                            if (tr.matches("^id\\s*=\\s*\\d+$")) {
+                                                try {
+                                                    int cid = Integer.parseInt(tr.substring(tr.indexOf('=') + 1).trim());
+                                                    if (cid >= 100) {
+                                                        if ("helper".equals(scT)) origSkillHelperIds.add(cid);
+                                                        else if ("explod".equals(scT)) origSkillExplodIds.add(cid);
+                                                    }
+                                                } catch (Exception ignored) {}
+                                            }
                                         }
                                     }
                                 }
                                 final java.util.ArrayList<String> extractedNeg2Blocks = new java.util.ArrayList<>();
                                 if (!srcIsZss) {
                                     for (CharStateItem negSt : stateItems) {
-                                        if (negSt.stateNo != -2 && negSt.stateNo != -3) continue;
+                                        if (negSt.stateNo != -2 && negSt.stateNo != -3 && negSt.stateNo != -4) continue;
                                         if (negSt.sourceFile != null && negSt.sourceFile.getName().toLowerCase().endsWith(".zss")) continue;
-                                        String nRaw = negSt.codePreview.replace("\r\n", "\n").replace("\r", "\n");
-                                        StringBuilder curNBlk = new StringBuilder();
-                                        java.util.ArrayList<String> nBlks = new java.util.ArrayList<>();
-                                        for (String nl : nRaw.split("\n", -1)) {
-                                            String nlw = nl.trim().toLowerCase();
-                                            if (isCnsStateHeader(nlw) && curNBlk.length() > 0) {
-                                                nBlks.add(curNBlk.toString());
-                                                curNBlk.setLength(0);
-                                            }
-                                            if (!isCnsStatedefHeader(nlw)) curNBlk.append(nl).append("\n");
-                                        }
-                                        if (curNBlk.length() > 0) nBlks.add(curNBlk.toString());
-                                        for (String nb : nBlks) {
+                                        for (String nb : splitCnsBlocks(negSt.codePreview)) {
+                                            String nbTrim = nb.trim();
+                                            if (nbTrim.isEmpty() || isCnsStatedefHeader(nbTrim.toLowerCase())) continue;
                                             String nbClean = nb.replaceAll(";[^\\n]*", "");
                                             if (!nbClean.toLowerCase().contains("type")) continue;
                                             boolean matched = false;
@@ -9871,10 +10127,10 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                                     }
                                                 }
                                             }
-                                            if (matched) extractedNeg2Blocks.add(nb.trim());
+                                            if (matched) extractedNeg2Blocks.add(nbTrim);
                                         }
                                     }
-                                    // 对 -2/-3 提取块里调用到的 Helper / ChangeState / TargetState 执行二次 BFS 补齐，防止大招二段演出/切入 Helper 漏打包
+                                    // 对 -2/-3/-4 提取块里调用到的 Helper / ChangeState / TargetState 执行二次 BFS 补齐，防止大招二段演出/切入 Helper 漏打包
                                     if (!extractedNeg2Blocks.isEmpty()) {
                                         java.util.ArrayDeque<CharStateItem> negQ = new java.util.ArrayDeque<>();
                                         for (String nb : extractedNeg2Blocks) {
@@ -9886,7 +10142,11 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                                 if (refItem != null && !stateRemap.containsKey(refItem.stateNo) && bundleStates.size() < 120) {
                                                     bundleStates.add(refItem);
                                                     int mappedSt = refItem.stateNo;
-                                                    if (mappedSt < 200 || allocUsedStates.contains(mappedSt)) {
+                                                    if (entryStateShift != 0 && Math.abs(refItem.stateNo - entryStateItem.stateNo) <= 200) {
+                                                        int shifted = refItem.stateNo + entryStateShift;
+                                                        if (shifted >= 200 && !isStandardCommonStateNo(shifted) && !allocUsedStates.contains(shifted)) mappedSt = shifted;
+                                                    }
+                                                    if (isStandardCommonStateNo(mappedSt) || allocUsedStates.contains(mappedSt)) {
                                                         while (allocUsedStates.contains(nextStateCursor)) nextStateCursor++;
                                                         mappedSt = nextStateCursor++;
                                                     }
@@ -9903,7 +10163,11 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                                 if (refItem != null && !stateRemap.containsKey(refItem.stateNo)) {
                                                     bundleStates.add(refItem);
                                                     int mappedSt = refItem.stateNo;
-                                                    if (mappedSt < 200 || allocUsedStates.contains(mappedSt)) {
+                                                    if (entryStateShift != 0 && Math.abs(refItem.stateNo - entryStateItem.stateNo) <= 200) {
+                                                        int shifted = refItem.stateNo + entryStateShift;
+                                                        if (shifted >= 200 && !isStandardCommonStateNo(shifted) && !allocUsedStates.contains(shifted)) mappedSt = shifted;
+                                                    }
+                                                    if (isStandardCommonStateNo(mappedSt) || allocUsedStates.contains(mappedSt)) {
                                                         while (allocUsedStates.contains(nextStateCursor)) nextStateCursor++;
                                                         mappedSt = nextStateCursor++;
                                                     }
@@ -9917,32 +10181,67 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                     }
                                 }
 
-                                // ① 全量收集全部捆绑状态 + 关联 -2/-3 块的动作（主动作 + Explod/SuperPause/ChangeState/SelfState/火花S/Projectile/ChangeAnim/触发器Anim）并分配不冲突编号
+                                // ① 全量收集全部捆绑状态 + 关联 -2/-3/-4 块的动作（主动作 + Explod/SuperPause/ChangeState/SelfState/火花S/Projectile/ChangeAnim/Anim±N/StateNo±N/VarSet动态动作/AIR Copy Action 闭包）并优先整段连续分配编号
                                 java.util.LinkedHashMap<Integer, Integer> animRemap = new java.util.LinkedHashMap<>();
                                 java.util.HashSet<Integer> allocUsedAnims = new java.util.HashSet<>(usedAnims);
                                 if ((finalResolvedAnim > 0 || entryStateItem.anim == 0) && airActionRawText.containsKey(finalResolvedAnim)) {
                                     animRemap.put(finalResolvedAnim, newAnimNo);
                                     allocUsedAnims.add(newAnimNo);
                                 }
+                                int entryAnimShift = (finalResolvedAnim >= 0) ? (newAnimNo - finalResolvedAnim) : 0;
                                 java.util.LinkedHashSet<Integer> extraAnims = new java.util.LinkedHashSet<>();
                                 java.util.ArrayList<String> allCodeChunksForAnim = new java.util.ArrayList<>();
+                                java.util.ArrayList<Integer> chunkBaseAnims = new java.util.ArrayList<>();
+                                java.util.ArrayList<Integer> chunkOrigStates = new java.util.ArrayList<>();
                                 for (CharStateItem bs : bundleStates) {
                                     if (bs.anim >= 0) extraAnims.add(bs.anim);
                                     for (int ca : bs.changeAnimTargets) if (ca >= 0) extraAnims.add(ca);
                                     if (airActionRawText.containsKey(bs.stateNo)) extraAnims.add(bs.stateNo);
                                     allCodeChunksForAnim.add(bs.codePreview.replace("\r\n", "\n").replace("\r", "\n"));
+                                    chunkBaseAnims.add(bs.anim >= 0 ? bs.anim : bs.stateNo);
+                                    chunkOrigStates.add(bs.stateNo);
                                 }
-                                allCodeChunksForAnim.addAll(extractedNeg2Blocks);
+                                for (String nb : extractedNeg2Blocks) {
+                                    allCodeChunksForAnim.add(nb);
+                                    chunkBaseAnims.add(finalResolvedAnim);
+                                    chunkOrigStates.add(entryStateItem.stateNo);
+                                }
 
                                 java.util.regex.Pattern anyIntPat = java.util.regex.Pattern.compile("(?<![A-Za-z0-9_])(\\d+)(?![A-Za-z0-9_])");
                                 java.util.regex.Pattern trigAnimRefPat = java.util.regex.Pattern.compile("(?i)(?:\\banim\\s*(?:=|!=)\\s*(?:[\\[\\(][^\\]\\)\\r\\n]*?)?|(?:selfanimexist|animexist)\\s*\\(\\s*)(\\d+)\\b");
-                                for (String bsCode : allCodeChunksForAnim) {
+                                java.util.regex.Pattern relAnimPat = java.util.regex.Pattern.compile("(?i)\\banim\\s*([+-])\\s*(\\d+)");
+                                java.util.regex.Pattern relStAnimPat = java.util.regex.Pattern.compile("(?i)\\bstateno\\s*(?:([+-])\\s*(\\d+))?");
+                                java.util.regex.Pattern animVarRefPat = java.util.regex.Pattern.compile("(?i)\\bvar\\s*\\(\\s*(\\d+)\\s*\\)");
+                                java.util.regex.Pattern animVarKeyPat = java.util.regex.Pattern.compile("(?i)^\\s*var\\s*\\(\\s*(\\d+)\\s*\\)\\s*=\\s*(.+)$");
+                                java.util.regex.Pattern animVIdxPat = java.util.regex.Pattern.compile("(?i)^\\s*v\\s*=\\s*(\\d+)\\s*$");
+                                java.util.regex.Pattern animValPat = java.util.regex.Pattern.compile("(?i)^\\s*value\\s*=\\s*(.+)$");
+
+                                for (int ciIdx = 0; ciIdx < allCodeChunksForAnim.size(); ciIdx++) {
+                                    String bsCode = allCodeChunksForAnim.get(ciIdx);
+                                    int baseAnimNo = chunkBaseAnims.get(ciIdx);
+                                    int origStNo = chunkOrigStates.get(ciIdx);
                                     boolean bsIsZss = java.util.regex.Pattern.compile("(?i)\\[\\s*statedef\\s+-?\\d+\\s*;").matcher(bsCode).find();
                                     if (bsIsZss) {
                                         java.util.regex.Matcher em1 = java.util.regex.Pattern.compile("(?i)(?:explod|modifyexplod|changeanim2?|changestate|selfstate|superpause|pause)\\s*\\{[^}]*?(?:anim|value)\\s*:\\s*([^;}\\n]+)").matcher(bsCode);
                                         while (em1.find()) {
                                             String rhs = em1.group(1).trim();
                                             if (rhs.toUpperCase().startsWith("F")) continue;
+                                            java.util.regex.Matcher rmA = relAnimPat.matcher(rhs);
+                                            while (rmA.find()) {
+                                                try {
+                                                    int d = Integer.parseInt(rmA.group(2));
+                                                    int a = "+".equals(rmA.group(1)) ? (baseAnimNo + d) : (baseAnimNo - d);
+                                                    if (airActionRawText.containsKey(a)) extraAnims.add(a);
+                                                } catch (Exception ignored) {}
+                                            }
+                                            java.util.regex.Matcher rmS = relStAnimPat.matcher(rhs);
+                                            while (rmS.find()) {
+                                                try {
+                                                    int d = (rmS.group(2) != null) ? Integer.parseInt(rmS.group(2)) : 0;
+                                                    int a = "-".equals(rmS.group(1)) ? (origStNo - d) : (origStNo + d);
+                                                    if (airActionRawText.containsKey(a)) extraAnims.add(a);
+                                                } catch (Exception ignored) {}
+                                            }
                                             java.util.regex.Matcher nm = anyIntPat.matcher(rhs.replaceAll("(?i)\\bS\\s*(\\d+)", "$1"));
                                             while (nm.find()) { try { int a = Integer.parseInt(nm.group(1)); if (airActionRawText.containsKey(a)) extraAnims.add(a); } catch (Exception ignored) {} }
                                         }
@@ -9954,54 +10253,132 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                         java.util.regex.Matcher em3 = java.util.regex.Pattern.compile("(?i)\\b(?:sparkno|guard\\.sparkno)\\s*:\\s*S\\s*(\\d+)").matcher(bsCode);
                                         while (em3.find()) { try { extraAnims.add(Integer.parseInt(em3.group(1))); } catch (Exception ignored) {} }
                                     } else {
-                                        String[] scanL = bsCode.split("\n", -1);
-                                        String scType = "";
                                         java.util.regex.Pattern pAnimExpr = java.util.regex.Pattern.compile("(?i)^\\s*(anim|value|projanim|projhitanim|projremanim|projcancelanim)\\s*=\\s*(.+)$");
                                         java.util.regex.Pattern pSparkS = java.util.regex.Pattern.compile("(?i)^\\s*(?:sparkno|guard\\.sparkno)\\s*=\\s*S\\s*(\\d+)");
-                                        for (String sl : scanL) {
-                                            int ci = sl.indexOf(';');
-                                            String sc = (ci >= 0 ? sl.substring(0, ci) : sl).trim();
-                                            String slow = sc.toLowerCase();
-                                            if (isCnsStateHeader(slow) || isCnsStatedefHeader(slow)) scType = "";
-                                            else if (slow.matches("^type\\s*=\\s*[a-z0-9_]+$")) scType = slow.substring(slow.indexOf('=') + 1).trim();
-                                            else if (slow.startsWith("trigger")) {
-                                                java.util.regex.Matcher tmA = trigAnimRefPat.matcher(sc);
-                                                while (tmA.find()) {
-                                                    try {
-                                                        int a = Integer.parseInt(tmA.group(1));
-                                                        if (a >= 200 && airActionRawText.containsKey(a)) extraAnims.add(a);
-                                                    } catch (Exception ignored) {}
+                                        java.util.HashMap<Integer, java.util.ArrayList<String>> localVarAssigns = new java.util.HashMap<>();
+                                        java.util.HashSet<Integer> animReferencedVars = new java.util.HashSet<>();
+                                        for (String blk : splitCnsBlocks(bsCode)) {
+                                            String scType = detectCnsBlockType(blk);
+                                            if ("varset".equals(scType)) {
+                                                int vIdx = -1; String vExpr = null;
+                                                for (String sl : blk.split("\n", -1)) {
+                                                    int ci = sl.indexOf(';');
+                                                    String sc = (ci >= 0 ? sl.substring(0, ci) : sl).trim();
+                                                    if (sc.isEmpty()) continue;
+                                                    java.util.regex.Matcher mv = animVarKeyPat.matcher(sc);
+                                                    if (mv.find()) {
+                                                        try { localVarAssigns.computeIfAbsent(Integer.parseInt(mv.group(1)), k -> new java.util.ArrayList<>()).add(mv.group(2).trim()); } catch (Exception ignored) {}
+                                                    } else {
+                                                        java.util.regex.Matcher mvi = animVIdxPat.matcher(sc);
+                                                        if (mvi.find()) { try { vIdx = Integer.parseInt(mvi.group(1)); } catch (Exception ignored) {} }
+                                                        java.util.regex.Matcher mvl = animValPat.matcher(sc);
+                                                        if (mvl.find()) vExpr = mvl.group(1).trim();
+                                                    }
                                                 }
-                                            } else {
-                                                java.util.regex.Matcher ms = pSparkS.matcher(sc);
-                                                if (ms.find()) { try { extraAnims.add(Integer.parseInt(ms.group(1))); } catch (Exception ignored) {} }
-                                                java.util.regex.Matcher ma = pAnimExpr.matcher(sc);
-                                                if (ma.find()) {
-                                                    String kn = ma.group(1).toLowerCase();
-                                                    String rhs = ma.group(2).trim();
-                                                    boolean isFightFx = rhs.matches("(?i)^F\\s*\\d+.*");
-                                                    boolean okAnim = kn.startsWith("proj")
-                                                            || (kn.equals("anim") && (scType.isEmpty() || scType.equals("explod") || scType.equals("modifyexplod") || scType.equals("superpause") || scType.equals("pause") || scType.equals("changestate") || scType.equals("selfstate")))
-                                                            || (kn.equals("value") && (scType.equals("changeanim") || scType.equals("changeanim2")));
-                                                    if (okAnim && !isFightFx) {
-                                                        // 兼容 S8000 前缀、ifelse(cond, a, b)、a + (random%3) 等全部动画表达式
-                                                        String cleanedRhs = rhs.replaceAll("(?i)\\bS\\s*(\\d+)", "$1");
-                                                        java.util.regex.Matcher nm = anyIntPat.matcher(cleanedRhs);
-                                                        while (nm.find()) {
-                                                            try {
-                                                                int a = Integer.parseInt(nm.group(1));
-                                                                if (airActionRawText.containsKey(a)) extraAnims.add(a);
-                                                            } catch (Exception ignored) {}
+                                                if (vIdx >= 0 && vExpr != null) {
+                                                    localVarAssigns.computeIfAbsent(vIdx, k -> new java.util.ArrayList<>()).add(vExpr);
+                                                }
+                                            }
+                                            for (String sl : blk.split("\n", -1)) {
+                                                int ci = sl.indexOf(';');
+                                                String sc = (ci >= 0 ? sl.substring(0, ci) : sl).trim();
+                                                if (sc.isEmpty()) continue;
+                                                String slow = sc.toLowerCase();
+                                                if (isCnsStateHeader(slow) || isCnsStatedefHeader(slow)) continue;
+                                                if (slow.startsWith("trigger")) {
+                                                    java.util.regex.Matcher tmA = trigAnimRefPat.matcher(sc);
+                                                    while (tmA.find()) {
+                                                        try {
+                                                            int a = Integer.parseInt(tmA.group(1));
+                                                            if (a >= 100 && airActionRawText.containsKey(a)) extraAnims.add(a);
+                                                        } catch (Exception ignored) {}
+                                                    }
+                                                } else {
+                                                    java.util.regex.Matcher ms = pSparkS.matcher(sc);
+                                                    if (ms.find()) { try { extraAnims.add(Integer.parseInt(ms.group(1))); } catch (Exception ignored) {} }
+                                                    java.util.regex.Matcher ma = pAnimExpr.matcher(sc);
+                                                    if (ma.find()) {
+                                                        String kn = ma.group(1).toLowerCase();
+                                                        String rhs = ma.group(2).trim();
+                                                        boolean isFightFx = rhs.matches("(?i)^F\\s*\\d+.*");
+                                                        boolean okAnim = kn.startsWith("proj")
+                                                                || (kn.equals("anim") && (scType.isEmpty() || scType.equals("explod") || scType.equals("modifyexplod") || scType.equals("superpause") || scType.equals("pause") || scType.equals("changestate") || scType.equals("selfstate")))
+                                                                || (kn.equals("value") && (scType.equals("changeanim") || scType.equals("changeanim2")));
+                                                        if (okAnim && !isFightFx) {
+                                                            java.util.regex.Matcher vmA = animVarRefPat.matcher(rhs);
+                                                            while (vmA.find()) { try { animReferencedVars.add(Integer.parseInt(vmA.group(1))); } catch (Exception ignored) {} }
+                                                            java.util.regex.Matcher rmA = relAnimPat.matcher(rhs);
+                                                            while (rmA.find()) {
+                                                                try {
+                                                                    int d = Integer.parseInt(rmA.group(2));
+                                                                    int a = "+".equals(rmA.group(1)) ? (baseAnimNo + d) : (baseAnimNo - d);
+                                                                    if (airActionRawText.containsKey(a)) extraAnims.add(a);
+                                                                } catch (Exception ignored) {}
+                                                            }
+                                                            java.util.regex.Matcher rmS = relStAnimPat.matcher(rhs);
+                                                            while (rmS.find()) {
+                                                                try {
+                                                                    int d = (rmS.group(2) != null) ? Integer.parseInt(rmS.group(2)) : 0;
+                                                                    int a = "-".equals(rmS.group(1)) ? (origStNo - d) : (origStNo + d);
+                                                                    if (airActionRawText.containsKey(a)) extraAnims.add(a);
+                                                                } catch (Exception ignored) {}
+                                                            }
+                                                            // 兼容 S8000 前缀、ifelse(cond, a, b)、a + (random%3) 等全部动画表达式
+                                                            String cleanedRhs = rhs.replaceAll("(?i)\\bS\\s*(\\d+)", "$1");
+                                                            java.util.regex.Matcher nm = anyIntPat.matcher(cleanedRhs);
+                                                            while (nm.find()) {
+                                                                try {
+                                                                    int a = Integer.parseInt(nm.group(1));
+                                                                    if (airActionRawText.containsKey(a)) extraAnims.add(a);
+                                                                } catch (Exception ignored) {}
+                                                            }
                                                         }
                                                     }
                                                 }
                                             }
                                         }
+                                        // 反查 ChangeAnim/Explod 引用到的 var(N) 对应动画号
+                                        for (Integer vIdx : animReferencedVars) {
+                                            java.util.ArrayList<String> exprs = localVarAssigns.get(vIdx);
+                                            if (exprs == null) continue;
+                                            for (String expr : exprs) {
+                                                java.util.regex.Matcher nm = anyIntPat.matcher(expr);
+                                                while (nm.find()) {
+                                                    try {
+                                                        int a = Integer.parseInt(nm.group(1));
+                                                        if (a >= 100 && airActionRawText.containsKey(a)) extraAnims.add(a);
+                                                    } catch (Exception ignored) {}
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // 递归补齐 Ikemen GO AIR 扩展语法 Copy Action N 引用的基础动作，避免动作缺失
+                                java.util.regex.Pattern airCopyPat = java.util.regex.Pattern.compile("(?im)^\\s*copy\\s+action\\s+(\\d+)");
+                                java.util.ArrayDeque<Integer> copyQ = new java.util.ArrayDeque<>(extraAnims);
+                                if (animRemap.containsKey(finalResolvedAnim)) copyQ.add(finalResolvedAnim);
+                                while (!copyQ.isEmpty()) {
+                                    int curA = copyQ.poll();
+                                    String rawA = airActionRawText.get(curA);
+                                    if (rawA == null || rawA.isEmpty()) continue;
+                                    java.util.regex.Matcher cmA = airCopyPat.matcher(rawA);
+                                    while (cmA.find()) {
+                                        try {
+                                            int refA = Integer.parseInt(cmA.group(1));
+                                            if (airActionRawText.containsKey(refA) && !extraAnims.contains(refA)) {
+                                                extraAnims.add(refA);
+                                                copyQ.add(refA);
+                                            }
+                                        } catch (Exception ignored) {}
                                     }
                                 }
                                 for (int ea : extraAnims) {
                                     if (ea >= 0 && !animRemap.containsKey(ea) && airActionRawText.containsKey(ea)) {
                                         int na = ea;
+                                        if (entryAnimShift != 0 && finalResolvedAnim >= 0 && Math.abs(ea - finalResolvedAnim) <= 200) {
+                                            int shiftedA = ea + entryAnimShift;
+                                            if (shiftedA >= 0 && !allocUsedAnims.contains(shiftedA)) na = shiftedA;
+                                        }
                                         if (allocUsedAnims.contains(na)) {
                                             na = Math.max(newAnimNo + 1, 7500);
                                             while (allocUsedAnims.contains(na)) na++;
@@ -10010,6 +10387,7 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                         animRemap.put(ea, na);
                                     }
                                 }
+
 
 
 
@@ -10136,16 +10514,15 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                                 foundSnds.put(sg + "," + si, new int[]{sg, si});
                                             }
                                         } else {
-                                            String[] cLines = bsCode.split("\n", -1);
-                                            boolean inPlaySnd = false;
                                             java.util.regex.Pattern sndPairPat = java.util.regex.Pattern.compile("(?i)^\\s*(value|hitsound|guardsound|sound)\\s*=\\s*(?:S\\s*)?(\\d+)\\s*,\\s*(\\d+)");
-                                            for (String cl : cLines) {
-                                                int ci = cl.indexOf(';');
-                                                String cClean = (ci >= 0 ? cl.substring(0, ci) : cl).trim();
-                                                String cLow = cClean.toLowerCase();
-                                                if (cLow.startsWith("[state ")) inPlaySnd = false;
-                                                else if (cLow.matches("^type\\s*=\\s*playsnd$")) inPlaySnd = true;
-                                                else {
+                                            for (String blk : splitCnsBlocks(bsCode)) {
+                                                boolean inPlaySnd = "playsnd".equals(detectCnsBlockType(blk));
+                                                for (String cl : blk.split("\n", -1)) {
+                                                    int ci = cl.indexOf(';');
+                                                    String cClean = (ci >= 0 ? cl.substring(0, ci) : cl).trim();
+                                                    if (cClean.isEmpty()) continue;
+                                                    String cLow = cClean.toLowerCase();
+                                                    if (isCnsStateHeader(cLow) || isCnsStatedefHeader(cLow) || cLow.startsWith("trigger")) continue;
                                                     java.util.regex.Matcher m = sndPairPat.matcher(cClean);
                                                     if (m.find()) {
                                                         String kName = m.group(1).toLowerCase();
@@ -10258,102 +10635,121 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                         }
                                         cnsOut.append(zBody);
                                     } else {
-                                        String[] cnsLines = bsRaw.replace("\r", "\n").split("\n", -1);
-                                        boolean inPs = false, inCa = false, inExp = false, inHead = false;
-                                        java.util.regex.Pattern sndRepPat = java.util.regex.Pattern.compile("(?i)^(\\s*(?:value|hitsound|guardsound|sound)\\s*=\\s*(?:S\\s*)?)(\\d+)(\\s*,\\s*)(\\d+)(.*)$");
+                                         java.util.regex.Pattern sndRepPat = java.util.regex.Pattern.compile("(?i)^(\\s*(?:value|hitsound|guardsound|sound)\\s*=\\s*(?:S\\s*)?)(\\d+)(\\s*,\\s*)(\\d+)(.*)$");
                                         java.util.regex.Pattern sparkRepPat = java.util.regex.Pattern.compile("(?i)^(\\s*(?:sparkno|guard\\.sparkno)\\s*=\\s*S\\s*)(\\d+)(.*)$");
                                         java.util.regex.Pattern projAnimRepPat = java.util.regex.Pattern.compile("(?i)^(\\s*(?:projanim|projhitanim|projremanim|projcancelanim)\\s*=\\s*)(.+)$");
-                                        for (String line : cnsLines) {
-                                            int ci = line.indexOf(';');
-                                            String codePart = (ci >= 0 ? line.substring(0, ci) : line);
-                                            String cmtPart = (ci >= 0 ? line.substring(ci) : "");
-                                            String trimmed = codePart.trim();
-                                            String low = trimmed.toLowerCase();
-                                            if (isCnsStatedefHeader(low)) {
-                                                codePart = "[Statedef " + mappedStNo + "]";
-                                                inHead = true; inPs = false; inCa = false; inExp = false;
-                                            } else if (isCnsStateHeader(low)) {
-                                                inHead = false; inPs = false; inCa = false; inExp = false;
-                                            } else if (low.matches("^type\\s*=\\s*[a-z0-9_]+$")) {
-                                                String tVal = low.substring(low.indexOf('=') + 1).trim();
-                                                if (!(inHead && (tVal.equals("s") || tVal.equals("c") || tVal.equals("a") || tVal.equals("l") || tVal.equals("u")))) {
-                                                    inHead = false;
-                                                    inPs = tVal.equals("playsnd");
-                                                    inCa = tVal.equals("changeanim") || tVal.equals("changeanim2");
-                                                    inExp = tVal.equals("explod") || tVal.equals("modifyexplod") || tVal.equals("superpause") || tVal.equals("pause") || tVal.equals("changestate") || tVal.equals("selfstate");
-                                                }
-                                            } else if ((inHead || inExp) && low.matches("^anim\\s*=.*")) {
-                                                int eqIdx = codePart.indexOf('=');
-                                                String rhs = codePart.substring(eqIdx + 1).trim();
-                                                if (!rhs.matches("(?i)^F\\s*\\d+.*")) {
-                                                    rhs = replaceIntTokensWithMap(rhs, animRemap, true);
-                                                    codePart = codePart.substring(0, eqIdx + 1) + " " + rhs;
-                                                }
-                                            } else if (inCa && low.matches("^value\\s*=.*")) {
-                                                int eqIdx = codePart.indexOf('=');
-                                                String rhs = codePart.substring(eqIdx + 1).trim();
-                                                if (!rhs.matches("(?i)^F\\s*\\d+.*")) {
-                                                    rhs = replaceIntTokensWithMap(rhs, animRemap, true);
-                                                    codePart = codePart.substring(0, eqIdx + 1) + " " + rhs;
-                                                }
-                                            } else {
-                                                java.util.regex.Matcher smSpark = sparkRepPat.matcher(codePart);
-                                                if (smSpark.find()) {
-                                                    try {
-                                                        int oldSp = Integer.parseInt(smSpark.group(2));
-                                                        if (animRemap.containsKey(oldSp)) {
-                                                            // 清除尾部 +(random%N) 等偏移表达式，防止命中火花漂移到目标角色其它动画造成永久残影
-                                                            String tail = smSpark.group(3).replaceFirst("^\\s*[+-]\\s*(?:\\([^\\r\\n;]*\\)|\\d+)", "");
-                                                            codePart = smSpark.group(1) + animRemap.get(oldSp) + tail;
+                                        java.util.regex.Pattern relAnimRepPat = java.util.regex.Pattern.compile("(?i)\\banim\\s*([+-])\\s*(\\d+)");
+                                        java.util.regex.Pattern relStToAnimPat = java.util.regex.Pattern.compile("(?i)\\bstateno\\s*(?:([+-])\\s*(\\d+))?");
+                                        int bsBaseAnim = (bs.anim >= 0) ? bs.anim : bs.stateNo;
+                                        for (String blk : splitCnsBlocks(bsRaw)) {
+                                            String blkTrimLow = blk.trim().toLowerCase();
+                                            boolean inHead = isCnsStatedefHeader(blkTrimLow);
+                                            String tVal = inHead ? "" : detectCnsBlockType(blk);
+                                            boolean inPs = tVal.equals("playsnd");
+                                            boolean inCa = tVal.equals("changeanim") || tVal.equals("changeanim2");
+                                            boolean inExp = tVal.equals("explod") || tVal.equals("modifyexplod") || tVal.equals("superpause") || tVal.equals("pause") || tVal.equals("changestate") || tVal.equals("selfstate");
+                                            String[] blkLines = blk.split("\n", -1);
+                                            int lastIdx = (blkLines.length > 0 && blkLines[blkLines.length - 1].isEmpty()) ? blkLines.length - 1 : blkLines.length;
+                                            for (int li = 0; li < lastIdx; li++) {
+                                                String line = blkLines[li];
+                                                int ci = line.indexOf(';');
+                                                String codePart = (ci >= 0 ? line.substring(0, ci) : line);
+                                                String cmtPart = (ci >= 0 ? line.substring(ci) : "");
+                                                String trimmed = codePart.trim();
+                                                String low = trimmed.toLowerCase();
+                                                if (isCnsStatedefHeader(low)) {
+                                                    codePart = "[Statedef " + mappedStNo + "]";
+                                                } else if (isCnsStateHeader(low) || low.startsWith("trigger")) {
+                                                    // 保持状态头和触发器原样（触发器交由下方 rewriteSkillCrossStateRefs 统一改写）
+                                                } else if (((inHead || inExp) && low.matches("^anim\\s*=.*")) || (inCa && low.matches("^value\\s*=.*"))) {
+                                                    int eqIdx = codePart.indexOf('=');
+                                                    String rhs = codePart.substring(eqIdx + 1).trim();
+                                                    if (!rhs.matches("(?i)^F\\s*\\d+.*")) {
+                                                        java.util.regex.Matcher rmA = relAnimRepPat.matcher(rhs);
+                                                        StringBuffer rsb = new StringBuffer();
+                                                        while (rmA.find()) {
+                                                            try {
+                                                                int d = Integer.parseInt(rmA.group(2));
+                                                                int origA = "+".equals(rmA.group(1)) ? (bsBaseAnim + d) : (bsBaseAnim - d);
+                                                                Integer mappedA = animRemap.get(origA);
+                                                                if (mappedA != null) {
+                                                                    rmA.appendReplacement(rsb, String.valueOf(mappedA));
+                                                                    continue;
+                                                                }
+                                                            } catch (Exception ignored) {}
+                                                            rmA.appendReplacement(rsb, java.util.regex.Matcher.quoteReplacement(rmA.group(0)));
                                                         }
-                                                    } catch (Exception ignored) {}
-                                                }
-                                                java.util.regex.Matcher pmAnim = projAnimRepPat.matcher(codePart);
-                                                if (pmAnim.find()) {
-                                                    String pRhs = pmAnim.group(2).trim();
-                                                    if (!pRhs.matches("(?i)^F\\s*\\d+.*")) {
-                                                        codePart = pmAnim.group(1) + replaceIntTokensWithMap(pRhs, animRemap, true);
+                                                        rmA.appendTail(rsb);
+                                                        rhs = rsb.toString();
+                                                        // 兼容 anim = StateNo / value = StateNo + 1 写法，防止状态号改号后播错目标角色同名动作
+                                                        java.util.regex.Matcher rmS = relStToAnimPat.matcher(rhs);
+                                                        StringBuffer ssb = new StringBuffer();
+                                                        while (rmS.find()) {
+                                                            try {
+                                                                int d = (rmS.group(2) != null) ? Integer.parseInt(rmS.group(2)) : 0;
+                                                                int origA = "-".equals(rmS.group(1)) ? (bs.stateNo - d) : (bs.stateNo + d);
+                                                                Integer mappedA = animRemap.get(origA);
+                                                                if (mappedA != null) {
+                                                                    rmS.appendReplacement(ssb, String.valueOf(mappedA));
+                                                                    continue;
+                                                                }
+                                                            } catch (Exception ignored) {}
+                                                            rmS.appendReplacement(ssb, java.util.regex.Matcher.quoteReplacement(rmS.group(0)));
+                                                        }
+                                                        rmS.appendTail(ssb);
+                                                        rhs = replaceIntTokensWithMap(ssb.toString(), animRemap, true);
+                                                        codePart = codePart.substring(0, eqIdx + 1) + " " + rhs;
                                                     }
-                                                }
-                                                if (!sndRemap.isEmpty()) {
-                                                    java.util.regex.Matcher m = sndRepPat.matcher(codePart);
-                                                    if (m.find()) {
-                                                        boolean isVal = m.group(1).trim().toLowerCase().startsWith("value");
-                                                        if (!isVal || inPs) {
-                                                            int[] mapped = sndRemap.get(m.group(2) + "," + m.group(4));
-                                                            if (mapped != null) {
-                                                                codePart = m.group(1) + mapped[0] + m.group(3) + mapped[1] + m.group(5);
+                                                } else {
+                                                    java.util.regex.Matcher smSpark = sparkRepPat.matcher(codePart);
+                                                    if (smSpark.find()) {
+                                                        try {
+                                                            int oldSp = Integer.parseInt(smSpark.group(2));
+                                                            if (animRemap.containsKey(oldSp)) {
+                                                                // 清除尾部 +(random%N) 等偏移表达式，防止命中火花漂移到目标角色其它动画造成永久残影
+                                                                String tail = smSpark.group(3).replaceFirst("^\\s*[+-]\\s*(?:\\([^\\r\\n;]*\\)|\\d+)", "");
+                                                                codePart = smSpark.group(1) + animRemap.get(oldSp) + tail;
+                                                            }
+                                                        } catch (Exception ignored) {}
+                                                    }
+                                                    java.util.regex.Matcher pmAnim = projAnimRepPat.matcher(codePart);
+                                                    if (pmAnim.find()) {
+                                                        String pRhs = pmAnim.group(2).trim();
+                                                        if (!pRhs.matches("(?i)^F\\s*\\d+.*")) {
+                                                            codePart = pmAnim.group(1) + replaceIntTokensWithMap(pRhs, animRemap, true);
+                                                        }
+                                                    }
+                                                    if (!sndRemap.isEmpty()) {
+                                                        java.util.regex.Matcher m = sndRepPat.matcher(codePart);
+                                                        if (m.find()) {
+                                                            boolean isVal = m.group(1).trim().toLowerCase().startsWith("value");
+                                                            if (!isVal || inPs) {
+                                                                int[] mapped = sndRemap.get(m.group(2) + "," + m.group(4));
+                                                                if (mapped != null) {
+                                                                    codePart = m.group(1) + mapped[0] + m.group(3) + mapped[1] + m.group(5);
+                                                                }
                                                             }
                                                         }
                                                     }
                                                 }
+                                                cnsOut.append(codePart).append(cmtPart).append("\n");
                                             }
-                                            cnsOut.append(codePart).append(cmtPart).append("\n");
                                         }
                                     }
 
-                                    // 同步改写所有捆绑父子状态间的交叉调用号、StateNo±N 相对跳转以及触发器中的 StateNo/Anim 引用
+                                    // 同步改写所有捆绑父子状态间的交叉调用号、StateNo±N 相对跳转、区间触发器以及触发器中的 StateNo/Anim 引用
                                     String cnsBodyStr = rewriteSkillCrossStateRefs(cnsOut.toString().trim(), bsIsZss, stateRemap, animRemap, bs.stateNo);
 
                                     // 全面防卡死 + 根治残影/分身/滞留飞刀/偏色保护（已捆绑的父子状态完整保留）
                                     if (!bsIsZss) {
-                                        java.util.ArrayList<String> rawBlocks = new java.util.ArrayList<>();
-                                        StringBuilder curBlk = new StringBuilder();
-                                        for (String sl : cnsBodyStr.split("\n", -1)) {
-                                            String lw = sl.trim().toLowerCase();
-                                            if ((isCnsStateHeader(lw) || isCnsStatedefHeader(lw)) && curBlk.length() > 0) {
-                                                rawBlocks.add(curBlk.toString());
-                                                curBlk.setLength(0);
-                                            }
-                                            curBlk.append(sl).append("\n");
-                                        }
-                                        if (curBlk.length() > 0) rawBlocks.add(curBlk.toString());
-
+                                        java.util.ArrayList<String> rawBlocks = splitCnsBlocks(cnsBodyStr);
 
                                         StringBuilder safeCns = new StringBuilder();
-                                        java.util.regex.Pattern pValNum = java.util.regex.Pattern.compile("(?i)^(\\s*(?:value|stateno)\\s*=\\s*)(\\d+)(.*)$");
-                                        java.util.regex.Pattern pP1St = java.util.regex.Pattern.compile("(?i)^(\\s*p1stateno\\s*=\\s*)(\\d+)(.*)$");
+                                        // 仅匹配纯整数字面量，避免误杀 value = 1000 + var(5) / ifelse(...) 等动态表达式
+                                        java.util.regex.Pattern pValNum = java.util.regex.Pattern.compile("(?i)^(\\s*(?:value|stateno)\\s*=\\s*)(\\d+)(\\s*)$");
+                                        java.util.regex.Pattern pP1St = java.util.regex.Pattern.compile("(?i)^(\\s*p1stateno\\s*=\\s*)(\\d+)(\\s*)$");
                                         for (String blk : rawBlocks) {
+
                                             String curScType = "";
                                             java.util.regex.Matcher tm = java.util.regex.Pattern.compile("(?im)^\\s*type\\s*=\\s*([a-z0-9_]+)").matcher(blk);
                                             if (tm.find()) curScType = tm.group(1).toLowerCase();
@@ -10504,9 +10900,9 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                         ? (!existOldKey.isEmpty() ? existOldKey : baseSkillKey)
                                         : (hasExistingClone ? (baseSkillKey + "_" + entryNewStateNo) : baseSkillKey);
                                 // 为 CNS 移植技能追加：1) 从源角色 -2/-3 提取的技能专属联动控制器；2) 防放完技能回 State 0 后 Ctrl=0 锁死的终极保险
+                                 StringBuilder neg2InnerControllers = new StringBuilder();
                                 if (!srcIsZss) {
-                                    StringBuilder neg2Out = new StringBuilder();
-                                    neg2Out.append("\n\n; === [自动移植联动与防卡死保险] ").append(cmdName).append(" ===\n[Statedef -2]\n");
+                                    neg2InnerControllers.append("\n; === [自动移植联动与防卡死保险] ").append(cmdName).append(" ===\n");
                                     StringBuilder prevCond = new StringBuilder();
                                     int pCnt = 0;
                                     for (Integer mappedNo : stateRemap.values()) {
@@ -10514,62 +10910,66 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                         prevCond.append("PrevStateNo = ").append(mappedNo);
                                     }
                                     if (prevCond.length() > 0) {
-                                        neg2Out.append("[State -2, IK_FixStuckCtrl_").append(entryNewStateNo).append("]\n")
+                                        neg2InnerControllers.append("[State -2, IK_FixStuckCtrl_").append(entryNewStateNo).append("]\n")
                                                .append("type = CtrlSet\n")
                                                .append("trigger1 = !IsHelper && StateNo = 0 && Ctrl = 0 && Time >= 2 && (").append(prevCond).append(")\n")
                                                .append("value = 1\n\n");
                                     }
+                                    java.util.regex.Pattern nbSndPat = java.util.regex.Pattern.compile("(?i)^(\\s*(?:value|hitsound|guardsound|sound)\\s*=\\s*(?:S\\s*)?)(\\d+)(\\s*,\\s*)(\\d+)(.*)$");
+                                    java.util.regex.Pattern nbSparkPat = java.util.regex.Pattern.compile("(?i)^(\\s*(?:sparkno|guard\\.sparkno)\\s*=\\s*S\\s*)(\\d+)(.*)$");
+                                    java.util.regex.Pattern nbProjPat = java.util.regex.Pattern.compile("(?i)^(\\s*(?:projanim|projhitanim|projremanim|projcancelanim)\\s*=\\s*)(.+)$");
                                     for (String nb : extractedNeg2Blocks) {
                                         String rwNb = rewriteSkillCrossStateRefs(nb, false, stateRemap, animRemap);
                                         StringBuilder nbOut = new StringBuilder();
-                                        String nbType = "";
-                                        java.util.regex.Pattern nbSndPat = java.util.regex.Pattern.compile("(?i)^(\\s*(?:value|hitsound|guardsound|sound)\\s*=\\s*(?:S\\s*)?)(\\d+)(\\s*,\\s*)(\\d+)(.*)$");
-                                        java.util.regex.Pattern nbSparkPat = java.util.regex.Pattern.compile("(?i)^(\\s*(?:sparkno|guard\\.sparkno)\\s*=\\s*S\\s*)(\\d+)(.*)$");
-                                        java.util.regex.Pattern nbProjPat = java.util.regex.Pattern.compile("(?i)^(\\s*(?:projanim|projhitanim|projremanim|projcancelanim)\\s*=\\s*)(.+)$");
-                                        for (String nbl : rwNb.split("\n", -1)) {
-                                            int ci = nbl.indexOf(';');
-                                            String cp = (ci >= 0 ? nbl.substring(0, ci) : nbl);
-                                            String cm = (ci >= 0 ? nbl.substring(ci) : "");
-                                            String low = cp.trim().toLowerCase();
-                                            if (isCnsStateHeader(low) || isCnsStatedefHeader(low)) nbType = "";
-                                            else if (low.matches("^type\\s*=\\s*[a-z0-9_]+$")) nbType = low.substring(low.indexOf('=') + 1).trim();
-                                            else if (low.matches("^anim\\s*=.*") && (nbType.equals("explod") || nbType.equals("modifyexplod") || nbType.equals("superpause") || nbType.equals("pause") || nbType.equals("changestate") || nbType.equals("selfstate"))) {
-                                                int eqIdx = cp.indexOf('=');
-                                                String rhs = cp.substring(eqIdx + 1).trim();
-                                                if (!rhs.matches("(?i)^F\\s*\\d+.*")) cp = cp.substring(0, eqIdx + 1) + " " + replaceIntTokensWithMap(rhs, animRemap, true);
-                                            } else if (low.matches("^value\\s*=.*") && (nbType.equals("changeanim") || nbType.equals("changeanim2"))) {
-                                                int eqIdx = cp.indexOf('=');
-                                                String rhs = cp.substring(eqIdx + 1).trim();
-                                                if (!rhs.matches("(?i)^F\\s*\\d+.*")) cp = cp.substring(0, eqIdx + 1) + " " + replaceIntTokensWithMap(rhs, animRemap, true);
-                                            } else {
-                                                java.util.regex.Matcher sm = nbSparkPat.matcher(cp);
-                                                if (sm.find()) {
-                                                    try {
-                                                        Integer na = animRemap.get(Integer.parseInt(sm.group(2)));
-                                                        if (na != null) cp = sm.group(1) + na + sm.group(3);
-                                                    } catch (Exception ignored) {}
-                                                }
-                                                java.util.regex.Matcher pm = nbProjPat.matcher(cp);
-                                                if (pm.find()) {
-                                                    String pRhs = pm.group(2).trim();
-                                                    if (!pRhs.matches("(?i)^F\\s*\\d+.*")) cp = pm.group(1) + replaceIntTokensWithMap(pRhs, animRemap, true);
-                                                }
-                                                if (!sndRemap.isEmpty()) {
-                                                    java.util.regex.Matcher mS = nbSndPat.matcher(cp);
-                                                    if (mS.find()) {
-                                                        boolean isVal = mS.group(1).trim().toLowerCase().startsWith("value");
-                                                        if (!isVal || nbType.equals("playsnd")) {
-                                                            int[] mapped = sndRemap.get(mS.group(2) + "," + mS.group(4));
-                                                            if (mapped != null) cp = mS.group(1) + mapped[0] + mS.group(3) + mapped[1] + mS.group(5);
+                                        for (String nbBlk : splitCnsBlocks(rwNb)) {
+                                            String nbType = detectCnsBlockType(nbBlk);
+                                            String[] nbLines = nbBlk.split("\n", -1);
+                                            int lastIdx = (nbLines.length > 0 && nbLines[nbLines.length - 1].isEmpty()) ? nbLines.length - 1 : nbLines.length;
+                                            for (int li = 0; li < lastIdx; li++) {
+                                                String nbl = nbLines[li];
+                                                int ci = nbl.indexOf(';');
+                                                String cp = (ci >= 0 ? nbl.substring(0, ci) : nbl);
+                                                String cm = (ci >= 0 ? nbl.substring(ci) : "");
+                                                String low = cp.trim().toLowerCase();
+                                                if (isCnsStateHeader(low) || isCnsStatedefHeader(low) || low.startsWith("trigger")) {
+                                                    // 保留头行与触发器
+                                                } else if (low.matches("^anim\\s*=.*") && (nbType.equals("explod") || nbType.equals("modifyexplod") || nbType.equals("superpause") || nbType.equals("pause") || nbType.equals("changestate") || nbType.equals("selfstate"))) {
+                                                    int eqIdx = cp.indexOf('=');
+                                                    String rhs = cp.substring(eqIdx + 1).trim();
+                                                    if (!rhs.matches("(?i)^F\\s*\\d+.*")) cp = cp.substring(0, eqIdx + 1) + " " + replaceIntTokensWithMap(rhs, animRemap, true);
+                                                } else if (low.matches("^value\\s*=.*") && (nbType.equals("changeanim") || nbType.equals("changeanim2"))) {
+                                                    int eqIdx = cp.indexOf('=');
+                                                    String rhs = cp.substring(eqIdx + 1).trim();
+                                                    if (!rhs.matches("(?i)^F\\s*\\d+.*")) cp = cp.substring(0, eqIdx + 1) + " " + replaceIntTokensWithMap(rhs, animRemap, true);
+                                                } else {
+                                                    java.util.regex.Matcher sm = nbSparkPat.matcher(cp);
+                                                    if (sm.find()) {
+                                                        try {
+                                                            Integer na = animRemap.get(Integer.parseInt(sm.group(2)));
+                                                            if (na != null) cp = sm.group(1) + na + sm.group(3);
+                                                        } catch (Exception ignored) {}
+                                                    }
+                                                    java.util.regex.Matcher pm = nbProjPat.matcher(cp);
+                                                    if (pm.find()) {
+                                                        String pRhs = pm.group(2).trim();
+                                                        if (!pRhs.matches("(?i)^F\\s*\\d+.*")) cp = pm.group(1) + replaceIntTokensWithMap(pRhs, animRemap, true);
+                                                    }
+                                                    if (!sndRemap.isEmpty()) {
+                                                        java.util.regex.Matcher mS = nbSndPat.matcher(cp);
+                                                        if (mS.find()) {
+                                                            boolean isVal = mS.group(1).trim().toLowerCase().startsWith("value");
+                                                            if (!isVal || nbType.equals("playsnd")) {
+                                                                int[] mapped = sndRemap.get(mS.group(2) + "," + mS.group(4));
+                                                                if (mapped != null) cp = mS.group(1) + mapped[0] + mS.group(3) + mapped[1] + mS.group(5);
+                                                            }
                                                         }
                                                     }
                                                 }
+                                                nbOut.append(cp).append(cm).append("\n");
                                             }
-                                            nbOut.append(cp).append(cm).append("\n");
                                         }
-                                        neg2Out.append(nbOut.toString().trim()).append("\n\n");
+                                        neg2InnerControllers.append(nbOut.toString().trim()).append("\n\n");
                                     }
-                                    allStatesBlock.append(neg2Out);
                                 }
                                 final String stateCmtPfx = srcIsZss ? "# " : "; ";
                                 String wrappedStatesBlock = "\n" + stateCmtPfx + "[IK_CLONE_BEGIN:" + activeSkillKey + "] cmd=" + cmdName + " entry=" + entryNewStateNo
@@ -10615,17 +11015,31 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                     File cnsBak = new File(writeStateFile.getAbsolutePath() + ".bak");
                                     if (!cnsBak.exists()) copyFileToSandbox(writeStateFile, cnsBak);
                                 }
-                                if (doOverwrite && writeStateFile.exists()) {
-                                    String cleanedSt = stripClonedSkillBlocks(readTextAutoCharset(writeStateFile), activeSkillKey, existOldCmd);
-                                    try (FileOutputStream fos = new FileOutputStream(writeStateFile, false)) { fos.write((cleanedSt + wrappedStatesBlock).getBytes("UTF-8")); }
-                                } else {
-                                    try (FileOutputStream fos = new FileOutputStream(writeStateFile, true)) { fos.write(wrappedStatesBlock.getBytes("UTF-8")); }
+                                String existingStateTxt = writeStateFile.exists() ? readTextAutoCharset(writeStateFile) : "";
+                                if (doOverwrite && !existingStateTxt.isEmpty()) {
+                                    existingStateTxt = stripClonedSkillBlocks(existingStateTxt, activeSkillKey, existOldCmd);
+                                    existingStateTxt = stripClonedSkillBlocks(existingStateTxt, activeSkillKey + "_NEG2", null);
                                 }
+                                String finalStateTxt = existingStateTxt + wrappedStatesBlock;
+                                // 将 -2 联动与防卡死控制器安全合并注入目标已有的 [Statedef -2] 中，彻底避免重复声明 [Statedef -2] 覆盖目标角色或其他已移植技能的 -2
+                                if (!srcIsZss && neg2InnerControllers.length() > 0) {
+                                    String wrappedNeg2Inner = "\n; [IK_CLONE_BEGIN:" + activeSkillKey + "_NEG2] cmd=" + cmdName + " entry=" + entryNewStateNo + "\n"
+                                            + neg2InnerControllers.toString()
+                                            + "; [IK_CLONE_END:" + activeSkillKey + "_NEG2]\n";
+                                    java.util.regex.Matcher neg2HdrM = java.util.regex.Pattern.compile("(?im)^\\s*\\[\\s*statedef\\s+-2\\s*\\][^\\r\\n]*\\r?\\n?").matcher(finalStateTxt);
+                                    if (neg2HdrM.find()) {
+                                        finalStateTxt = finalStateTxt.substring(0, neg2HdrM.end()) + wrappedNeg2Inner + finalStateTxt.substring(neg2HdrM.end());
+                                    } else {
+                                        finalStateTxt = finalStateTxt + "\n\n[Statedef -2]\n" + wrappedNeg2Inner;
+                                    }
+                                }
+                                try (FileOutputStream fos = new FileOutputStream(writeStateFile, false)) { fos.write(finalStateTxt.getBytes("UTF-8")); }
 
-                                // ④ 同步改写全部 AIR 动作块（主动作 + 全部 Explod/火花/飞道子动作）并写入目标 .air（覆盖模式先清理旧块）
+                                // ④ 同步改写全部 AIR 动作块（主动作 + 全部 Explod/火花/飞道子动作 + Copy Action 重映射）并写入目标 .air（覆盖模式先清理旧块）
                                 int airWrittenCnt = 0;
                                 if (!animRemap.isEmpty() && tAir != null && tAir.exists()) {
                                     StringBuilder allAirAppend = new StringBuilder();
+                                    java.util.regex.Pattern airCopyRepPat = java.util.regex.Pattern.compile("(?i)^(\\s*copy\\s+action\\s+)(\\d+)(.*)$");
                                     for (java.util.Map.Entry<Integer, Integer> am : animRemap.entrySet()) {
                                         int oa = am.getKey(), na = am.getValue();
                                         String airRaw = airActionRawText.containsKey(oa) ? airActionRawText.get(oa).replace("\r\n", "\n") : "";
@@ -10637,6 +11051,14 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                             String trimmed = line.trim();
                                             if (trimmed.toLowerCase().matches("^\\[\\s*begin\\s+action\\b.*")) {
                                                 line = "[Begin Action " + na + "]";
+                                            } else if (trimmed.toLowerCase().matches("^copy\\s+action\\s+\\d+.*")) {
+                                                java.util.regex.Matcher cpm = airCopyRepPat.matcher(line);
+                                                if (cpm.find()) {
+                                                    try {
+                                                        Integer mappedCopy = animRemap.get(Integer.parseInt(cpm.group(2)));
+                                                        if (mappedCopy != null) line = cpm.group(1) + mappedCopy + cpm.group(3);
+                                                    } catch (Exception ignored) {}
+                                                }
                                             } else if (scaleActive && trimmed.toLowerCase().startsWith("clsn")) {
                                                 java.util.regex.Matcher cm = clsnLinePat.matcher(line);
                                                 if (cm.find()) {
@@ -10673,6 +11095,7 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                                     .append(rewrittenAir.toString().trim()).append("\n");
                                         airWrittenCnt++;
                                     }
+
                                     if (airWrittenCnt > 0) {
                                         File airBak = new File(tAir.getAbsolutePath() + ".bak");
                                         if (!airBak.exists()) copyFileToSandbox(tAir, airBak);
