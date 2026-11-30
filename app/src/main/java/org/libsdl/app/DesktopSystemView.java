@@ -4913,25 +4913,264 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
     }
 
 
-    // 自动关闭当前游戏 save/config.ini 中的 PngSpriteFilter，防止 Ikemen GO 对 SFFv2 PNG32 精灵施加双线性模糊
+    // 自动关闭当前游戏 save/config.ini 与 save/config.json 中的 PngSpriteFilter，防止 Ikemen GO 对回退的 PNG32 精灵施加双线性模糊
     private void ensureCrispPngSpriteFilter() {
         try {
             String basePath = SDLActivity.getCurrentGamePath();
             if (basePath == null) basePath = "";
             if (basePath.isEmpty()) return;
-            File cfg = new File(basePath, "save/config.ini");
-            if (!cfg.exists() || !cfg.isFile()) return;
-            String raw = readTextAutoCharset(cfg);
-            if (raw.isEmpty()) return;
-            String normalized = raw.replace("\r\n", "\n");
-            java.util.regex.Pattern p = java.util.regex.Pattern.compile("(?im)^(\\s*PngSpriteFilter\\s*=\\s*)(true|1)(\\s*(?:;.*)?)$");
-            if (p.matcher(normalized).find()) {
-                String updated = p.matcher(normalized).replaceAll("$1false$3");
-                try (FileOutputStream fos = new FileOutputStream(cfg, false)) {
-                    fos.write(updated.getBytes("UTF-8"));
+            File cfgIni = new File(basePath, "save/config.ini");
+            if (cfgIni.exists() && cfgIni.isFile()) {
+                String raw = readTextAutoCharset(cfgIni);
+                if (!raw.isEmpty()) {
+                    String normalized = raw.replace("\r\n", "\n");
+                    java.util.regex.Pattern p = java.util.regex.Pattern.compile("(?im)^(\\s*PngSpriteFilter\\s*=\\s*)(true|1)(\\s*(?:;.*)?)$");
+                    if (p.matcher(normalized).find()) {
+                        String updated = p.matcher(normalized).replaceAll("$1false$3");
+                        try (FileOutputStream fos = new FileOutputStream(cfgIni, false)) {
+                            fos.write(updated.getBytes("UTF-8"));
+                        }
+                    }
+                }
+            }
+            File cfgJson = new File(basePath, "save/config.json");
+            if (cfgJson.exists() && cfgJson.isFile()) {
+                String rawJson = readTextAutoCharset(cfgJson);
+                if (!rawJson.isEmpty()) {
+                    java.util.regex.Pattern pj = java.util.regex.Pattern.compile("(\"PngSpriteFilter\"\\s*:\\s*)true\\b");
+                    if (pj.matcher(rawJson).find()) {
+                        String updatedJson = pj.matcher(rawJson).replaceAll("$1false");
+                        try (FileOutputStream fos = new FileOutputStream(cfgJson, false)) {
+                            fos.write(updatedJson.getBytes("UTF-8"));
+                        }
+                    }
                 }
             }
         } catch (Throwable ignored) {}
+    }
+
+    private static final class PendingIndexedSffSprite {
+        final int origGroup, origItem;
+        final int group, item;
+        final int width, height;
+        final short axisX, axisY;
+        final byte[] indices;
+        final byte[] paletteRgba;
+        final String paletteKey;
+        final byte[] fallbackPngBytes;
+        PendingIndexedSffSprite(int og, int oi, int g, int it, int w, int h, short ax, short ay,
+                                byte[] idx, byte[] palRgba, String palKey, byte[] fbPng) {
+            this.origGroup = og; this.origItem = oi;
+            this.group = g; this.item = it;
+            this.width = w; this.height = h;
+            this.axisX = ax; this.axisY = ay;
+            this.indices = idx; this.paletteRgba = palRgba;
+            this.paletteKey = palKey; this.fallbackPngBytes = fbPng;
+        }
+    }
+
+    // 若像素图满足无半透明通道且不透明颜色数 <= 255，则无损编码为原生 8-bit 索引色表精灵（绕开 Ikemen GO 的 PngSpriteFilter，确保 100% 锐利像素画质）
+    private PendingIndexedSffSprite tryEncodeExactIndexed8(Bitmap bmp, int og, int oi, int ng, int ni, short ax, short ay, byte[] fbPng) {
+        if (bmp == null) return null;
+        int w = bmp.getWidth(), h = bmp.getHeight();
+        if (w <= 0 || h <= 0 || w > 65535 || h > 65535) return null;
+        long total = (long) w * (long) h;
+        if (total > 16L * 1024L * 1024L) return null;
+        int[] pixels = new int[w * h];
+        bmp.getPixels(pixels, 0, w, 0, 0, w, h);
+        java.util.LinkedHashMap<Integer, Integer> colorToIdx = new java.util.LinkedHashMap<>();
+        byte[] indices = new byte[pixels.length];
+        for (int i = 0; i < pixels.length; i++) {
+            int argb = pixels[i];
+            int a = (argb >>> 24) & 0xFF;
+            if (a == 0) {
+                indices[i] = 0;
+            } else if (a == 255) {
+                int rgb = argb & 0x00FFFFFF;
+                Integer idx = colorToIdx.get(rgb);
+                if (idx == null) {
+                    int nextIdx = colorToIdx.size() + 1;
+                    if (nextIdx > 255) return null; // 超过 255 色，回退真彩 PNG32
+                    colorToIdx.put(rgb, nextIdx);
+                    idx = nextIdx;
+                }
+                indices[i] = (byte) (idx & 0xFF);
+            } else {
+                return null; // 含半透明抗锯齿/光效，回退真彩 PNG32
+            }
+        }
+        byte[] palRgba = new byte[256 * 4];
+        StringBuilder keySb = new StringBuilder(colorToIdx.size() * 7);
+        for (java.util.Map.Entry<Integer, Integer> ce : colorToIdx.entrySet()) {
+            int rgb = ce.getKey();
+            int idx = ce.getValue();
+            int off = idx * 4;
+            palRgba[off]     = (byte) ((rgb >>> 16) & 0xFF);
+            palRgba[off + 1] = (byte) ((rgb >>> 8) & 0xFF);
+            palRgba[off + 2] = (byte) (rgb & 0xFF);
+            palRgba[off + 3] = (byte) 0xFF;
+            keySb.append(Integer.toHexString(rgb)).append(',');
+        }
+        return new PendingIndexedSffSprite(og, oi, ng, ni, w, h, ax, ay, indices, palRgba, keySb.toString(), fbPng);
+    }
+
+    // 直接将 8-bit 索引精灵（fmt=0 Raw8, coldepth=8）与去重色表节点无损追加到 SFFv2 容器，不改动目标角色任何原有精灵或色表
+    private int appendIndexedSpritesToSffV2(String sffPath, List<PendingIndexedSffSprite> sprites) {
+        if (sffPath == null || sprites == null || sprites.isEmpty()) return 0;
+        File sffFile = new File(sffPath);
+        if (!sffFile.exists() || !sffFile.isFile() || sffFile.length() < 68) return 0;
+        File tmpOut = new File(sffFile.getParentFile(), sffFile.getName() + ".idxtmp");
+        try {
+            byte[] header512 = new byte[512];
+            long fileLen = sffFile.length();
+            int origSpriteOffset, origSpriteTotal, origPalOffset, origPalTotal;
+            int origLdataOffset, origLdataLen, origTdataOffset, origTdataLen;
+            byte[] origSpriteNodes, origPalNodes, origLdata, origTdata;
+            int maxExistingPalGroup = 7199;
+            try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(sffFile, "r")) {
+                int hdrRead = (int) Math.min(512L, fileLen);
+                raf.readFully(header512, 0, hdrRead);
+                String sig = new String(header512, 0, 12, "ISO-8859-1");
+                if (!"ElecbyteSpr\0".equals(sig)) return 0;
+                int verhi = header512[15] & 0xFF;
+                if (verhi != 2) return 0; // 仅处理 SFFv2
+                java.nio.ByteBuffer hb = java.nio.ByteBuffer.wrap(header512).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                origSpriteOffset = hb.getInt(36);
+                origSpriteTotal  = hb.getInt(40);
+                origPalOffset    = hb.getInt(44);
+                origPalTotal     = hb.getInt(48);
+                origLdataOffset  = hb.getInt(52);
+                origLdataLen     = hb.getInt(56);
+                origTdataOffset  = hb.getInt(60);
+                origTdataLen     = hb.getInt(64);
+                if (origSpriteTotal < 0 || origPalTotal < 0 || origLdataLen < 0 || origTdataLen < 0) return 0;
+                if (origSpriteTotal + sprites.size() > 65535) return 0;
+                long spBytesLen = (long) origSpriteTotal * 28L;
+                long palBytesLen = (long) origPalTotal * 16L;
+                if (origSpriteTotal > 0 && ((long) origSpriteOffset < 0 || (long) origSpriteOffset + spBytesLen > fileLen)) return 0;
+                if (origPalTotal > 0 && ((long) origPalOffset < 0 || (long) origPalOffset + palBytesLen > fileLen)) return 0;
+                if (origLdataLen > 0 && ((long) origLdataOffset < 0 || (long) origLdataOffset + (long) origLdataLen > fileLen)) return 0;
+                if (origTdataLen > 0 && ((long) origTdataOffset < 0 || (long) origTdataOffset + (long) origTdataLen > fileLen)) return 0;
+
+                origSpriteNodes = new byte[(int) spBytesLen];
+                if (spBytesLen > 0) { raf.seek(origSpriteOffset); raf.readFully(origSpriteNodes); }
+                origPalNodes = new byte[(int) palBytesLen];
+                if (palBytesLen > 0) {
+                    raf.seek(origPalOffset);
+                    raf.readFully(origPalNodes);
+                    java.nio.ByteBuffer pb = java.nio.ByteBuffer.wrap(origPalNodes).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                    for (int i = 0; i < origPalTotal; i++) {
+                        int pg = pb.getShort(i * 16) & 0xFFFF;
+                        if (pg > maxExistingPalGroup && pg < 65000) maxExistingPalGroup = pg;
+                    }
+                }
+                origLdata = new byte[origLdataLen];
+                if (origLdataLen > 0) { raf.seek(origLdataOffset); raf.readFully(origLdata); }
+                origTdata = new byte[origTdataLen];
+                if (origTdataLen > 0) { raf.seek(origTdataOffset); raf.readFully(origTdata); }
+            }
+
+            // 对本次追加的精灵色表去重
+            java.util.LinkedHashMap<String, Integer> palKeyToNewIdx = new java.util.LinkedHashMap<>();
+            List<byte[]> newPals = new ArrayList<>();
+            int[] spritePalIdx = new int[sprites.size()];
+            for (int i = 0; i < sprites.size(); i++) {
+                PendingIndexedSffSprite sp = sprites.get(i);
+                Integer localIdx = palKeyToNewIdx.get(sp.paletteKey);
+                if (localIdx == null) {
+                    localIdx = newPals.size();
+                    palKeyToNewIdx.put(sp.paletteKey, localIdx);
+                    newPals.add(sp.paletteRgba);
+                }
+                spritePalIdx[i] = origPalTotal + localIdx;
+            }
+            if (origPalTotal + newPals.size() > 65535) return 0;
+
+            int newSpriteTotal = origSpriteTotal + sprites.size();
+            int newPalTotal = origPalTotal + newPals.size();
+            int newSpriteOffset = 512;
+            int newPalOffset = newSpriteOffset + newSpriteTotal * 28;
+            int newLdataOffset = newPalOffset + newPalTotal * 16;
+            int newLdataLen = origLdataLen + newPals.size() * 1024;
+            int newTdataOffset = newLdataOffset + newLdataLen;
+            int addedTdataLen = 0;
+            for (PendingIndexedSffSprite sp : sprites) addedTdataLen += sp.indices.length;
+            int newTdataLen = origTdataLen + addedTdataLen;
+
+            java.nio.ByteBuffer newHdr = java.nio.ByteBuffer.wrap(header512).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            newHdr.putInt(36, newSpriteOffset);
+            newHdr.putInt(40, newSpriteTotal);
+            newHdr.putInt(44, newPalOffset);
+            newHdr.putInt(48, newPalTotal);
+            newHdr.putInt(52, newLdataOffset);
+            newHdr.putInt(56, newLdataLen);
+            newHdr.putInt(60, newTdataOffset);
+            newHdr.putInt(64, newTdataLen);
+
+            byte[] addedSpriteNodes = new byte[sprites.size() * 28];
+            java.nio.ByteBuffer sb = java.nio.ByteBuffer.wrap(addedSpriteNodes).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            int curTdataOff = origTdataLen;
+            for (int i = 0; i < sprites.size(); i++) {
+                PendingIndexedSffSprite sp = sprites.get(i);
+                int off = i * 28;
+                sb.putShort(off, (short) (sp.group & 0xFFFF));
+                sb.putShort(off + 2, (short) (sp.item & 0xFFFF));
+                sb.putShort(off + 4, (short) (sp.width & 0xFFFF));
+                sb.putShort(off + 6, (short) (sp.height & 0xFFFF));
+                sb.putShort(off + 8, sp.axisX);
+                sb.putShort(off + 10, sp.axisY);
+                sb.putShort(off + 12, (short) 0);       // linkIndex
+                sb.put(off + 14, (byte) 0);             // fmt = 0 (Raw 8-bit)
+                sb.put(off + 15, (byte) 8);             // coldepth = 8 (索引色表，不触发 PngSpriteFilter)
+                sb.putInt(off + 16, curTdataOff);       // offset relative to tdata
+                sb.putInt(off + 20, sp.indices.length); // dataLen = width * height
+                sb.putShort(off + 24, (short) (spritePalIdx[i] & 0xFFFF));
+                sb.putShort(off + 26, (short) 1);       // flags = 1 (stored in tdata)
+                curTdataOff += sp.indices.length;
+            }
+
+            byte[] addedPalNodes = new byte[newPals.size() * 16];
+            java.nio.ByteBuffer pb = java.nio.ByteBuffer.wrap(addedPalNodes).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            int basePalGroup = maxExistingPalGroup + 1;
+            for (int i = 0; i < newPals.size(); i++) {
+                int off = i * 16;
+                int pg = basePalGroup + (i / 256);
+                int pi = i % 256;
+                pb.putShort(off, (short) (pg & 0xFFFF));
+                pb.putShort(off + 2, (short) (pi & 0xFFFF));
+                pb.putShort(off + 4, (short) 256);
+                pb.putShort(off + 6, (short) 0);
+                pb.putInt(off + 8, origLdataLen + i * 1024);
+                pb.putInt(off + 12, 1024);
+            }
+
+            try (FileOutputStream fos = new FileOutputStream(tmpOut, false)) {
+                fos.write(header512);
+                if (origSpriteNodes.length > 0) fos.write(origSpriteNodes);
+                fos.write(addedSpriteNodes);
+                if (origPalNodes.length > 0) fos.write(origPalNodes);
+                fos.write(addedPalNodes);
+                if (origLdata.length > 0) fos.write(origLdata);
+                for (byte[] pBytes : newPals) fos.write(pBytes);
+                if (origTdata.length > 0) fos.write(origTdata);
+                for (PendingIndexedSffSprite sp : sprites) fos.write(sp.indices);
+                fos.flush();
+            }
+            if (!tmpOut.renameTo(sffFile)) {
+                try (FileInputStream fis = new FileInputStream(tmpOut);
+                     FileOutputStream fos = new FileOutputStream(sffFile, false)) {
+                    byte[] cpBuf = new byte[65536];
+                    int r;
+                    while ((r = fis.read(cpBuf)) != -1) fos.write(cpBuf, 0, r);
+                    fos.flush();
+                }
+                tmpOut.delete();
+            }
+            return sprites.size();
+        } catch (Throwable ignored) {
+            if (tmpOut.exists()) tmpOut.delete();
+            return 0;
+        }
     }
 
     // 安全删除 SFF 帧：优先调用底层 API，若对 SFFv2.01 失败则自动走纯 Java 无损二进制节点剔除兜底
@@ -10387,6 +10626,14 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                 java.util.HashSet<Integer> p2CustomStates = new java.util.HashSet<>();
                                 java.util.ArrayDeque<Integer> p2StateQ = new java.util.ArrayDeque<>();
                                 for (CharStateItem bs : bundleStates) {
+                                    if (bs.stateNo != entryStateItem.stateNo && stateRemap.containsKey(bs.stateNo) && bs.codePreview != null) {
+                                        String bsCode = bs.codePreview;
+                                        boolean looksLikeP2HitState = java.util.regex.Pattern.compile("(?im)^\\s*movetype\\s*=\\s*H\\b").matcher(bsCode).find()
+                                                || java.util.regex.Pattern.compile("(?i)\\b(?:type\\s*=\\s*(?:changeanim2|selfstate)|changeanim2\\s*\\{|selfstate\\s*\\{)").matcher(bsCode).find();
+                                        if (looksLikeP2HitState && p2CustomStates.add(bs.stateNo)) {
+                                            p2StateQ.add(bs.stateNo);
+                                        }
+                                    }
                                     for (java.util.Map.Entry<Integer, String> re : extractSkillCallRefs(bs).entrySet()) {
                                         String rv = re.getValue();
                                         if (rv != null && (rv.contains("p2stateno") || rv.contains("TargetState"))) {
@@ -10430,13 +10677,19 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                             }
                                         }
                                     } else {
-                                        // 仅沿 ChangeState 追踪后续受击链，绝不追踪 SelfState（SelfState 归还给对手自身 CNS）
+                                        // 沿 ChangeState（含配套 VarSet 动态跳转）追踪后续受击链，绝不追踪 SelfState（SelfState 归还给对手自身 CNS）
+                                        StringBuilder p2CsOnly = new StringBuilder();
                                         for (String blk : splitCnsBlocks(p2Item.codePreview)) {
-                                            if (!"changestate".equals(detectCnsBlockType(blk))) continue;
+                                            String bt = detectCnsBlockType(blk);
+                                            if ("changestate".equals(bt) || "varset".equals(bt)) {
+                                                p2CsOnly.append(blk).append("\n");
+                                            }
+                                        }
+                                        if (p2CsOnly.length() > 0) {
                                             CharStateItem tmpCs = new CharStateItem();
                                             tmpCs.stateNo = curP2No;
                                             tmpCs.sourceFile = p2Item.sourceFile;
-                                            tmpCs.codePreview = blk;
+                                            tmpCs.codePreview = p2CsOnly.toString();
                                             for (Integer nxt : extractSkillCallRefs(tmpCs).keySet()) {
                                                 if (nxt != entryStateItem.stateNo && stateRemap.containsKey(nxt) && p2CustomStates.add(nxt)) {
                                                     p2StateQ.add(nxt);
@@ -10566,17 +10819,19 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                                 if (sc.isEmpty()) continue;
                                                 String slow = sc.toLowerCase();
                                                 if (isCnsStateHeader(slow) || isCnsStatedefHeader(slow)) continue;
-                                                if (slow.startsWith("trigger")) {
+                                                                                                if (slow.startsWith("trigger")) {
                                                     if (!chunkIsP2) {
                                                         java.util.regex.Matcher tmA = trigAnimRefPat.matcher(sc);
                                                         while (tmA.find()) {
                                                             try {
                                                                 int a = Integer.parseInt(tmA.group(1));
-                                                                if (a >= 100 && airActionRawText.containsKey(a)) { extraAnims.add(a); normalP1Anims.add(a); }
+                                                                // 触发器里的 Anim = X 可能是 P2/Target 的受击动画判断（如 P2, Anim = 3020），绝不能加入 normalP1Anims 破坏 ChangeAnim2 保护！
+                                                                if (a >= 100 && airActionRawText.containsKey(a)) { extraAnims.add(a); }
                                                             } catch (Exception ignored) {}
                                                         }
                                                     }
-                                                } else {
+                                                }
+else {
                                                     java.util.regex.Matcher ms = pSparkS.matcher(sc);
                                                     if (ms.find()) { try { int a = Integer.parseInt(ms.group(1)); extraAnims.add(a); normalP1Anims.add(a); } catch (Exception ignored) {} }
                                                     java.util.regex.Matcher ma = pAnimExpr.matcher(sc);
@@ -10768,9 +11023,13 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                             if (tf.group > maxG && tf.group < 9000) maxG = tf.group;
                                         }
                                         UniversalSffDecoder srcSffDecoder = new UniversalSffDecoder(sffFileRef[0], tmpDir, srcActPath, srcDefPalNo);
+                                        List<PendingIndexedSffSprite> pendingIndexedList = new ArrayList<>();
+                                        BitmapFactory.Options crispDecOpts = new BitmapFactory.Options();
+                                        crispDecOpts.inScaled = false;
+                                        crispDecOpts.inPreferredConfig = Bitmap.Config.ARGB_8888;
                                         for (java.util.Map.Entry<String, int[]> en : uniqSff.entrySet()) {
                                             int og = en.getValue()[0], oi = en.getValue()[1];
-                                            // 统一全格式无损解码为真彩 PNG32（兼容 SFFv1 本体/独立PCX色表链、SFFv2.00/2.01 Raw/RLE8/RLE5/LZ5/PNG8/PNG24/PNG32）
+                                            // 统一全格式无损解码（兼容 SFFv1 本体/独立PCX色表链、SFFv2.00/2.01 Raw/RLE8/RLE5/LZ5/PNG8/PNG24/PNG32）
                                             byte[] pngBytes = srcSffDecoder.decodeFrameToPng(og, oi, useForcedAct);
                                             if (pngBytes == null || pngBytes.length == 0) {
                                                 // 源 SFF 中本就不存在的空占位帧（如 9999,99）：改映射到安全空白号，绝不撞上目标角色已有贴图
@@ -10796,33 +11055,40 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                             occSff.add(ng + "," + ni);
                                             sffRemap.put(og + "," + oi, new int[]{ng, ni});
 
-                                            File tmpPng = new File(tmpDir, "f_" + og + "_" + oi + ".png");
                                             GoEngineBridge.SffFrame srcMeta = sffFrameLookup.get(og + "," + oi);
                                             short ax = (srcMeta != null) ? (short) srcMeta.x : 0;
                                             short ay = (srcMeta != null) ? (short) srcMeta.y : 0;
-                                            boolean wroteScaled = false;
-                                            if (scaleActive) {
-                                                try {
-                                                    Bitmap origBmp = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.length);
-                                                    if (origBmp != null && origBmp.getWidth() > 0 && origBmp.getHeight() > 0) {
+                                            byte[] finalPngBytes = pngBytes;
+                                            PendingIndexedSffSprite indexedCandidate = null;
+                                            try {
+                                                Bitmap origBmp = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.length, crispDecOpts);
+                                                if (origBmp != null && origBmp.getWidth() > 0 && origBmp.getHeight() > 0) {
+                                                    Bitmap workBmp = origBmp;
+                                                    if (scaleActive) {
                                                         int nw = Math.max(1, Math.round(origBmp.getWidth() * fScaleX));
                                                         int nh = Math.max(1, Math.round(origBmp.getHeight() * fScaleY));
                                                         // 关闭双线性滤波（false = 最近邻采样），彻底保持像素画锐利不模糊！
-                                                        Bitmap scaledBmp = Bitmap.createScaledBitmap(origBmp, nw, nh, false);
-                                                        try (FileOutputStream fos = new FileOutputStream(tmpPng)) {
-                                                            scaledBmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
-                                                        }
+                                                        workBmp = Bitmap.createScaledBitmap(origBmp, nw, nh, false);
                                                         ax = (short) Math.round(ax * fScaleX);
                                                         ay = (short) Math.round(ay * fScaleY);
-                                                        if (scaledBmp != origBmp) scaledBmp.recycle();
-                                                        origBmp.recycle();
-                                                        wroteScaled = true;
+                                                        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                                                        workBmp.compress(Bitmap.CompressFormat.PNG, 100, baos);
+                                                        finalPngBytes = baos.toByteArray();
                                                     }
-                                                } catch (Exception ignored) {}
+                                                    indexedCandidate = tryEncodeExactIndexed8(workBmp, og, oi, ng, ni, ax, ay, finalPngBytes);
+                                                    if (workBmp != origBmp) workBmp.recycle();
+                                                    origBmp.recycle();
+                                                }
+                                            } catch (Exception ignored) {}
+
+                                            if (indexedCandidate != null) {
+                                                pendingIndexedList.add(indexedCandidate);
+                                                continue;
                                             }
-                                            if (!wroteScaled) {
-                                                try (FileOutputStream fos = new FileOutputStream(tmpPng)) { fos.write(pngBytes); }
-                                            }
+
+                                            // 含半透明抗锯齿或超过 255 色的真彩 HD 帧，回退至 PNG32 注入
+                                            File tmpPng = new File(tmpDir, "f_" + og + "_" + oi + ".png");
+                                            try (FileOutputStream fos = new FileOutputStream(tmpPng)) { fos.write(finalPngBytes); }
                                             boolean added = Api.addSffFrame(tSff.getAbsolutePath(), ng, ni, ax, ay, tmpPng.getAbsolutePath());
                                             if (!added) {
                                                 // 若首次注入因隐式号段冲突失败，自动分配全新空闲组号重试一次并同步更新 sffRemap
@@ -10841,7 +11107,37 @@ btnImportMenu.setOnClickListener(clickImpMenu -> {
                                             else sffFail++;
                                             tmpPng.delete();
                                         }
+                                        // 批量写入原生 8-bit 索引精灵（彻底绕开 PngSpriteFilter，像素清晰度与原版角色 100% 一致）
+                                        if (!pendingIndexedList.isEmpty()) {
+                                            int batchOk = appendIndexedSpritesToSffV2(tSff.getAbsolutePath(), pendingIndexedList);
+                                            if (batchOk > 0) {
+                                                sffOk += batchOk;
+                                            } else {
+                                                // 若目标不是标准 SFFv2 容器，自动安全回退到逐帧 PNG32 注入
+                                                for (PendingIndexedSffSprite sp : pendingIndexedList) {
+                                                    File tmpPng = new File(tmpDir, "f_" + sp.origGroup + "_" + sp.origItem + ".png");
+                                                    try (FileOutputStream fos = new FileOutputStream(tmpPng)) { fos.write(sp.fallbackPngBytes); }
+                                                    boolean added = Api.addSffFrame(tSff.getAbsolutePath(), sp.group, sp.item, sp.axisX, sp.axisY, tmpPng.getAbsolutePath());
+                                                    if (!added) {
+                                                        int retryG = Math.max(maxG + 1, 7000);
+                                                        int retryI = 0;
+                                                        while (occSff.contains(retryG + "," + retryI)) retryI++;
+                                                        maxG = retryG;
+                                                        occSff.add(retryG + "," + retryI);
+                                                        if (Api.addSffFrame(tSff.getAbsolutePath(), retryG, retryI, sp.axisX, sp.axisY, tmpPng.getAbsolutePath())) {
+                                                            sffRemap.put(sp.origGroup + "," + sp.origItem, new int[]{retryG, retryI});
+                                                            if (sp.group == sp.origGroup && sp.item == sp.origItem) sffRemapped++;
+                                                            added = true;
+                                                        }
+                                                    }
+                                                    if (added) sffOk++;
+                                                    else sffFail++;
+                                                    tmpPng.delete();
+                                                }
+                                            }
+                                        }
                                         if (sffOk > 0) ensureCrispPngSpriteFilter();
+
                                     }
 
                                 }
