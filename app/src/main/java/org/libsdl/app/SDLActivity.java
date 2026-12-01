@@ -107,48 +107,70 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
      * 强制重写 config.ini 里的 motif 路径
      */
     private void fixIkemenConfig(String gamePath) {
-        // 【灵魂逻辑】：检查是否是玩家从“主程序列表”点进来的，并且带有指定的专属主题
-        String targetMotifFromList = mSharedPrefs.getString("TargetMotif", "");
-        mSharedPrefs.edit().putString("TargetMotif", "").apply(); // 阅后即焚，防止影响下次普通启动
+        // 【无弹窗静默主题解析】：不再在启动时弹出“发现多个 UI 主题”阻塞弹窗
+        // 如需切换 .def 主题，可直接在桌面模式「整合包兼容中心」卡片上手动切换后再启动
+        String targetMotifFromList = mSharedPrefs.getString("TargetMotif", "").trim().replace("\\", "/");
+        String activePackMotif = mSharedPrefs.getString("ActivePackMotif", "").trim().replace("\\", "/");
+        if (!targetMotifFromList.isEmpty()) {
+            mSharedPrefs.edit().putString("TargetMotif", "").apply();
+        }
 
+        File root = new File(gamePath);
         String finalMotif = null;
 
-        if (!targetMotifFromList.isEmpty()) {
-            // 列表直达：什么废话都不说，不弹窗，直接用指定的这个！
+        // 优先级 1：显式指定的 TargetMotif
+        if (!targetMotifFromList.isEmpty() && new File(root, targetMotifFromList).exists()) {
             finalMotif = targetMotifFromList;
-            Log.i("SDL", L("收到列表直达指令，直接使用专属 Motif: ") + finalMotif);
-        } else {
-            // 普通启动：全盘扫描 + 弹窗让你选
-            foundSystemDefs.clear();
-            File root = new File(gamePath);
-            scanForSystemDefAll(root, gamePath);
-            
-            if (foundSystemDefs.isEmpty()) {
-                Log.e("SDL", L("未能在文件夹中找到任何有效的 system.def"));
-                return; 
-            }
-
-            if (foundSystemDefs.size() == 1) {
-                finalMotif = foundSystemDefs.get(0);
-            } else {
-                // 有多个则强制停下引擎，弹出选择窗口
-                final String[] popupMotif = new String[1];
-                final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
-                runOnUiThread(() -> {
-                    AlertDialog.Builder builder = new AlertDialog.Builder(SDLActivity.this, android.R.style.Theme_DeviceDefault_Dialog_Alert);
-                    builder.setTitle(L("发现多个 UI 主题，请选择要启动哪一个："));
-                    String[] items = foundSystemDefs.toArray(new String[0]);
-                    builder.setItems(items, (dialog, which) -> {
-                        popupMotif[0] = items[which];
-                        latch.countDown();
-                    });
-                    builder.setCancelable(false);
-                    builder.show();
-                });
-                try { latch.await(); } catch (InterruptedException e) { e.printStackTrace(); }
-                finalMotif = popupMotif[0];
+        }
+        // 优先级 2：当前主程序已记忆的 ActivePackMotif
+        if (finalMotif == null && !activePackMotif.isEmpty() && new File(root, activePackMotif).exists()) {
+            finalMotif = activePackMotif;
+        }
+        // 优先级 3：save/config.ini 中已配置的现有 motif（若文件存在则直接沿用）
+        if (finalMotif == null) {
+            File existingCfg = new File(new File(root, "save"), "config.ini");
+            if (existingCfg.exists() && existingCfg.isFile()) {
+                try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(existingCfg))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        String t = line.trim();
+                        if (t.toLowerCase(java.util.Locale.US).startsWith("motif")) {
+                            int eq = t.indexOf('=');
+                            if (eq > 0) {
+                                String cand = t.substring(eq + 1).trim();
+                                int sc = cand.indexOf(';');
+                                if (sc >= 0) cand = cand.substring(0, sc).trim();
+                                cand = cand.replace("\"", "").replace("\\", "/");
+                                if (!cand.isEmpty() && new File(root, cand).exists()) {
+                                    finalMotif = cand;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {}
             }
         }
+        // 优先级 4：静默扫描目录，优先 data/system.def，否则取首个有效 system.def（绝不弹窗）
+        if (finalMotif == null) {
+            foundSystemDefs.clear();
+            scanForSystemDefAll(root, gamePath);
+            if (foundSystemDefs.isEmpty()) {
+                Log.e("SDL", L("未能在文件夹中找到任何有效的 system.def"));
+                return;
+            }
+            for (String cand : foundSystemDefs) {
+                if ("data/system.def".equalsIgnoreCase(cand)) {
+                    finalMotif = cand;
+                    break;
+                }
+            }
+            if (finalMotif == null) {
+                finalMotif = foundSystemDefs.get(0);
+            }
+        }
+        // 同步记忆当前选用的 Motif，确保下次启动保持一致
+        mSharedPrefs.edit().putString("ActivePackMotif", finalMotif).apply();
 
         if (finalMotif == null) return;
         Log.d("SDL", L("最终写入 config.ini 的 Motif 路径: ") + finalMotif);
@@ -821,7 +843,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
     }
 
     public void saveAndRestartWithPresetUri(String uri, String motifPath) {
-        // 1. 保存玩家选择的预设路径为当前主路径
+        // 1. 同步持久化新主程序路径与专属 .def 主题
         String cleanMotif = motifPath != null ? motifPath.trim().replace("\\", "/") : "";
         mSharedPrefs.edit()
             .putString(getString(R.string.game_folder_key), uri)
@@ -832,18 +854,25 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         mBasePath = uri;
         mPendingPackSwitch = false;
 
-        // 2. 使用 CLEAR_TASK + 180ms 缓冲拉起新进程，确保高版本 Android 不会丢失重启 Intent
-        Intent intent = getBaseContext().getPackageManager().getLaunchIntentForPackage(getBaseContext().getPackageName());
-        if (intent != null) {
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
-            startActivity(intent);
-            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    android.os.Process.killProcess(android.os.Process.myPid());
-                    System.exit(0);
-                }
-            }, 180);
+        // 2. 先清理桌面覆盖层，避免跨进程无缝重载时残留窗口
+        try {
+            if (DesktopSystemView.mSingleton != null) {
+                DesktopSystemView.mSingleton.forceDestroy();
+            }
+        } catch (Throwable ignored) {}
+
+        // 3. 通过 ProcessPhoenix 独立 :phoenix 进程无缝重置 Go/SDL 引擎并直接拉回游戏，不退回桌面、不闪退
+        try {
+            Intent relaunch = new Intent(this, SDLActivity.class);
+            relaunch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+            com.jakewharton.processphoenix.ProcessPhoenix.triggerRebirth(this, relaunch);
+        } catch (Throwable t) {
+            Intent fallback = getBaseContext().getPackageManager().getLaunchIntentForPackage(getBaseContext().getPackageName());
+            if (fallback != null) {
+                Intent restart = Intent.makeRestartActivityTask(fallback.getComponent());
+                startActivity(restart);
+                Runtime.getRuntime().exit(0);
+            }
         }
     }
 

@@ -16156,13 +16156,38 @@ else {
                 statusRow.addView(keyBadge);
                 card.addView(statusRow, stLp);
 
+                // 可点击的 UI 主题 (.def) 快速切换栏（替代启动时的阻塞弹窗，随时手动切换）
+                LinearLayout motifRow = new LinearLayout(getContext());
+                motifRow.setOrientation(LinearLayout.HORIZONTAL);
+                motifRow.setGravity(Gravity.CENTER_VERTICAL);
+                motifRow.setBackground(makePackGlassCard(0xFF0F172A, 0xFF334155, 8f));
+                motifRow.setPadding((int) (8 * density), (int) (5 * density), (int) (8 * density), (int) (5 * density));
+                LinearLayout.LayoutParams mfLp = new LinearLayout.LayoutParams(-1, -2);
+                mfLp.topMargin = (int) (6 * density);
+
+                TextView tvMotif = new TextView(getContext());
+                tvMotif.setText(L("🎯 主题: ") + entry.motifPath);
+                tvMotif.setTextColor(0xFFE2E8F0);
+                tvMotif.setSingleLine(true);
+                tvMotif.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+                applyGlobalFontSettings(tvMotif, 0.76f, false);
+                motifRow.addView(tvMotif, new LinearLayout.LayoutParams(0, -2, 1f));
+
+                TextView tvMotifBtn = makePackBadge(L("▾ 切换.def"), 0xFF0C4A6E, 0xFF38BDF8);
+                LinearLayout.LayoutParams mbLp = new LinearLayout.LayoutParams(-2, -2);
+                mbLp.leftMargin = (int) (6 * density);
+                motifRow.addView(tvMotifBtn, mbLp);
+
+                motifRow.setOnClickListener(v -> showPackMotifPickerDialog(entry, () -> refreshCardsRef[0].run()));
+                card.addView(motifRow, mfLp);
+
                 TextView tvMeta = new TextView(getContext());
                 boolean exists = new File(entry.rootPath).exists();
-                tvMeta.setText(L("🎯 主题: ") + entry.motifPath + "\n📁 " + entry.rootPath + (exists ? "" : L("  [⚠️目录不存在]")));
+                tvMeta.setText("📁 " + entry.rootPath + (exists ? "" : L("  [⚠️目录不存在]")));
                 tvMeta.setTextColor(exists ? 0xFF94A3B8 : 0xFFF87171);
-                applyGlobalFontSettings(tvMeta, 0.76f, false);
+                applyGlobalFontSettings(tvMeta, 0.75f, false);
                 LinearLayout.LayoutParams mtLp = new LinearLayout.LayoutParams(-1, -2);
-                mtLp.topMargin = (int) (4 * density);
+                mtLp.topMargin = (int) (5 * density);
                 mtLp.bottomMargin = (int) (8 * density);
                 card.addView(tvMeta, mtLp);
 
@@ -16812,6 +16837,9 @@ else {
         etTag.setPadding((int) (10 * density), (int) (8 * density), (int) (10 * density), (int) (8 * density));
         box.addView(etTag, fLp);
 
+        LinearLayout motifEditRow = new LinearLayout(getContext());
+        motifEditRow.setOrientation(LinearLayout.HORIZONTAL);
+        motifEditRow.setGravity(Gravity.CENTER_VERTICAL);
         final EditText etMotif = new EditText(getContext());
         etMotif.setText(entry.motifPath);
         etMotif.setHint(L("UI 主题路径 (如 data/system.def)"));
@@ -16819,7 +16847,30 @@ else {
         etMotif.setTextColor(0xFFFFFFFF);
         etMotif.setBackground(makePackGlassCard(0xFF1E293B, 0xFF334155, 8f));
         etMotif.setPadding((int) (10 * density), (int) (8 * density), (int) (10 * density), (int) (8 * density));
-        box.addView(etMotif, fLp);
+        motifEditRow.addView(etMotif, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        Button btnPickMotif = makePackActionBtn(L("🔍 选.def"), 0xFF0C4A6E, 0xFF38BDF8);
+        LinearLayout.LayoutParams pmLp = new LinearLayout.LayoutParams(-2, -2);
+        pmLp.leftMargin = (int) (6 * density);
+        btnPickMotif.setOnClickListener(v -> {
+            File rootDir = new File(entry.rootPath);
+            java.util.List<String> motifs = new java.util.ArrayList<>();
+            if (rootDir.exists() && rootDir.isDirectory()) {
+                scanPackSystemDefs(rootDir, rootDir.getAbsolutePath(), motifs);
+            }
+            if (motifs.isEmpty()) {
+                Toast.makeText(getContext(), L("未扫描到可用的 system.def 文件"), Toast.LENGTH_SHORT).show();
+                return;
+            }
+            final String[] items = motifs.toArray(new String[0]);
+            Context dlgCtx = (SDLActivity.mSingleton != null) ? SDLActivity.mSingleton : getContext();
+            new android.app.AlertDialog.Builder(dlgCtx, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle(L("选择 UI 主题 (.def)"))
+                    .setItems(items, (dlg, which) -> etMotif.setText(items[which]))
+                    .show();
+        });
+        motifEditRow.addView(btnPickMotif, pmLp);
+        box.addView(motifEditRow, fLp);
 
         final String[] chosenColor = {entry.accentHex};
         LinearLayout.LayoutParams cpLp = new LinearLayout.LayoutParams(-1, -2);
@@ -16835,19 +16886,32 @@ else {
         btnCancel.setOnClickListener(v -> d.dismiss());
         btnSave.setOnClickListener(v -> {
             java.util.List<CompatPackEntry> list = loadCompatPackEntries();
+            String updatedMotif = null;
             for (CompatPackEntry item : list) {
                 if (item.id.equals(entry.id)) {
                     String n = etName.getText().toString().trim();
                     if (!n.isEmpty()) item.name = n;
                     item.tag = etTag.getText().toString().trim();
                     String m = etMotif.getText().toString().trim().replace("\\", "/");
-                    if (!m.isEmpty()) item.motifPath = m;
+                    if (!m.isEmpty()) {
+                        item.motifPath = m;
+                        updatedMotif = m;
+                    }
                     item.accentHex = chosenColor[0];
                     item.updatedAt = System.currentTimeMillis();
                     break;
                 }
             }
             saveCompatPackEntries(list);
+            if (updatedMotif != null) {
+                File rf = new File(entry.rootPath);
+                if (rf.exists() && rf.isDirectory()) {
+                    writeMotifToPackConfigIni(rf, updatedMotif, 0, 0);
+                }
+                if (SDLActivity.mSingleton != null && entry.rootPath.equals(SDLActivity.mSingleton.getActiveCompatPackPath())) {
+                    SDLActivity.mSingleton.stageCompatPackInBackground(entry.rootPath, updatedMotif);
+                }
+            }
             d.dismiss();
             if (onUpdated != null) onUpdated.run();
         });
@@ -16859,6 +16923,165 @@ else {
 
         d.setContentView(sv);
         d.show();
+    }
+
+    // ================= 卡片快捷 UI 主题 (.def) 选择器 =================
+    private void showPackMotifPickerDialog(final CompatPackEntry entry, final Runnable onUpdated) {
+        final File rootDir = new File(entry.rootPath);
+        if (!rootDir.exists() || !rootDir.isDirectory()) {
+            Toast.makeText(getContext(), L("❌ 该主程序目录不存在，无法扫描 .def"), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final java.util.List<String> motifs = new java.util.ArrayList<>();
+        scanPackSystemDefs(rootDir, rootDir.getAbsolutePath(), motifs);
+
+        // 去重并将 data/system.def 排在首位，其余按字母序排列
+        final java.util.List<String> uniqueMotifs = new java.util.ArrayList<>();
+        for (String m : motifs) {
+            String clean = m.trim().replace("\\", "/");
+            if (!clean.isEmpty() && !uniqueMotifs.contains(clean)) {
+                uniqueMotifs.add(clean);
+            }
+        }
+        java.util.Collections.sort(uniqueMotifs, new java.util.Comparator<String>() {
+            @Override
+            public int compare(String a, String b) {
+                boolean aDef = "data/system.def".equalsIgnoreCase(a);
+                boolean bDef = "data/system.def".equalsIgnoreCase(b);
+                if (aDef && !bDef) return -1;
+                if (!aDef && bDef) return 1;
+                return a.compareToIgnoreCase(b);
+            }
+        });
+
+        Context dlgCtx = (SDLActivity.mSingleton != null) ? SDLActivity.mSingleton : getContext();
+        final android.app.Dialog d = new android.app.Dialog(dlgCtx);
+        d.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        if (d.getWindow() != null) {
+            d.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+        }
+
+        ScrollView sv = new ScrollView(getContext());
+        LinearLayout box = new LinearLayout(getContext());
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(makePackGlassCard(0xFF0F172A, 0xFF38BDF8, 12f));
+        box.setPadding((int) (16 * density), (int) (14 * density), (int) (16 * density), (int) (14 * density));
+        sv.addView(box);
+
+        TextView title = new TextView(getContext());
+        title.setText(L("🎯 切换 UI 主题 (.def) — ") + entry.name);
+        title.setTextColor(0xFF38BDF8);
+        applyGlobalFontSettings(title, 1.02f, true);
+        box.addView(title);
+
+        TextView sub = new TextView(getContext());
+        sub.setText(L("共扫描到 ") + uniqueMotifs.size() + L(" 个 system.def，点击即可切换（启动或进入游戏时自动生效）："));
+        sub.setTextColor(0xFF94A3B8);
+        applyGlobalFontSettings(sub, 0.78f, false);
+        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(-1, -2);
+        sLp.topMargin = (int) (4 * density);
+        sLp.bottomMargin = (int) (10 * density);
+        box.addView(sub, sLp);
+
+        final String currentMotif = entry.motifPath != null ? entry.motifPath.trim().replace("\\", "/") : "";
+
+        if (uniqueMotifs.isEmpty()) {
+            TextView emptyTv = new TextView(getContext());
+            emptyTv.setText(L("⚠️ 未在该目录下扫描到 system.def，可在下方手动输入路径。"));
+            emptyTv.setTextColor(0xFFFBBF24);
+            applyGlobalFontSettings(emptyTv, 0.82f, false);
+            box.addView(emptyTv);
+        } else {
+            for (final String mPath : uniqueMotifs) {
+                boolean isCurrent = mPath.equalsIgnoreCase(currentMotif);
+                LinearLayout itemRow = new LinearLayout(getContext());
+                itemRow.setOrientation(LinearLayout.HORIZONTAL);
+                itemRow.setGravity(Gravity.CENTER_VERTICAL);
+                itemRow.setBackground(makePackGlassCard(
+                        isCurrent ? 0xFF064E3B : 0xFF1E293B,
+                        isCurrent ? 0xFF10B981 : 0xFF334155, 8f));
+                itemRow.setPadding((int) (10 * density), (int) (9 * density), (int) (10 * density), (int) (9 * density));
+
+                TextView tvPath = new TextView(getContext());
+                tvPath.setText((isCurrent ? "✅ " : "📄 ") + mPath);
+                tvPath.setTextColor(isCurrent ? 0xFF6EE7B7 : 0xFFF1F5F9);
+                applyGlobalFontSettings(tvPath, 0.86f, isCurrent);
+                itemRow.addView(tvPath, new LinearLayout.LayoutParams(0, -2, 1f));
+
+                itemRow.setOnClickListener(v -> {
+                    applySelectedPackMotif(entry, mPath, onUpdated);
+                    d.dismiss();
+                });
+
+                LinearLayout.LayoutParams iLp = new LinearLayout.LayoutParams(-1, -2);
+                iLp.bottomMargin = (int) (6 * density);
+                box.addView(itemRow, iLp);
+            }
+        }
+
+        // 底部手动输入自定义路径 + 取消按钮
+        final EditText etCustom = new EditText(getContext());
+        etCustom.setText(currentMotif);
+        etCustom.setHint(L("或手动输入相对路径 (如 data/big/system.def)"));
+        etCustom.setHintTextColor(0xFF64748B);
+        etCustom.setTextColor(0xFFFFFFFF);
+        etCustom.setBackground(makePackGlassCard(0xFF1E293B, 0xFF334155, 8f));
+        etCustom.setPadding((int) (10 * density), (int) (8 * density), (int) (10 * density), (int) (8 * density));
+        LinearLayout.LayoutParams ecLp = new LinearLayout.LayoutParams(-1, -2);
+        ecLp.topMargin = (int) (6 * density);
+        box.addView(etCustom, ecLp);
+
+        LinearLayout btnRow = new LinearLayout(getContext());
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(-1, -2);
+        brLp.topMargin = (int) (10 * density);
+
+        Button btnClose = makePackActionBtn(L("取消"), 0xFF334155, 0xFFCBD5E1);
+        btnClose.setOnClickListener(v -> d.dismiss());
+
+        Button btnApplyCustom = makePackActionBtn(L("💾 应用手动路径"), 0xFF0284C7, 0xFFFFFFFF);
+        btnApplyCustom.setOnClickListener(v -> {
+            String custom = etCustom.getText().toString().trim().replace("\\", "/");
+            if (custom.isEmpty()) {
+                Toast.makeText(getContext(), L("请输入有效的 .def 路径"), Toast.LENGTH_SHORT).show();
+                return;
+            }
+            applySelectedPackMotif(entry, custom, onUpdated);
+            d.dismiss();
+        });
+
+        LinearLayout.LayoutParams c1 = new LinearLayout.LayoutParams(0, -2, 0.85f);
+        c1.rightMargin = (int) (6 * density);
+        btnRow.addView(btnClose, c1);
+        btnRow.addView(btnApplyCustom, new LinearLayout.LayoutParams(0, -2, 1.15f));
+        box.addView(btnRow, brLp);
+
+        d.setContentView(sv);
+        d.show();
+    }
+
+    private void applySelectedPackMotif(CompatPackEntry entry, String newMotif, Runnable onUpdated) {
+        String cleanMotif = newMotif.trim().replace("\\", "/");
+        java.util.List<CompatPackEntry> list = loadCompatPackEntries();
+        for (CompatPackEntry item : list) {
+            if (item.id.equals(entry.id)) {
+                item.motifPath = cleanMotif;
+                item.updatedAt = System.currentTimeMillis();
+                break;
+            }
+        }
+        saveCompatPackEntries(list);
+        File rf = new File(entry.rootPath);
+        if (rf.exists() && rf.isDirectory()) {
+            writeMotifToPackConfigIni(rf, cleanMotif, 0, 0);
+        }
+        if (SDLActivity.mSingleton != null && entry.rootPath.equals(SDLActivity.mSingleton.getActiveCompatPackPath())) {
+            SDLActivity.mSingleton.stageCompatPackInBackground(entry.rootPath, cleanMotif);
+            Toast.makeText(getContext(), L("✅ 已切换主题为: ") + cleanMotif + L("\n点击「进入游戏」或「立即进游」即刻生效"), Toast.LENGTH_LONG).show();
+        } else {
+            Toast.makeText(getContext(), L("✅ 已保存主题: ") + cleanMotif, Toast.LENGTH_SHORT).show();
+        }
+        if (onUpdated != null) onUpdated.run();
     }
 
 
