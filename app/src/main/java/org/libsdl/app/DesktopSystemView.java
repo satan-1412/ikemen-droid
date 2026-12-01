@@ -553,6 +553,7 @@ public class DesktopSystemView extends Dialog {
         createDesktopIcon("web_browser", "🌐", L("桌面浏览器"));
         createDesktopIcon("keymap_fixer", "⌨️", L("按键映射修复"));
         createDesktopIcon("shide_ik_pro", "🔪", L("十德ik汉化加强版"));
+        createDesktopIcon("pack_center", "📦", L("整合包兼容中心"));
     }
 
     private void createDesktopIcon(final String id, String iconStr, String name) {
@@ -605,6 +606,7 @@ public class DesktopSystemView extends Dialog {
                             else if (id.equals("web_browser")) openAppWindow(L("🌐 桌面浏览器"), buildWebBrowserContent(), null);
                             else if (id.equals("keymap_fixer")) runAutoKeymapFixer();
                             else if (id.equals("shide_ik_pro")) openAppWindow(L("🔪 十德ik汉化加强版"), buildShideIkToolContent(), null);
+                            else if (id.equals("pack_center")) openAppWindow(L("📦 整合包兼容中心"), buildPackCompatCenterContent(), null);
                             lastClickTime = 0; 
                         } else lastClickTime = clickTime;
                     }
@@ -640,6 +642,7 @@ public class DesktopSystemView extends Dialog {
         if (windowTitle.contains(L("AI对话工坊")) || windowTitle.contains("AI")) return "ai_chat";
         if (windowTitle.contains(L("桌面浏览器")) || windowTitle.contains("Browser")) return "web_browser";
         if (windowTitle.contains(L("十德ik汉化加强版")) || windowTitle.contains("SAKnife")) return "shide_ik_pro";
+        if (windowTitle.contains(L("整合包兼容中心")) || windowTitle.contains("PackCenter")) return "pack_center";
         if (windowTitle.contains("GIF")) return "gif_viewer";
         return "win_" + Math.abs(windowTitle.hashCode());
     }
@@ -1319,6 +1322,9 @@ public class DesktopSystemView extends Dialog {
                 } else if (targetType == 13) {
                     Button scanDirBtn = createButton(L("✔️ 扫描此文件夹下的所有 DEF 工程"), "#E81123"); scanDirBtn.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL); scanDirBtn.setPadding((int)(20*density), (int)(15*density), 0, (int)(15*density));
                     scanDirBtn.setOnClickListener(v -> { if (listener != null) listener.onFileSelected(lastVisitedDir); pDialog.dismiss(); }); listLayout.addView(scanDirBtn);
+                } else if (targetType == 16) {
+                    Button scanDirBtn = createButton(L("✔️ 选择当前文件夹作为整合包 / 画面包"), "#10B981"); scanDirBtn.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL); scanDirBtn.setPadding((int)(20*density), (int)(15*density), 0, (int)(15*density));
+                    scanDirBtn.setOnClickListener(v -> { if (listener != null) listener.onFileSelected(lastVisitedDir); pDialog.dismiss(); }); listLayout.addView(scanDirBtn);
                 }
 
                 
@@ -1329,7 +1335,7 @@ public class DesktopSystemView extends Dialog {
                     });
                     for (File f : files) {
                         Button btn = new Button(getContext()); btn.setAllCaps(false); applyGlobalFontSettings(btn, 1.0f, false); btn.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL); btn.setPadding((int)(20*density), (int)(15*density), 0, (int)(15*density));
-                        btn.setText(f.isDirectory() ? "📁 " + f.getName() : "📄 " + f.getName()); btn.setBackgroundColor(Color.TRANSPARENT);
+                        btn.setText(f.isDirectory() ? "📁 " + f.getName() : (targetType == 16 && isSupportedPackArchive(f.getName()) ? "🗜️ " + f.getName() : "📄 " + f.getName())); btn.setBackgroundColor(Color.TRANSPARENT);
                         btn.setOnTouchListener((v, e) -> { if(e.getAction()==MotionEvent.ACTION_DOWN) v.setBackgroundColor(Color.parseColor("#0078D7")); else if(e.getAction()==MotionEvent.ACTION_UP||e.getAction()==MotionEvent.ACTION_CANCEL) v.setBackgroundColor(Color.TRANSPARENT); return false; });
                         btn.setOnClickListener(v -> {
                             if (f.isDirectory()) { lastVisitedDir = f; this.run(); }
@@ -1417,6 +1423,14 @@ public class DesktopSystemView extends Dialog {
                                         }
                                     } else {
                                         Toast.makeText(getContext(), L("❌ 请选择角色 .def 配置文件"), Toast.LENGTH_SHORT).show();
+                                    }
+                                }
+                                else if (targetType == 16) {
+                                    if (isSupportedPackArchive(f.getName())) {
+                                        if (listener != null) listener.onFileSelected(f);
+                                        pDialog.dismiss();
+                                    } else {
+                                        Toast.makeText(getContext(), L("❌ 请选择 ZIP/7Z/RAR/TAR 等压缩包，或点击上方绿色按钮直接选择当前文件夹"), Toast.LENGTH_LONG).show();
                                     }
                                 }
                                 else if (targetType == 12 || targetType == 13) {
@@ -15662,6 +15676,1555 @@ else {
         }
 
         return root;
+    }
+
+    // =========================================================================
+    // 📦 【全新升级】全自动整合包兼容中心 (支持全格式加密解压 + MUGEN/IK全版本自动兼容 + 按键全适配 + 独立启动列表)
+    // =========================================================================
+    private static class CompatPackEntry {
+        String id = "";
+        String name = "";
+        String tag = "";
+        String packType = "";
+        String rootPath = "";
+        String motifPath = "";
+        String accentHex = "#38BDF8";
+        long updatedAt = 0L;
+    }
+
+    private static class PackPasswordException extends Exception {
+        final boolean wrongPassword;
+        PackPasswordException(String msg, boolean wrongPassword) {
+            super(msg);
+            this.wrongPassword = wrongPassword;
+        }
+    }
+
+    private interface PackLogCb { void onLog(String msg); }
+    private interface PackStepCb { void onStep(String msg, int pct); }
+    private interface PackProgressCb { void onProgress(int pct, String entryName); }
+    private interface PackFileRunner { void run(File target, String password); }
+    private interface PackStringCb { void onValue(String value); }
+    private interface PackSaveAction { void save(boolean launchNow); }
+
+    private static class PackCompatReport {
+        File gameRoot;
+        String packType = "MUGEN / IK 整合包";
+        String suggestedName = "";
+        String suggestedTag = "";
+        String primaryMotif = "data/system.def";
+        java.util.List<String> allMotifs = new java.util.ArrayList<>();
+        int resolutionW = 0;
+        int resolutionH = 0;
+        boolean coreInjected = false;
+        boolean legacyExternalBackedUp = false;
+        int keysSyncedCount = 0;
+    }
+
+    private static boolean isSupportedPackArchive(String name) {
+        if (name == null) return false;
+        String lower = name.toLowerCase(java.util.Locale.US);
+        return lower.endsWith(".zip") || lower.endsWith(".7z") || lower.endsWith(".rar")
+                || lower.endsWith(".tar") || lower.endsWith(".tar.gz") || lower.endsWith(".tgz")
+                || lower.endsWith(".tar.xz") || lower.endsWith(".txz")
+                || lower.endsWith(".tar.bz2") || lower.endsWith(".tbz2");
+    }
+
+    private static String stripPackArchiveExt(String fileName) {
+        String lower = fileName.toLowerCase(java.util.Locale.US);
+        String[] multiExts = {".tar.gz", ".tar.xz", ".tar.bz2"};
+        for (String ext : multiExts) {
+            if (lower.endsWith(ext)) {
+                return fileName.substring(0, fileName.length() - ext.length());
+            }
+        }
+        int dot = fileName.lastIndexOf('.');
+        return dot > 0 ? fileName.substring(0, dot) : fileName;
+    }
+
+    private java.util.List<CompatPackEntry> loadCompatPackEntries() {
+        java.util.List<CompatPackEntry> list = new java.util.ArrayList<>();
+        try {
+            String raw = prefs.getString("pack_compat_builds_v1", "[]");
+            org.json.JSONArray arr = new org.json.JSONArray(raw);
+            for (int i = 0; i < arr.length(); i++) {
+                org.json.JSONObject o = arr.getJSONObject(i);
+                CompatPackEntry e = new CompatPackEntry();
+                e.id = o.optString("id", "pk_" + i + "_" + System.currentTimeMillis());
+                e.name = o.optString("name", L("未命名主程序"));
+                e.tag = o.optString("tag", "");
+                e.packType = o.optString("packType", "MUGEN / IK");
+                e.rootPath = o.optString("rootPath", "");
+                e.motifPath = o.optString("motifPath", "data/system.def");
+                e.accentHex = o.optString("accentHex", "#38BDF8");
+                e.updatedAt = o.optLong("updatedAt", System.currentTimeMillis());
+                if (!e.rootPath.isEmpty()) list.add(e);
+            }
+        } catch (Exception ignored) {}
+        return list;
+    }
+
+    private void saveCompatPackEntries(java.util.List<CompatPackEntry> list) {
+        try {
+            org.json.JSONArray arr = new org.json.JSONArray();
+            for (CompatPackEntry e : list) {
+                org.json.JSONObject o = new org.json.JSONObject();
+                o.put("id", e.id);
+                o.put("name", e.name);
+                o.put("tag", e.tag);
+                o.put("packType", e.packType);
+                o.put("rootPath", e.rootPath);
+                o.put("motifPath", e.motifPath);
+                o.put("accentHex", e.accentHex);
+                o.put("updatedAt", e.updatedAt);
+                arr.put(o);
+            }
+            prefs.edit().putString("pack_compat_builds_v1", arr.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+
+    private GradientDrawable makePackGlassCard(int bgColor, int strokeColor, float radiusDp) {
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(bgColor);
+        gd.setCornerRadius(radiusDp * density);
+        gd.setStroke(Math.max(1, (int) (1.2f * density)), strokeColor);
+        return gd;
+    }
+
+    private Button makePackActionBtn(String text, int bgColor, int textColor) {
+        Button b = new Button(getContext());
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextColor(textColor);
+        applyGlobalFontSettings(b, 0.92f, true);
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(bgColor);
+        gd.setCornerRadius(8f * density);
+        b.setBackground(gd);
+        int ph = (int) (12 * density);
+        int pv = (int) (8 * density);
+        b.setPadding(ph, pv, ph, pv);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        return b;
+    }
+
+    private TextView makePackBadge(String text, int bgColor, int textColor) {
+        TextView tv = new TextView(getContext());
+        tv.setText(text);
+        tv.setTextColor(textColor);
+        applyGlobalFontSettings(tv, 0.78f, true);
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(bgColor);
+        gd.setCornerRadius(20f * density);
+        tv.setBackground(gd);
+        tv.setPadding((int) (9 * density), (int) (3 * density), (int) (9 * density), (int) (3 * density));
+        return tv;
+    }
+
+    private View buildPackCompatCenterContent() {
+        final int pad = (int) (10 * density);
+        final LinearLayout root = new LinearLayout(getContext());
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(0xFF0B101B);
+        root.setPadding(pad, pad, pad, pad);
+
+        // === 顶部专业级 Hero 标题栏 ===
+        LinearLayout headerCard = new LinearLayout(getContext());
+        headerCard.setOrientation(LinearLayout.VERTICAL);
+        headerCard.setBackground(makePackGlassCard(0xFF111A2E, 0xFF1E3A5F, 12f));
+        headerCard.setPadding((int) (14 * density), (int) (10 * density), (int) (14 * density), (int) (10 * density));
+
+        LinearLayout titleRow = new LinearLayout(getContext());
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView tvHero = new TextView(getContext());
+        tvHero.setText(L("📦 整合包全自动兼容中心"));
+        tvHero.setTextColor(0xFFF8FAFC);
+        applyGlobalFontSettings(tvHero, 1.18f, true);
+        titleRow.addView(tvHero, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        titleRow.addView(makePackBadge("MUGEN / IK 全版本", 0xFF1D4ED8, 0xFFE0F2FE));
+        headerCard.addView(titleRow);
+
+        TextView tvSub = new TextView(getContext());
+        tvSub.setText(L("全格式加密解压 · 智能定位根目录 · 旧版/新版脚本自动升级 · 全虚拟按键自动映射 · 独立主程序一键启动"));
+        tvSub.setTextColor(0xFF94A3B8);
+        applyGlobalFontSettings(tvSub, 0.80f, false);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(-1, -2);
+        subLp.topMargin = (int) (4 * density);
+        headerCard.addView(tvSub, subLp);
+        root.addView(headerCard, new LinearLayout.LayoutParams(-1, -2));
+
+        // === 竖屏分页导航栏 (横屏自动隐藏，改为双栏仪表盘) ===
+        final LinearLayout portraitTabBar = new LinearLayout(getContext());
+        portraitTabBar.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams ptbLp = new LinearLayout.LayoutParams(-1, -2);
+        ptbLp.topMargin = (int) (8 * density);
+        final Button btnTabImport = makePackActionBtn(L("🚀 一键导入与自动兼容"), 0xFF0284C7, 0xFFFFFFFF);
+        final Button btnTabList = makePackActionBtn(L("🗂️ 已保存主程序列表"), 0xFF1E293B, 0xFFCBD5E1);
+        LinearLayout.LayoutParams tbLp1 = new LinearLayout.LayoutParams(0, -2, 1f);
+        tbLp1.rightMargin = (int) (4 * density);
+        LinearLayout.LayoutParams tbLp2 = new LinearLayout.LayoutParams(0, -2, 1f);
+        tbLp2.leftMargin = (int) (4 * density);
+        portraitTabBar.addView(btnTabImport, tbLp1);
+        portraitTabBar.addView(btnTabList, tbLp2);
+        root.addView(portraitTabBar, ptbLp);
+
+        // === 主工作区容器 (自适应横屏双栏 / 竖屏单栏切换) ===
+        final LinearLayout bodyContainer = new LinearLayout(getContext());
+        bodyContainer.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(-1, 0, 1f);
+        bodyLp.topMargin = (int) (8 * density);
+        root.addView(bodyContainer, bodyLp);
+
+        // ---------- 左侧面板：傻瓜式一键导入 + 实时流水线控制台 ----------
+        final ScrollView leftScroll = new ScrollView(getContext());
+        leftScroll.setFillViewport(true);
+        LinearLayout leftPane = new LinearLayout(getContext());
+        leftPane.setOrientation(LinearLayout.VERTICAL);
+        leftScroll.addView(leftPane, new FrameLayout.LayoutParams(-1, -2));
+
+        // 卡片 1：一键选择压缩包或文件夹
+        LinearLayout importCard = new LinearLayout(getContext());
+        importCard.setOrientation(LinearLayout.VERTICAL);
+        importCard.setBackground(makePackGlassCard(0xFF131D31, 0xFF253552, 12f));
+        importCard.setPadding((int) (12 * density), (int) (12 * density), (int) (12 * density), (int) (12 * density));
+
+        TextView tvImportTitle = new TextView(getContext());
+        tvImportTitle.setText(L("⚡ 第一步：选择整合包压缩包或文件夹"));
+        tvImportTitle.setTextColor(0xFF38BDF8);
+        applyGlobalFontSettings(tvImportTitle, 1.0f, true);
+        importCard.addView(tvImportTitle);
+
+        TextView tvFormatHint = new TextView(getContext());
+        tvFormatHint.setText(L("支持格式：ZIP / 7Z / RAR / TAR / TAR.GZ / TGZ / TAR.XZ / TAR.BZ2（加密包自动弹窗输密码，解压至同目录同名文件夹）或直接选已解压文件夹"));
+        tvFormatHint.setTextColor(0xFF94A3B8);
+        applyGlobalFontSettings(tvFormatHint, 0.80f, false);
+        LinearLayout.LayoutParams fhLp = new LinearLayout.LayoutParams(-1, -2);
+        fhLp.topMargin = (int) (4 * density);
+        fhLp.bottomMargin = (int) (10 * density);
+        importCard.addView(tvFormatHint, fhLp);
+
+        final Button btnPickPack = makePackActionBtn(L("📂 选择压缩包 / 文件夹（全自动处理）"), 0xFF0EA5E9, 0xFF082F49);
+        btnPickPack.setPadding((int) (14 * density), (int) (12 * density), (int) (14 * density), (int) (12 * density));
+        importCard.addView(btnPickPack, new LinearLayout.LayoutParams(-1, -2));
+
+        LinearLayout quickRow = new LinearLayout(getContext());
+        quickRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams qrLp = new LinearLayout.LayoutParams(-1, -2);
+        qrLp.topMargin = (int) (8 * density);
+        final Button btnFixCurrent = makePackActionBtn(L("🔧 兼容并收录当前目录"), 0xFF1E293B, 0xFF38BDF8);
+        final Button btnSyncAllKeys = makePackActionBtn(L("⌨️ 同步全部列表按键"), 0xFF1E293B, 0xFF34D399);
+        LinearLayout.LayoutParams ql1 = new LinearLayout.LayoutParams(0, -2, 1f);
+        ql1.rightMargin = (int) (4 * density);
+        LinearLayout.LayoutParams ql2 = new LinearLayout.LayoutParams(0, -2, 1f);
+        ql2.leftMargin = (int) (4 * density);
+        quickRow.addView(btnFixCurrent, ql1);
+        quickRow.addView(btnSyncAllKeys, ql2);
+        importCard.addView(quickRow, qrLp);
+        leftPane.addView(importCard, new LinearLayout.LayoutParams(-1, -2));
+
+        // 卡片 2：全自动流水线进度与日志控制台
+        LinearLayout pipeCard = new LinearLayout(getContext());
+        pipeCard.setOrientation(LinearLayout.VERTICAL);
+        pipeCard.setBackground(makePackGlassCard(0xFF0E1626, 0xFF1E293B, 12f));
+        pipeCard.setPadding((int) (12 * density), (int) (10 * density), (int) (12 * density), (int) (10 * density));
+        LinearLayout.LayoutParams pcLp = new LinearLayout.LayoutParams(-1, -2);
+        pcLp.topMargin = (int) (8 * density);
+
+        final TextView tvStepStatus = new TextView(getContext());
+        tvStepStatus.setText(L("🟢 引擎就绪：请选择任意整合包/画面包开始全自动兼容"));
+        tvStepStatus.setTextColor(0xFF34D399);
+        applyGlobalFontSettings(tvStepStatus, 0.90f, true);
+        pipeCard.addView(tvStepStatus);
+
+        final android.widget.ProgressBar progressBar = new android.widget.ProgressBar(getContext(), null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(100);
+        progressBar.setProgress(0);
+        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(-1, (int) (10 * density));
+        pbLp.topMargin = (int) (6 * density);
+        pbLp.bottomMargin = (int) (8 * density);
+        pipeCard.addView(progressBar, pbLp);
+
+        final ScrollView logScroll = new ScrollView(getContext());
+        logScroll.setBackground(makePackGlassCard(0xFF070B14, 0xFF1E293B, 8f));
+        final TextView tvLog = new TextView(getContext());
+        tvLog.setTextColor(0xFFCBD5E1);
+        tvLog.setTypeface(Typeface.MONOSPACE);
+        applyGlobalFontSettings(tvLog, 0.78f, false);
+        tvLog.setPadding((int) (8 * density), (int) (8 * density), (int) (8 * density), (int) (8 * density));
+        tvLog.setText(L(">>> 等待任务导入...\n>>> 兼容机制：自动保护原版人物/场景/音效/UI，仅安全补全缺失核心与升级不兼容旧脚本。\n>>> 按键适配：自动对齐当前虚拟摇杆方向键 + A/B/C/X/Y/Z/D/W + START + MENU/ESC。"));
+        logScroll.addView(tvLog, new FrameLayout.LayoutParams(-1, -2));
+        pipeCard.addView(logScroll, new LinearLayout.LayoutParams(-1, (int) (165 * density)));
+        leftPane.addView(pipeCard, pcLp);
+
+        // ---------- 右侧面板：已保存的独立主程序启动列表 ----------
+        final LinearLayout rightPane = new LinearLayout(getContext());
+        rightPane.setOrientation(LinearLayout.VERTICAL);
+        rightPane.setBackground(makePackGlassCard(0xFF11192B, 0xFF1E293B, 12f));
+        rightPane.setPadding((int) (10 * density), (int) (10 * density), (int) (10 * density), (int) (10 * density));
+
+        LinearLayout listHeader = new LinearLayout(getContext());
+        listHeader.setOrientation(LinearLayout.HORIZONTAL);
+        listHeader.setGravity(Gravity.CENTER_VERTICAL);
+        final TextView tvListHeader = new TextView(getContext());
+        tvListHeader.setText(L("🗂️ 已兼容主程序启动库"));
+        tvListHeader.setTextColor(0xFFF8FAFC);
+        applyGlobalFontSettings(tvListHeader, 1.0f, true);
+        listHeader.addView(tvListHeader, new LinearLayout.LayoutParams(0, -2, 1f));
+        final TextView tvListCount = makePackBadge("0 项", 0xFF1E293B, 0xFF38BDF8);
+        listHeader.addView(tvListCount);
+        rightPane.addView(listHeader, new LinearLayout.LayoutParams(-1, -2));
+
+        ScrollView listScroll = new ScrollView(getContext());
+        LinearLayout.LayoutParams lsLp = new LinearLayout.LayoutParams(-1, 0, 1f);
+        lsLp.topMargin = (int) (8 * density);
+        final LinearLayout cardsBox = new LinearLayout(getContext());
+        cardsBox.setOrientation(LinearLayout.VERTICAL);
+        listScroll.addView(cardsBox, new FrameLayout.LayoutParams(-1, -2));
+        rightPane.addView(listScroll, lsLp);
+
+        bodyContainer.addView(leftScroll);
+        bodyContainer.addView(rightPane);
+
+        final int[] activePortraitTab = {0};
+        final boolean[] isLandscapeLayout = {false};
+        final boolean[] isPipelineRunning = {false};
+
+        final Runnable applyResponsiveLayout = () -> {
+            int w = root.getWidth();
+            int h = root.getHeight();
+            if (w <= 0 || h <= 0) {
+                w = rootLayer.getWidth();
+                h = rootLayer.getHeight();
+            }
+            boolean landscape = w >= (int) (h * 1.05f) && w >= (int) (540 * density);
+            isLandscapeLayout[0] = landscape;
+
+            if (landscape) {
+                portraitTabBar.setVisibility(View.GONE);
+                bodyContainer.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams lpL = new LinearLayout.LayoutParams(0, -1, 0.48f);
+                lpL.rightMargin = (int) (6 * density);
+                LinearLayout.LayoutParams lpR = new LinearLayout.LayoutParams(0, -1, 0.52f);
+                lpR.leftMargin = (int) (6 * density);
+                leftScroll.setLayoutParams(lpL);
+                rightPane.setLayoutParams(lpR);
+                leftScroll.setVisibility(View.VISIBLE);
+                rightPane.setVisibility(View.VISIBLE);
+            } else {
+                portraitTabBar.setVisibility(View.VISIBLE);
+                bodyContainer.setOrientation(LinearLayout.VERTICAL);
+                leftScroll.setLayoutParams(new LinearLayout.LayoutParams(-1, -1));
+                rightPane.setLayoutParams(new LinearLayout.LayoutParams(-1, -1));
+                leftScroll.setVisibility(activePortraitTab[0] == 0 ? View.VISIBLE : View.GONE);
+                rightPane.setVisibility(activePortraitTab[0] == 1 ? View.VISIBLE : View.GONE);
+
+                GradientDrawable g0 = new GradientDrawable();
+                g0.setCornerRadius(8f * density);
+                g0.setColor(activePortraitTab[0] == 0 ? 0xFF0284C7 : 0xFF1E293B);
+                btnTabImport.setBackground(g0);
+                btnTabImport.setTextColor(activePortraitTab[0] == 0 ? 0xFFFFFFFF : 0xFF94A3B8);
+
+                GradientDrawable g1 = new GradientDrawable();
+                g1.setCornerRadius(8f * density);
+                g1.setColor(activePortraitTab[0] == 1 ? 0xFF0284C7 : 0xFF1E293B);
+                btnTabList.setBackground(g1);
+                btnTabList.setTextColor(activePortraitTab[0] == 1 ? 0xFFFFFFFF : 0xFF94A3B8);
+            }
+        };
+
+        btnTabImport.setOnClickListener(v -> { activePortraitTab[0] = 0; applyResponsiveLayout.run(); });
+        btnTabList.setOnClickListener(v -> { activePortraitTab[0] = 1; applyResponsiveLayout.run(); });
+        root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or2, ob) -> {
+            if ((r - l) != (or2 - ol) || (b - t) != (ob - ot)) {
+                root.post(applyResponsiveLayout);
+            }
+        });
+        root.post(applyResponsiveLayout);
+
+        final Handler uiHandler = new Handler(Looper.getMainLooper());
+        final StringBuilder logBuf = new StringBuilder();
+        final PackLogCb appendLog = msg -> uiHandler.post(() -> {
+            logBuf.append(msg).append("\n");
+            tvLog.setText(logBuf.toString());
+            logScroll.post(() -> logScroll.fullScroll(View.FOCUS_DOWN));
+        });
+        final PackStepCb setStep = (msg, pct) -> uiHandler.post(() -> {
+            tvStepStatus.setText(msg);
+            if (pct >= 0) progressBar.setProgress(Math.min(100, pct));
+        });
+
+        final Runnable[] refreshCardsRef = new Runnable[1];
+        final PackFileRunner[] startPipelineRef = new PackFileRunner[1];
+
+        refreshCardsRef[0] = () -> {
+            cardsBox.removeAllViews();
+            java.util.List<CompatPackEntry> entries = loadCompatPackEntries();
+            tvListCount.setText(entries.size() + L(" 项"));
+            btnTabList.setText(L("🗂️ 已保存主程序 (") + entries.size() + ")");
+
+            if (entries.isEmpty()) {
+                LinearLayout emptyBox = new LinearLayout(getContext());
+                emptyBox.setOrientation(LinearLayout.VERTICAL);
+                emptyBox.setGravity(Gravity.CENTER);
+                emptyBox.setPadding((int) (16 * density), (int) (36 * density), (int) (16 * density), (int) (36 * density));
+                TextView tvEmpty = new TextView(getContext());
+                tvEmpty.setText(L("📭 尚未保存任何主程序\n\n点击左侧「📂 选择压缩包 / 文件夹」\n系统将全自动解压、兼容并引导你保存！"));
+                tvEmpty.setTextColor(0xFF64748B);
+                tvEmpty.setGravity(Gravity.CENTER);
+                applyGlobalFontSettings(tvEmpty, 0.90f, false);
+                emptyBox.addView(tvEmpty);
+                cardsBox.addView(emptyBox);
+                return;
+            }
+
+            for (int i = 0; i < entries.size(); i++) {
+                final CompatPackEntry entry = entries.get(i);
+                int accentColor = 0xFF38BDF8;
+                try { accentColor = Color.parseColor(entry.accentHex); } catch (Exception ignored) {}
+
+                LinearLayout card = new LinearLayout(getContext());
+                card.setOrientation(LinearLayout.VERTICAL);
+                card.setBackground(makePackGlassCard(0xFF172236, accentColor, 10f));
+                card.setPadding((int) (11 * density), (int) (10 * density), (int) (11 * density), (int) (10 * density));
+                LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(-1, -2);
+                cLp.bottomMargin = (int) (8 * density);
+
+                // 顶部标题行
+                LinearLayout topRow = new LinearLayout(getContext());
+                topRow.setOrientation(LinearLayout.HORIZONTAL);
+                topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+                View dot = new View(getContext());
+                GradientDrawable dotBg = new GradientDrawable();
+                dotBg.setShape(GradientDrawable.OVAL);
+                dotBg.setColor(accentColor);
+                dot.setBackground(dotBg);
+                LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams((int) (9 * density), (int) (9 * density));
+                dotLp.rightMargin = (int) (7 * density);
+                topRow.addView(dot, dotLp);
+
+                TextView tvName = new TextView(getContext());
+                tvName.setText(entry.name);
+                tvName.setTextColor(0xFFF8FAFC);
+                applyGlobalFontSettings(tvName, 1.02f, true);
+                topRow.addView(tvName, new LinearLayout.LayoutParams(0, -2, 1f));
+
+                topRow.addView(makePackBadge(entry.packType, 0xFF1E293B, accentColor));
+                card.addView(topRow);
+
+                if (entry.tag != null && !entry.tag.trim().isEmpty()) {
+                    TextView tvTag = new TextView(getContext());
+                    tvTag.setText("🏷️ " + entry.tag);
+                    tvTag.setTextColor(0xFF93C5FD);
+                    applyGlobalFontSettings(tvTag, 0.80f, false);
+                    LinearLayout.LayoutParams tgLp = new LinearLayout.LayoutParams(-1, -2);
+                    tgLp.topMargin = (int) (3 * density);
+                    card.addView(tvTag, tgLp);
+                }
+
+                TextView tvMeta = new TextView(getContext());
+                boolean exists = new File(entry.rootPath).exists();
+                tvMeta.setText(L("🎯 主题: ") + entry.motifPath + "\n📁 " + entry.rootPath + (exists ? "" : L("  [⚠️目录不存在]")));
+                tvMeta.setTextColor(exists ? 0xFF94A3B8 : 0xFFF87171);
+                applyGlobalFontSettings(tvMeta, 0.76f, false);
+                LinearLayout.LayoutParams mtLp = new LinearLayout.LayoutParams(-1, -2);
+                mtLp.topMargin = (int) (4 * density);
+                mtLp.bottomMargin = (int) (8 * density);
+                card.addView(tvMeta, mtLp);
+
+                // 操作按钮行
+                LinearLayout actRow = new LinearLayout(getContext());
+                actRow.setOrientation(LinearLayout.HORIZONTAL);
+
+                Button btnLaunch = makePackActionBtn(L("🚀 一键启动"), 0xFF16A34A, 0xFFFFFFFF);
+                btnLaunch.setOnClickListener(v -> {
+                    File rf = new File(entry.rootPath);
+                    if (!rf.exists() || !rf.isDirectory()) {
+                        Toast.makeText(getContext(), L("❌ 该主程序目录已不存在或被移动"), Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    // 启动前静默再同步一次按键映射，确保当前虚拟按键 100% 生效
+                    syncPackKeymapToConfig(rf, null);
+                    if (getContext() instanceof SDLActivity) {
+                        ((SDLActivity) getContext()).saveAndRestartWithCompatPack(entry.rootPath, entry.motifPath);
+                    }
+                });
+
+                Button btnEdit = makePackActionBtn(L("✏️ 改名"), 0xFF334155, 0xFFF8FAFC);
+                btnEdit.setOnClickListener(v -> showEditCompatPackDialog(entry, () -> refreshCardsRef[0].run()));
+
+                Button btnRefix = makePackActionBtn(L("🔧 重适配"), 0xFF1E3A8A, 0xFFBAE6FD);
+                btnRefix.setOnClickListener(v -> {
+                    File rf = new File(entry.rootPath);
+                    if (!rf.exists()) {
+                        Toast.makeText(getContext(), L("❌ 目录不存在"), Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    if (!isLandscapeLayout[0]) {
+                        activePortraitTab[0] = 0;
+                        applyResponsiveLayout.run();
+                    }
+                    startPipelineRef[0].run(rf, null);
+                });
+
+                Button btnDel = makePackActionBtn(L("🗑️"), 0xFF7F1D1D, 0xFFFECACA);
+                btnDel.setOnClickListener(v -> {
+                    new android.app.AlertDialog.Builder(getContext(), android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                            .setTitle(L("移除列表条目"))
+                            .setMessage(L("确定从启动列表中移除【") + entry.name + L("】吗？\n（仅移除记录，不会删除本地游戏文件）"))
+                            .setPositiveButton(L("移除"), (d, w) -> {
+                                java.util.List<CompatPackEntry> cur = loadCompatPackEntries();
+                                for (int k = cur.size() - 1; k >= 0; k--) {
+                                    if (cur.get(k).id.equals(entry.id)) cur.remove(k);
+                                }
+                                saveCompatPackEntries(cur);
+                                refreshCardsRef[0].run();
+                            })
+                            .setNegativeButton(L("取消"), null)
+                            .show();
+                });
+
+                LinearLayout.LayoutParams lpLaunch = new LinearLayout.LayoutParams(0, -2, 1.35f);
+                lpLaunch.rightMargin = (int) (5 * density);
+                LinearLayout.LayoutParams lpEdit = new LinearLayout.LayoutParams(0, -2, 0.85f);
+                lpEdit.rightMargin = (int) (5 * density);
+                LinearLayout.LayoutParams lpRefix = new LinearLayout.LayoutParams(0, -2, 0.95f);
+                lpRefix.rightMargin = (int) (5 * density);
+                LinearLayout.LayoutParams lpDel = new LinearLayout.LayoutParams(-2, -2);
+
+                actRow.addView(btnLaunch, lpLaunch);
+                actRow.addView(btnEdit, lpEdit);
+                actRow.addView(btnRefix, lpRefix);
+                actRow.addView(btnDel, lpDel);
+                card.addView(actRow);
+                cardsBox.addView(card, cLp);
+            }
+        };
+
+        startPipelineRef[0] = (targetFile, password) -> {
+            if (isPipelineRunning[0]) {
+                Toast.makeText(getContext(), L("⏳ 当前有兼容任务正在执行，请稍候..."), Toast.LENGTH_SHORT).show();
+                return;
+            }
+            isPipelineRunning[0] = true;
+            if (password == null) logBuf.setLength(0);
+            btnPickPack.setEnabled(false);
+
+            new Thread(() -> {
+                try {
+                    File workDir = targetFile;
+                    if (targetFile.isFile()) {
+                        setStep.onStep(L("🗜️ [1/6] 正在解压压缩包: ") + targetFile.getName(), 12);
+                        appendLog.onLog(L("[1/6] 检测到压缩包: ") + targetFile.getAbsolutePath());
+                        File parentDir = targetFile.getParentFile();
+                        String folderName = stripPackArchiveExt(targetFile.getName());
+                        File extractDest = new File(parentDir, folderName);
+                        appendLog.onLog(L("      解压目标目录: ") + extractDest.getAbsolutePath());
+                        extractArchiveSmart(targetFile, extractDest, password, (pct, entryName) -> {
+                            int mapped = 10 + (int) (pct * 0.35f);
+                            setStep.onStep(L("🗜️ [1/6] 解压中 (") + pct + "%): " + entryName, mapped);
+                        }, appendLog);
+                        workDir = extractDest;
+                        appendLog.onLog(L("✅ [1/6] 压缩包解压完成！"));
+                    } else {
+                        setStep.onStep(L("📂 [1/6] 已选择文件夹，跳过解压"), 35);
+                        appendLog.onLog(L("[1/6] 直接处理目标文件夹: ") + targetFile.getAbsolutePath());
+                    }
+
+                    // 执行第 2~6 步全自动兼容
+                    PackCompatReport report = runFullAutoPackCompatPipeline(workDir, setStep, appendLog);
+
+                    uiHandler.post(() -> {
+                        isPipelineRunning[0] = false;
+                        btnPickPack.setEnabled(true);
+                        setStep.onStep(L("✅ 全自动兼容完成！请确认名称并保存到列表"), 100);
+                        showSaveCompatPackDialog(report, () -> {
+                            refreshCardsRef[0].run();
+                            if (!isLandscapeLayout[0]) {
+                                activePortraitTab[0] = 1;
+                                applyResponsiveLayout.run();
+                            }
+                        });
+                    });
+                } catch (PackPasswordException pe) {
+                    uiHandler.post(() -> {
+                        isPipelineRunning[0] = false;
+                        btnPickPack.setEnabled(true);
+                        setStep.onStep(L("🔐 压缩包受密码保护，等待输入密码..."), 15);
+                        appendLog.onLog(pe.wrongPassword ? L("❌ 密码错误，请重新输入密码") : L("🔐 检测到加密压缩包，需要密码才能解压"));
+                        showPackPasswordDialog(targetFile, pe.wrongPassword, enteredPwd -> startPipelineRef[0].run(targetFile, enteredPwd));
+                    });
+                } catch (Exception e) {
+                    final String errMsg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                    uiHandler.post(() -> {
+                        isPipelineRunning[0] = false;
+                        btnPickPack.setEnabled(true);
+                        setStep.onStep(L("❌ 处理失败: ") + errMsg, 0);
+                        appendLog.onLog(L("❌ 发生异常: ") + errMsg);
+                        Toast.makeText(getContext(), L("❌ 处理失败: ") + errMsg, Toast.LENGTH_LONG).show();
+                    });
+                }
+            }).start();
+        };
+
+        btnPickPack.setOnClickListener(v -> {
+            showWin10FilePicker(L("选择整合包压缩包或文件夹"), 16, null, null, selected -> {
+                if (selected != null) startPipelineRef[0].run(selected, null);
+            });
+        });
+
+        btnFixCurrent.setOnClickListener(v -> {
+            String curPath = SDLActivity.getCurrentGamePath();
+            if (curPath == null || curPath.trim().isEmpty()) {
+                File ext = getContext().getExternalFilesDir(null);
+                if (ext != null) curPath = ext.getAbsolutePath();
+            }
+            if (curPath == null || !new File(curPath).exists()) {
+                Toast.makeText(getContext(), L("❌ 未找到当前游戏目录"), Toast.LENGTH_SHORT).show();
+                return;
+            }
+            startPipelineRef[0].run(new File(curPath), null);
+        });
+
+        btnSyncAllKeys.setOnClickListener(v -> {
+            java.util.List<CompatPackEntry> list = loadCompatPackEntries();
+            if (list.isEmpty()) {
+                Toast.makeText(getContext(), L("列表中暂无已保存主程序"), Toast.LENGTH_SHORT).show();
+                return;
+            }
+            int ok = 0;
+            for (CompatPackEntry e : list) {
+                File rf = new File(e.rootPath);
+                if (rf.exists() && rf.isDirectory()) {
+                    if (syncPackKeymapToConfig(rf, null) > 0) ok++;
+                }
+            }
+            Toast.makeText(getContext(), L("✅ 已为 ") + ok + L(" 个主程序同步当前全虚拟按键映射！"), Toast.LENGTH_LONG).show();
+        });
+
+        refreshCardsRef[0].run();
+        return root;
+    }
+
+    private void showPackPasswordDialog(final File archiveFile, boolean isRetry, final PackStringCb onConfirm) {
+        final Dialog d = new Dialog(getContext());
+        if (d.getWindow() != null) d.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+        LinearLayout box = new LinearLayout(getContext());
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(makePackGlassCard(0xFF111827, 0xFF38BDF8, 12f));
+        box.setPadding((int) (16 * density), (int) (14 * density), (int) (16 * density), (int) (14 * density));
+
+        TextView title = new TextView(getContext());
+        title.setText(isRetry ? L("🔐 密码错误，请重新输入") : L("🔐 请输入压缩包解压密码"));
+        title.setTextColor(isRetry ? 0xFFF87171 : 0xFF38BDF8);
+        applyGlobalFontSettings(title, 1.08f, true);
+        box.addView(title);
+
+        TextView sub = new TextView(getContext());
+        sub.setText(L("文件: ") + archiveFile.getName());
+        sub.setTextColor(0xFF94A3B8);
+        applyGlobalFontSettings(sub, 0.84f, false);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, -2);
+        slp.topMargin = (int) (4 * density);
+        slp.bottomMargin = (int) (10 * density);
+        box.addView(sub, slp);
+
+        final EditText etPwd = new EditText(getContext());
+        etPwd.setHint(L("在此输入解压密码..."));
+        etPwd.setHintTextColor(0xFF64748B);
+        etPwd.setTextColor(0xFFFFFFFF);
+        etPwd.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        etPwd.setBackground(makePackGlassCard(0xFF0B101B, 0xFF334155, 8f));
+        etPwd.setPadding((int) (10 * density), (int) (8 * density), (int) (10 * density), (int) (8 * density));
+        box.addView(etPwd, new LinearLayout.LayoutParams(-1, -2));
+
+        final android.widget.CheckBox cbShow = new android.widget.CheckBox(getContext());
+        cbShow.setText(L("显示密码"));
+        cbShow.setTextColor(0xFFCBD5E1);
+        cbShow.setOnCheckedChangeListener((btn, checked) -> {
+            etPwd.setInputType(checked
+                    ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+                    : (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD));
+            etPwd.setSelection(etPwd.getText().length());
+        });
+        box.addView(cbShow);
+
+        LinearLayout row = new LinearLayout(getContext());
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+        rlp.topMargin = (int) (10 * density);
+        Button btnCancel = makePackActionBtn(L("取消"), 0xFF334155, 0xFFCBD5E1);
+        Button btnGo = makePackActionBtn(L("🔓 解压并继续"), 0xFF0284C7, 0xFFFFFFFF);
+        btnCancel.setOnClickListener(v -> d.dismiss());
+        btnGo.setOnClickListener(v -> {
+            String pwd = etPwd.getText().toString();
+            if (pwd.isEmpty()) {
+                Toast.makeText(getContext(), L("请输入密码"), Toast.LENGTH_SHORT).show();
+                return;
+            }
+            d.dismiss();
+            onConfirm.onValue(pwd);
+        });
+        LinearLayout.LayoutParams b1 = new LinearLayout.LayoutParams(0, -2, 1f);
+        b1.rightMargin = (int) (6 * density);
+        row.addView(btnCancel, b1);
+        row.addView(btnGo, new LinearLayout.LayoutParams(0, -2, 1.4f));
+        box.addView(row, rlp);
+
+        d.setContentView(box);
+        d.show();
+    }
+
+    private void showSaveCompatPackDialog(final PackCompatReport report, final Runnable onSaved) {
+        final Dialog d = new Dialog(getContext());
+        if (d.getWindow() != null) d.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+
+        ScrollView sv = new ScrollView(getContext());
+        LinearLayout box = new LinearLayout(getContext());
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(makePackGlassCard(0xFF0F172A, 0xFF38BDF8, 12f));
+        box.setPadding((int) (16 * density), (int) (14 * density), (int) (16 * density), (int) (14 * density));
+        sv.addView(box);
+
+        TextView tvTitle = new TextView(getContext());
+        tvTitle.setText(L("🎉 整合包兼容完成 — 自定义并保存"));
+        tvTitle.setTextColor(0xFF34D399);
+        applyGlobalFontSettings(tvTitle, 1.08f, true);
+        box.addView(tvTitle);
+
+        TextView tvSummary = new TextView(getContext());
+        tvSummary.setText(L("• 识别类型: ") + report.packType
+                + (report.resolutionW > 0 ? (" (" + report.resolutionW + "x" + report.resolutionH + ")") : "")
+                + "\n" + L("• 引擎核心: ") + (report.coreInjected ? L("已智能补全/升级 (旧脚本已安全备份)") : L("环境完整无需补全"))
+                + "\n" + L("• 按键映射: 已自动同步 ") + report.keysSyncedCount + L(" 项虚拟按键至 P1")
+                + "\n" + L("• 游戏根目录: ") + report.gameRoot.getAbsolutePath());
+        tvSummary.setTextColor(0xFFCBD5E1);
+        applyGlobalFontSettings(tvSummary, 0.82f, false);
+        LinearLayout.LayoutParams sumLp = new LinearLayout.LayoutParams(-1, -2);
+        sumLp.topMargin = (int) (6 * density);
+        sumLp.bottomMargin = (int) (10 * density);
+        box.addView(tvSummary, sumLp);
+
+        TextView lblName = new TextView(getContext());
+        lblName.setText(L("主程序显示名称："));
+        lblName.setTextColor(0xFF93C5FD);
+        applyGlobalFontSettings(lblName, 0.86f, true);
+        box.addView(lblName);
+
+        final EditText etName = new EditText(getContext());
+        etName.setText(report.suggestedName);
+        etName.setTextColor(0xFFFFFFFF);
+        etName.setBackground(makePackGlassCard(0xFF1E293B, 0xFF334155, 8f));
+        etName.setPadding((int) (10 * density), (int) (8 * density), (int) (10 * density), (int) (8 * density));
+        box.addView(etName, new LinearLayout.LayoutParams(-1, -2));
+
+        TextView lblTag = new TextView(getContext());
+        lblTag.setText(L("自定义标签 / 备注（可选）："));
+        lblTag.setTextColor(0xFF93C5FD);
+        applyGlobalFontSettings(lblTag, 0.86f, true);
+        LinearLayout.LayoutParams ltLp = new LinearLayout.LayoutParams(-1, -2);
+        ltLp.topMargin = (int) (8 * density);
+        box.addView(lblTag, ltLp);
+
+        final EditText etTag = new EditText(getContext());
+        etTag.setText(report.suggestedTag);
+        etTag.setTextColor(0xFFFFFFFF);
+        etTag.setBackground(makePackGlassCard(0xFF1E293B, 0xFF334155, 8f));
+        etTag.setPadding((int) (10 * density), (int) (8 * density), (int) (10 * density), (int) (8 * density));
+        box.addView(etTag, new LinearLayout.LayoutParams(-1, -2));
+
+        TextView lblMotif = new TextView(getContext());
+        lblMotif.setText(L("绑定启动 UI 主题 (system.def)："));
+        lblMotif.setTextColor(0xFF93C5FD);
+        applyGlobalFontSettings(lblMotif, 0.86f, true);
+        LinearLayout.LayoutParams lmLp = new LinearLayout.LayoutParams(-1, -2);
+        lmLp.topMargin = (int) (8 * density);
+        box.addView(lblMotif, lmLp);
+
+        final java.util.List<String> motifChoices = new java.util.ArrayList<>(report.allMotifs);
+        if (motifChoices.isEmpty()) motifChoices.add(report.primaryMotif);
+        final Spinner spMotif = new Spinner(getContext());
+        ArrayAdapter<String> motifAdapter = new ArrayAdapter<>(getContext(), android.R.layout.simple_spinner_dropdown_item, motifChoices);
+        spMotif.setAdapter(motifAdapter);
+        int defIdx = motifChoices.indexOf(report.primaryMotif);
+        if (defIdx >= 0) spMotif.setSelection(defIdx);
+        spMotif.setBackground(makePackGlassCard(0xFF1E293B, 0xFF334155, 8f));
+        box.addView(spMotif, new LinearLayout.LayoutParams(-1, -2));
+
+        // 卡片主题配色选择
+        final String[] palette = {"#38BDF8", "#34D399", "#A78BFA", "#F59E0B", "#F43F5E", "#EC4899"};
+        final String[] selectedColor = {palette[0]};
+        LinearLayout colorRow = new LinearLayout(getContext());
+        colorRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams crLp = new LinearLayout.LayoutParams(-1, -2);
+        crLp.topMargin = (int) (10 * density);
+        final View[] swatches = new View[palette.length];
+        for (int i = 0; i < palette.length; i++) {
+            final int idx = i;
+            View sw = new View(getContext());
+            swatches[i] = sw;
+            GradientDrawable sg = new GradientDrawable();
+            sg.setShape(GradientDrawable.OVAL);
+            sg.setColor(Color.parseColor(palette[i]));
+            sg.setStroke((int) ((i == 0 ? 3 : 1) * density), i == 0 ? Color.WHITE : 0xFF334155);
+            sw.setBackground(sg);
+            LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams((int) (26 * density), (int) (26 * density));
+            swLp.rightMargin = (int) (10 * density);
+            sw.setOnClickListener(v -> {
+                selectedColor[0] = palette[idx];
+                for (int j = 0; j < palette.length; j++) {
+                    GradientDrawable g = new GradientDrawable();
+                    g.setShape(GradientDrawable.OVAL);
+                    g.setColor(Color.parseColor(palette[j]));
+                    g.setStroke((int) ((j == idx ? 3 : 1) * density), j == idx ? Color.WHITE : 0xFF334155);
+                    swatches[j].setBackground(g);
+                }
+            });
+            colorRow.addView(sw, swLp);
+        }
+        box.addView(colorRow, crLp);
+
+        LinearLayout btnRow = new LinearLayout(getContext());
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(-1, -2);
+        brLp.topMargin = (int) (14 * density);
+
+        Button btnSaveOnly = makePackActionBtn(L("💾 保存到列表"), 0xFF0284C7, 0xFFFFFFFF);
+        Button btnSaveLaunch = makePackActionBtn(L("🚀 保存并启动"), 0xFF16A34A, 0xFFFFFFFF);
+
+        final PackSaveAction doSave = launchNow -> {
+            String finalName = etName.getText().toString().trim();
+            if (finalName.isEmpty()) finalName = report.gameRoot.getName();
+            String finalMotif = spMotif.getSelectedItem() != null ? spMotif.getSelectedItem().toString() : report.primaryMotif;
+            // 把玩家选中的 Motif 同步写进 save/config.ini
+            writeMotifToPackConfigIni(report.gameRoot, finalMotif, report.resolutionW, report.resolutionH);
+
+            CompatPackEntry entry = new CompatPackEntry();
+            entry.id = "pk_" + System.currentTimeMillis();
+            entry.name = finalName;
+            entry.tag = etTag.getText().toString().trim();
+            entry.packType = report.packType;
+            entry.rootPath = report.gameRoot.getAbsolutePath();
+            entry.motifPath = finalMotif;
+            entry.accentHex = selectedColor[0];
+            entry.updatedAt = System.currentTimeMillis();
+
+            java.util.List<CompatPackEntry> list = loadCompatPackEntries();
+            // 若存在相同目录+相同主题的旧记录则覆盖更新
+            boolean replaced = false;
+            for (int k = 0; k < list.size(); k++) {
+                if (list.get(k).rootPath.equals(entry.rootPath) && list.get(k).motifPath.equalsIgnoreCase(entry.motifPath)) {
+                    entry.id = list.get(k).id;
+                    list.set(k, entry);
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) list.add(0, entry);
+            saveCompatPackEntries(list);
+            d.dismiss();
+            if (onSaved != null) onSaved.run();
+            if (launchNow && getContext() instanceof SDLActivity) {
+                ((SDLActivity) getContext()).saveAndRestartWithCompatPack(entry.rootPath, entry.motifPath);
+            }
+        };
+
+        btnSaveOnly.setOnClickListener(v -> doSave.save(false));
+        btnSaveLaunch.setOnClickListener(v -> doSave.save(true));
+
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, -2, 1f);
+        lp1.rightMargin = (int) (6 * density);
+        btnRow.addView(btnSaveOnly, lp1);
+        btnRow.addView(btnSaveLaunch, new LinearLayout.LayoutParams(0, -2, 1f));
+        box.addView(btnRow, brLp);
+
+        d.setContentView(sv);
+        d.show();
+    }
+
+    private void showEditCompatPackDialog(final CompatPackEntry entry, final Runnable onUpdated) {
+        final Dialog d = new Dialog(getContext());
+        if (d.getWindow() != null) d.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+
+        LinearLayout box = new LinearLayout(getContext());
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(makePackGlassCard(0xFF0F172A, 0xFF38BDF8, 12f));
+        box.setPadding((int) (16 * density), (int) (14 * density), (int) (16 * density), (int) (14 * density));
+
+        TextView title = new TextView(getContext());
+        title.setText(L("✏️ 编辑主程序信息"));
+        title.setTextColor(0xFF38BDF8);
+        applyGlobalFontSettings(title, 1.06f, true);
+        box.addView(title);
+
+        final EditText etName = new EditText(getContext());
+        etName.setText(entry.name);
+        etName.setHint(L("显示名称"));
+        etName.setTextColor(0xFFFFFFFF);
+        etName.setBackground(makePackGlassCard(0xFF1E293B, 0xFF334155, 8f));
+        etName.setPadding((int) (10 * density), (int) (8 * density), (int) (10 * density), (int) (8 * density));
+        LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(-1, -2);
+        fLp.topMargin = (int) (8 * density);
+        box.addView(etName, fLp);
+
+        final EditText etTag = new EditText(getContext());
+        etTag.setText(entry.tag);
+        etTag.setHint(L("备注标签（可选）"));
+        etTag.setHintTextColor(0xFF64748B);
+        etTag.setTextColor(0xFFFFFFFF);
+        etTag.setBackground(makePackGlassCard(0xFF1E293B, 0xFF334155, 8f));
+        etTag.setPadding((int) (10 * density), (int) (8 * density), (int) (10 * density), (int) (8 * density));
+        box.addView(etTag, fLp);
+
+        final EditText etMotif = new EditText(getContext());
+        etMotif.setText(entry.motifPath);
+        etMotif.setHint(L("UI 主题路径 (如 data/system.def)"));
+        etMotif.setHintTextColor(0xFF64748B);
+        etMotif.setTextColor(0xFFFFFFFF);
+        etMotif.setBackground(makePackGlassCard(0xFF1E293B, 0xFF334155, 8f));
+        etMotif.setPadding((int) (10 * density), (int) (8 * density), (int) (10 * density), (int) (8 * density));
+        box.addView(etMotif, fLp);
+
+        final String[] palette = {"#38BDF8", "#34D399", "#A78BFA", "#F59E0B", "#F43F5E", "#EC4899"};
+        final String[] chosenColor = {entry.accentHex};
+        LinearLayout cRow = new LinearLayout(getContext());
+        cRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams crLp = new LinearLayout.LayoutParams(-1, -2);
+        crLp.topMargin = (int) (10 * density);
+        final View[] sws = new View[palette.length];
+        for (int i = 0; i < palette.length; i++) {
+            final int idx = i;
+            View sw = new View(getContext());
+            sws[i] = sw;
+            boolean sel = palette[i].equalsIgnoreCase(chosenColor[0]);
+            GradientDrawable g = new GradientDrawable();
+            g.setShape(GradientDrawable.OVAL);
+            g.setColor(Color.parseColor(palette[i]));
+            g.setStroke((int) ((sel ? 3 : 1) * density), sel ? Color.WHITE : 0xFF334155);
+            sw.setBackground(g);
+            LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams((int) (24 * density), (int) (24 * density));
+            swLp.rightMargin = (int) (10 * density);
+            sw.setOnClickListener(v -> {
+                chosenColor[0] = palette[idx];
+                for (int j = 0; j < palette.length; j++) {
+                    GradientDrawable g2 = new GradientDrawable();
+                    g2.setShape(GradientDrawable.OVAL);
+                    g2.setColor(Color.parseColor(palette[j]));
+                    g2.setStroke((int) ((j == idx ? 3 : 1) * density), j == idx ? Color.WHITE : 0xFF334155);
+                    sws[j].setBackground(g2);
+                }
+            });
+            cRow.addView(sw, swLp);
+        }
+        box.addView(cRow, crLp);
+
+        LinearLayout row = new LinearLayout(getContext());
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+        rlp.topMargin = (int) (12 * density);
+        Button btnCancel = makePackActionBtn(L("取消"), 0xFF334155, 0xFFCBD5E1);
+        Button btnSave = makePackActionBtn(L("💾 保存修改"), 0xFF0284C7, 0xFFFFFFFF);
+        btnCancel.setOnClickListener(v -> d.dismiss());
+        btnSave.setOnClickListener(v -> {
+            java.util.List<CompatPackEntry> list = loadCompatPackEntries();
+            for (CompatPackEntry item : list) {
+                if (item.id.equals(entry.id)) {
+                    String n = etName.getText().toString().trim();
+                    if (!n.isEmpty()) item.name = n;
+                    item.tag = etTag.getText().toString().trim();
+                    String m = etMotif.getText().toString().trim().replace("\\", "/");
+                    if (!m.isEmpty()) item.motifPath = m;
+                    item.accentHex = chosenColor[0];
+                    item.updatedAt = System.currentTimeMillis();
+                    break;
+                }
+            }
+            saveCompatPackEntries(list);
+            d.dismiss();
+            if (onUpdated != null) onUpdated.run();
+        });
+        LinearLayout.LayoutParams b1 = new LinearLayout.LayoutParams(0, -2, 1f);
+        b1.rightMargin = (int) (6 * density);
+        row.addView(btnCancel, b1);
+        row.addView(btnSave, new LinearLayout.LayoutParams(0, -2, 1f));
+        box.addView(row, rlp);
+
+        d.setContentView(box);
+        d.show();
+    }
+
+    // ================= 全格式安全解压引擎 (ZIP / 7Z / RAR / TAR / GZ / XZ / BZ2) =================
+    private void extractArchiveSmart(
+            File archiveFile,
+            File destDir,
+            String password,
+            PackProgressCb progressCb,
+            PackLogCb logCb) throws Exception {
+        if (!destDir.exists()) destDir.mkdirs();
+        final String canonicalDest = destDir.getCanonicalPath() + File.separator;
+        final String lower = archiveFile.getName().toLowerCase(java.util.Locale.US);
+
+        if (lower.endsWith(".zip")) {
+            net.lingala.zip4j.ZipFile zf = new net.lingala.zip4j.ZipFile(archiveFile);
+            if (zf.isEncrypted()) {
+                if (password == null || password.isEmpty()) {
+                    throw new PackPasswordException("ZIP 压缩包已加密", false);
+                }
+                zf.setPassword(password.toCharArray());
+            }
+            java.util.List<net.lingala.zip4j.model.FileHeader> headers = zf.getFileHeaders();
+            int total = Math.max(1, headers.size());
+            int done = 0;
+            byte[] buf = new byte[16384];
+            for (net.lingala.zip4j.model.FileHeader fh : headers) {
+                String entryName = fh.getFileName().replace("\\", "/");
+                File outFile = new File(destDir, entryName);
+                if (!outFile.getCanonicalPath().startsWith(canonicalDest)) continue;
+                if (fh.isDirectory()) {
+                    outFile.mkdirs();
+                } else {
+                    if (outFile.getParentFile() != null) outFile.getParentFile().mkdirs();
+                    try (java.io.InputStream is = zf.getInputStream(fh);
+                         FileOutputStream fos = new FileOutputStream(outFile)) {
+                        int n;
+                        while ((n = is.read(buf)) > 0) fos.write(buf, 0, n);
+                    } catch (net.lingala.zip4j.exception.ZipException ze) {
+                        if (ze.getType() == net.lingala.zip4j.exception.ZipException.Type.WRONG_PASSWORD
+                                || (ze.getMessage() != null && ze.getMessage().toLowerCase().contains("password"))) {
+                            throw new PackPasswordException("ZIP 密码错误", true);
+                        }
+                        throw ze;
+                    }
+                }
+                done++;
+                if (progressCb != null && (done % 15 == 0 || done == total)) {
+                    progressCb.onProgress((done * 100) / total, entryName);
+                }
+            }
+        } else if (lower.endsWith(".7z")) {
+            org.apache.commons.compress.archivers.sevenz.SevenZFile sevenZ = null;
+            try {
+                sevenZ = (password != null && !password.isEmpty())
+                        ? new org.apache.commons.compress.archivers.sevenz.SevenZFile(archiveFile, password.toCharArray())
+                        : new org.apache.commons.compress.archivers.sevenz.SevenZFile(archiveFile);
+                org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry entry;
+                byte[] buf = new byte[16384];
+                int count = 0;
+                while ((entry = sevenZ.getNextEntry()) != null) {
+                    String entryName = entry.getName().replace("\\", "/");
+                    File outFile = new File(destDir, entryName);
+                    if (!outFile.getCanonicalPath().startsWith(canonicalDest)) continue;
+                    if (entry.isDirectory()) {
+                        outFile.mkdirs();
+                    } else {
+                        if (outFile.getParentFile() != null) outFile.getParentFile().mkdirs();
+                        try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                            int n;
+                            while ((n = sevenZ.read(buf, 0, buf.length)) > 0) fos.write(buf, 0, n);
+                        }
+                    }
+                    count++;
+                    if (progressCb != null && count % 15 == 0) {
+                        progressCb.onProgress(Math.min(95, (count % 90) + 5), entryName);
+                    }
+                }
+                if (progressCb != null) progressCb.onProgress(100, "7Z 完成");
+            } catch (org.apache.commons.compress.PasswordRequiredException pre) {
+                throw new PackPasswordException("7Z 需要密码", password != null && !password.isEmpty());
+            } catch (java.io.IOException ioe) {
+                String m = ioe.getMessage() != null ? ioe.getMessage().toLowerCase() : "";
+                if (m.contains("password") || m.contains("corrupt") || m.contains("crc")) {
+                    if (password != null && !password.isEmpty()) {
+                        throw new PackPasswordException("7Z 密码错误", true);
+                    }
+                }
+                throw ioe;
+            } finally {
+                if (sevenZ != null) try { sevenZ.close(); } catch (Exception ignored) {}
+            }
+        } else if (lower.endsWith(".rar")) {
+            com.github.junrar.Archive rar = null;
+            try {
+                rar = (password != null && !password.isEmpty())
+                        ? new com.github.junrar.Archive(archiveFile, password)
+                        : new com.github.junrar.Archive(archiveFile);
+                if (rar.isEncrypted() && (password == null || password.isEmpty())) {
+                    throw new PackPasswordException("RAR 需要密码", false);
+                }
+                java.util.List<com.github.junrar.rarfile.FileHeader> headers = rar.getFileHeaders();
+                int total = Math.max(1, headers.size());
+                int done = 0;
+                for (com.github.junrar.rarfile.FileHeader fh : headers) {
+                    if (fh.isEncrypted() && (password == null || password.isEmpty())) {
+                        throw new PackPasswordException("RAR 条目已加密", false);
+                    }
+                    String entryName = fh.getFileName().replace("\\", "/");
+                    File outFile = new File(destDir, entryName);
+                    if (!outFile.getCanonicalPath().startsWith(canonicalDest)) continue;
+                    if (fh.isDirectory()) {
+                        outFile.mkdirs();
+                    } else {
+                        if (outFile.getParentFile() != null) outFile.getParentFile().mkdirs();
+                        try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                            rar.extractFile(fh, fos);
+                        }
+                    }
+                    done++;
+                    if (progressCb != null && (done % 15 == 0 || done == total)) {
+                        progressCb.onProgress((done * 100) / total, entryName);
+                    }
+                }
+            } catch (com.github.junrar.exception.UnsupportedRarV5Exception v5) {
+                throw new Exception(L("检测到 RAR5 新版格式，纯 Java 引擎暂不支持 RAR5，请先用 ZArchiver 解压后直接选择解压出的文件夹，或转为 ZIP/7Z。"));
+            } catch (com.github.junrar.exception.RarException re) {
+                if (password != null && !password.isEmpty()) {
+                    throw new PackPasswordException("RAR 密码错误", true);
+                }
+                throw re;
+            } finally {
+                if (rar != null) try { rar.close(); } catch (Exception ignored) {}
+            }
+        } else {
+            // TAR / TAR.GZ / TGZ / TAR.BZ2 / TBZ2 / TAR.XZ / TXZ
+            try (java.io.InputStream rawIn = new java.io.BufferedInputStream(new FileInputStream(archiveFile))) {
+                java.io.InputStream decompIn = rawIn;
+                if (lower.endsWith(".gz") || lower.endsWith(".tgz")) {
+                    decompIn = new org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream(rawIn);
+                } else if (lower.endsWith(".bz2") || lower.endsWith(".tbz2")) {
+                    decompIn = new org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream(rawIn);
+                } else if (lower.endsWith(".xz") || lower.endsWith(".txz")) {
+                    decompIn = new org.apache.commons.compress.compressors.xz.XZCompressorInputStream(rawIn);
+                }
+                try (org.apache.commons.compress.archivers.tar.TarArchiveInputStream tais =
+                             new org.apache.commons.compress.archivers.tar.TarArchiveInputStream(decompIn)) {
+                    org.apache.commons.compress.archivers.tar.TarArchiveEntry entry;
+                    byte[] buf = new byte[16384];
+                    int count = 0;
+                    while ((entry = tais.getNextTarEntry()) != null) {
+                        String entryName = entry.getName().replace("\\", "/");
+                        File outFile = new File(destDir, entryName);
+                        if (!outFile.getCanonicalPath().startsWith(canonicalDest)) continue;
+                        if (entry.isDirectory()) {
+                            outFile.mkdirs();
+                        } else {
+                            if (outFile.getParentFile() != null) outFile.getParentFile().mkdirs();
+                            try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                                int n;
+                                while ((n = tais.read(buf)) > 0) fos.write(buf, 0, n);
+                            }
+                        }
+                        count++;
+                        if (progressCb != null && count % 15 == 0) {
+                            progressCb.onProgress(Math.min(95, (count % 90) + 5), entryName);
+                        }
+                    }
+                }
+                if (progressCb != null) progressCb.onProgress(100, "TAR 完成");
+            }
+        }
+    }
+
+    // ================= 全自动 Ikemen GO / MUGEN 整合包兼容流水线 =================
+    private PackCompatReport runFullAutoPackCompatPipeline(
+            File startDir,
+            PackStepCb setStep,
+            PackLogCb logCb) throws Exception {
+
+        PackCompatReport report = new PackCompatReport();
+
+        // Step 2: 智能定位真实游戏根目录 (穿透多层套娃文件夹)
+        setStep.onStep(L("🔍 [2/6] 正在智能扫描真实游戏根目录..."), 45);
+        File gameRoot = findBestPackGameRoot(startDir, 4);
+        if (gameRoot == null) gameRoot = startDir;
+        report.gameRoot = gameRoot;
+        report.suggestedName = gameRoot.getName();
+        logCb.onLog(L("[2/6] 锁定游戏根目录: ") + gameRoot.getAbsolutePath());
+
+        // Step 3: 识别整合包类型与版本 (MUGEN 1.1 / 1.0 / WinMUGEN / IK 旧版 / IK 新版)
+        setStep.onStep(L("🧬 [3/6] 正在检测引擎版本与脚本架构..."), 58);
+        File cfgIni = new File(gameRoot, "save/config.ini");
+        File cfgJson = new File(gameRoot, "save/config.json");
+        File mugenCfg = new File(gameRoot, "data/mugen.cfg");
+        File legacyMotifLua = new File(gameRoot, "external/script/motif.lua");
+        boolean hasMugenCfg = mugenCfg.exists();
+        boolean hasConfigJson = cfgJson.exists();
+        boolean hasConfigIni = cfgIni.exists();
+
+        if (hasConfigIni) {
+            report.packType = "IKEMEN GO 新版";
+        } else if (hasConfigJson || legacyMotifLua.exists()) {
+            report.packType = "IKEMEN GO 旧版";
+        } else if (hasMugenCfg) {
+            String mc = readTextAutoCharset(mugenCfg);
+            if (mc.toLowerCase().contains("opengl") || mc.contains("1.1")) {
+                report.packType = "MUGEN 1.1";
+            } else {
+                report.packType = "MUGEN 1.0 / Win";
+            }
+        } else {
+            report.packType = "画面包 / 整合包";
+        }
+        logCb.onLog(L("[3/6] 识别架构: ") + report.packType);
+
+        // Step 4: 安全备份不兼容旧版脚本 + 无损注入当前 APK 引擎核心
+        setStep.onStep(L("⚙️ [4/6] 正在校验并升级引擎核心脚本 (保护原版素材)..."), 70);
+        File externalDir = new File(gameRoot, "external");
+        File engineBrain = new File(gameRoot, "external/script/main.lua");
+        File debugFont = new File(gameRoot, "font/debug.def");
+        File gofxDef = new File(gameRoot, "data/gofx/gofx.def");
+        boolean needCoreInject = !engineBrain.exists() || !debugFont.exists() || !gofxDef.exists() || legacyMotifLua.exists();
+        if (!needCoreInject && engineBrain.exists()) {
+            long localCrc = AssetExtractor.getFileCRC(engineBrain);
+            long apkCrc = AssetExtractor.getAssetCRC(getContext().getAssets(), "external/script/main.lua");
+            if (localCrc != apkCrc && localCrc != -2 && apkCrc != -1) {
+                needCoreInject = true;
+            }
+        }
+        if (needCoreInject) {
+            if (externalDir.exists() && externalDir.isDirectory()) {
+                File backupDir = new File(gameRoot, "external_old_backup_" + System.currentTimeMillis());
+                if (externalDir.renameTo(backupDir)) {
+                    report.legacyExternalBackedUp = true;
+                    logCb.onLog(L("      已将旧版/不兼容 external/ 安全备份至: ") + backupDir.getName());
+                }
+            }
+            AssetExtractor.extractEngineCoreOnly(getContext().getAssets(), gameRoot);
+            report.coreInjected = true;
+            logCb.onLog(L("✅ [4/6] 引擎核心补全完成（原有角色/场景/system.def 均已无损保留）"));
+        } else {
+            logCb.onLog(L("✅ [4/6] 引擎核心已是最新匹配版本，跳过覆盖"));
+        }
+
+        // Step 5: 解析 mugen.cfg / config.json -> 统一生成/修正 save/config.ini + 扫描所有有效 system.def
+        setStep.onStep(L("🧩 [5/6] 正在统一配置文件与嗅探全部 UI 主题..."), 82);
+        String declaredMotif = "";
+        int resW = 0, resH = 0;
+
+        if (hasConfigIni) {
+            String iniText = readTextAutoCharset(cfgIni);
+            declaredMotif = extractIniKeyValue(iniText, "motif");
+        }
+        if (hasConfigJson) {
+            try {
+                org.json.JSONObject jo = new org.json.JSONObject(readTextAutoCharset(cfgJson));
+                if (declaredMotif.isEmpty()) {
+                    declaredMotif = jo.optString("Motif", jo.optString("motif", "")).replace("\\", "/");
+                }
+                if (resW == 0) resW = jo.optInt("GameWidth", 0);
+                if (resH == 0) resH = jo.optInt("GameHeight", 0);
+            } catch (Exception ignored) {}
+        }
+        if (hasMugenCfg) {
+            String mc = readTextAutoCharset(mugenCfg);
+            if (declaredMotif.isEmpty()) {
+                declaredMotif = extractIniKeyValue(mc, "motif");
+            }
+            if (resW == 0) {
+                try { resW = Integer.parseInt(extractIniKeyValue(mc, "GameWidth")); } catch (Exception ignored) {}
+            }
+            if (resH == 0) {
+                try { resH = Integer.parseInt(extractIniKeyValue(mc, "GameHeight")); } catch (Exception ignored) {}
+            }
+        }
+        report.resolutionW = resW;
+        report.resolutionH = resH;
+        report.suggestedTag = report.packType + (resW > 0 && resH > 0 ? (" · " + resW + "x" + resH) : "");
+
+        // 扫描目录中全部有效 system.def
+        java.util.List<String> foundMotifs = new java.util.ArrayList<>();
+        scanPackSystemDefs(gameRoot, gameRoot.getAbsolutePath(), foundMotifs);
+        if (!declaredMotif.isEmpty()) {
+            declaredMotif = declaredMotif.replace("\\", "/").replace("\"", "").trim();
+            if (new File(gameRoot, declaredMotif).exists()) {
+                foundMotifs.remove(declaredMotif);
+                foundMotifs.add(0, declaredMotif);
+            } else {
+                declaredMotif = "";
+            }
+        }
+        if (declaredMotif.isEmpty() && !foundMotifs.isEmpty()) {
+            declaredMotif = foundMotifs.get(0);
+        }
+        if (declaredMotif.isEmpty()) {
+            declaredMotif = "data/system.def";
+        }
+        report.primaryMotif = declaredMotif;
+        report.allMotifs = foundMotifs;
+        logCb.onLog(L("[5/6] 识别到 ") + foundMotifs.size() + L(" 个有效 UI 主题，默认绑定: ") + declaredMotif);
+
+        writeMotifToPackConfigIni(gameRoot, declaredMotif, resW, resH);
+        logCb.onLog(L("✅ [5/6] save/config.ini 统一配置写入完成 (UTF-8 / PngSpriteFilter=false)"));
+
+        // Step 6: 全自动虚拟按键映射适配 (方向键 + ABCXYZ + D/W + START + MENU/ESC)
+        setStep.onStep(L("⌨️ [6/6] 正在全自动适配虚拟按键映射..."), 94);
+        int synced = syncPackKeymapToConfig(gameRoot, logCb);
+        report.keysSyncedCount = synced;
+        logCb.onLog(L("✅ [6/6] 按键映射全自动适配完成（共对齐 P1 键位 ") + synced + L(" 项，P2~P4 冲突已清空）"));
+
+        return report;
+    }
+
+    private File findBestPackGameRoot(File startDir, int maxDepth) {
+        if (startDir == null || !startDir.isDirectory()) return startDir;
+        File[] best = {startDir};
+        int[] bestScore = {scorePackRoot(startDir)};
+        scanPackRootRecursive(startDir, 0, maxDepth, best, bestScore);
+        return best[0];
+    }
+
+    private void scanPackRootRecursive(File dir, int depth, int maxDepth, File[] best, int[] bestScore) {
+        if (depth >= maxDepth) return;
+        File[] subs = dir.listFiles();
+        if (subs == null) return;
+        for (File sub : subs) {
+            if (!sub.isDirectory()) continue;
+            String n = sub.getName().toLowerCase(java.util.Locale.US);
+            if (n.equals("chars") || n.equals("stages") || n.equals("sound") || n.equals("font")
+                    || n.equals("external") || n.equals("save") || n.startsWith("__macosx") || n.startsWith(".")) {
+                continue;
+            }
+            int sc = scorePackRoot(sub);
+            if (sc > bestScore[0]) {
+                bestScore[0] = sc;
+                best[0] = sub;
+            }
+            scanPackRootRecursive(sub, depth + 1, maxDepth, best, bestScore);
+        }
+    }
+
+    private int scorePackRoot(File dir) {
+        int score = 0;
+        File dataDir = new File(dir, "data");
+        if (dataDir.exists() && dataDir.isDirectory()) score += 10;
+        if (new File(dir, "chars").exists()) score += 8;
+        if (new File(dir, "stages").exists()) score += 4;
+        if (new File(dir, "data/mugen.cfg").exists()) score += 6;
+        if (new File(dir, "save/config.ini").exists()) score += 6;
+        if (new File(dir, "save/config.json").exists()) score += 5;
+        if (new File(dir, "data/system.def").exists()) score += 6;
+        File[] files = dir.listFiles();
+        if (files != null) {
+            for (File f : files) {
+                if (f.isFile() && f.getName().toLowerCase(java.util.Locale.US).endsWith(".exe")) {
+                    score += 3;
+                    break;
+                }
+            }
+        }
+        return score;
+    }
+
+    private void scanPackSystemDefs(File dir, String rootPath, java.util.List<String> out) {
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            if (f.isDirectory()) {
+                String n = f.getName().toLowerCase(java.util.Locale.US);
+                if (n.equals("chars") || n.equals("stages") || n.equals("sound") || n.startsWith("external_old_backup_") || n.startsWith(".")) {
+                    continue;
+                }
+                scanPackSystemDefs(f, rootPath, out);
+            } else if (f.getName().equalsIgnoreCase("system.def")) {
+                String rel = f.getAbsolutePath().substring(rootPath.length()).replace("\\", "/");
+                if (rel.startsWith("/")) rel = rel.substring(1);
+                String lower = rel.toLowerCase(java.util.Locale.US);
+                if (!lower.equals("data/ikemen1/system.def") && !lower.equals("data/system.base.def")) {
+                    if (!out.contains(rel)) out.add(rel);
+                }
+            }
+        }
+    }
+
+    private String extractIniKeyValue(String text, String keyLower) {
+        if (text == null) return "";
+        String[] lines = text.replace("\r\n", "\n").split("\n");
+        for (String line : lines) {
+            String t = line.trim();
+            if (t.isEmpty() || t.startsWith(";")) continue;
+            int eq = t.indexOf('=');
+            if (eq > 0) {
+                String k = t.substring(0, eq).trim().toLowerCase(java.util.Locale.US);
+                if (k.equals(keyLower.toLowerCase(java.util.Locale.US))) {
+                    String val = t.substring(eq + 1).trim();
+                    int semi = val.indexOf(';');
+                    if (semi >= 0) val = val.substring(0, semi).trim();
+                    return val.replace("\\", "/").replace("\"", "");
+                }
+            }
+        }
+        return "";
+    }
+
+    private void writeMotifToPackConfigIni(File gameRoot, String motifPath, int resW, int resH) {
+        try {
+            File saveDir = new File(gameRoot, "save");
+            if (!saveDir.exists()) saveDir.mkdirs();
+            File cfgFile = new File(saveDir, "config.ini");
+            String normMotif = motifPath.replace("\\", "/").trim();
+
+            if (!cfgFile.exists()) {
+                StringBuilder sb = new StringBuilder();
+                sb.append("[Config]\r\n");
+                sb.append("FirstRun = false\r\n");
+                if (resW > 0 && resH > 0) {
+                    sb.append("GameWidth = ").append(resW).append("\r\n");
+                    sb.append("GameHeight = ").append(resH).append("\r\n");
+                }
+                sb.append("PngSpriteFilter = false\r\n");
+                sb.append("Motif = ").append(normMotif).append("\r\n\r\n");
+                try (FileOutputStream fos = new FileOutputStream(cfgFile, false)) {
+                    fos.write(sb.toString().getBytes("UTF-8"));
+                }
+                return;
+            }
+
+            String raw = readTextAutoCharset(cfgFile);
+            String lineSep = raw.contains("\r\n") ? "\r\n" : "\n";
+            String[] lines = raw.replace("\r\n", "\n").split("\n", -1);
+            StringBuilder out = new StringBuilder();
+            boolean foundMotif = false, foundFirstRun = false, foundFilter = false;
+            for (int i = 0; i < lines.length; i++) {
+                String line = lines[i];
+                String t = line.trim();
+                int eq = t.indexOf('=');
+                if (!t.startsWith(";") && eq > 0) {
+                    String k = t.substring(0, eq).trim().toLowerCase(java.util.Locale.US);
+                    if (k.equals("motif")) {
+                        line = "Motif = " + normMotif;
+                        foundMotif = true;
+                    } else if (k.equals("firstrun")) {
+                        line = "FirstRun = false";
+                        foundFirstRun = true;
+                    } else if (k.equals("pngspritefilter")) {
+                        line = "PngSpriteFilter = false";
+                        foundFilter = true;
+                    }
+                }
+                if (i > 0) out.append(lineSep);
+                out.append(line);
+            }
+            if (!foundMotif) out.append(lineSep).append("Motif = ").append(normMotif);
+            if (!foundFirstRun) out.append(lineSep).append("FirstRun = false");
+            if (!foundFilter) out.append(lineSep).append("PngSpriteFilter = false");
+
+            try (FileOutputStream fos = new FileOutputStream(cfgFile, false)) {
+                fos.write(out.toString().getBytes("UTF-8"));
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private int syncPackKeymapToConfig(File gameRoot, PackLogCb logCb) {
+        int syncedCount = 0;
+        try {
+            java.util.Map<String, String> vKeys = DynamicGamepadView.getCurrentVirtualKeyMappings();
+            File saveDir = new File(gameRoot, "save");
+            if (!saveDir.exists()) saveDir.mkdirs();
+            File cfgFile = new File(saveDir, "config.ini");
+            if (!cfgFile.exists()) {
+                writeMotifToPackConfigIni(gameRoot, "data/system.def", 0, 0);
+            }
+
+            File bak = new File(cfgFile.getAbsolutePath() + ".keymap.bak");
+            if (!bak.exists()) copyFileToSandbox(cfgFile, bak);
+
+            String raw = readTextAutoCharset(cfgFile);
+            String lineSep = raw.contains("\r\n") ? "\r\n" : "\n";
+            String[] lines = raw.replace("\r\n", "\n").split("\n", -1);
+            StringBuilder out = new StringBuilder();
+
+            String curSec = "";
+            boolean foundKeysP1 = false;
+            java.util.HashSet<String> writtenP1Keys = new java.util.HashSet<>();
+            java.util.HashSet<String> allFields = new java.util.HashSet<>(java.util.Arrays.asList(
+                    "up", "down", "left", "right", "a", "b", "c", "x", "y", "z", "start", "d", "w", "menu"));
+
+            for (int i = 0; i < lines.length; i++) {
+                String line = lines[i];
+                String trimmed = line.trim();
+                if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                    // 如果刚离开 [Keys_P1]，补齐缺少的字段
+                    if (curSec.equalsIgnoreCase("Keys_P1")) {
+                        for (java.util.Map.Entry<String, String> kv : vKeys.entrySet()) {
+                            if (!writtenP1Keys.contains(kv.getKey())) {
+                                out.append(lineSep).append(kv.getKey()).append(" = ").append(kv.getValue());
+                                writtenP1Keys.add(kv.getKey());
+                                syncedCount++;
+                            }
+                        }
+                    }
+                    curSec = trimmed.substring(1, trimmed.length() - 1).trim();
+                    if (curSec.equalsIgnoreCase("Keys_P1")) foundKeysP1 = true;
+                } else if (!trimmed.isEmpty() && !trimmed.startsWith(";") && curSec.matches("(?i)^Keys_P\\d+$")) {
+                    int eq = line.indexOf('=');
+                    if (eq > 0) {
+                        String leftRaw = line.substring(0, eq);
+                        String keyName = leftRaw.trim().toLowerCase(java.util.Locale.US);
+                        if (curSec.equalsIgnoreCase("Keys_P1")) {
+                            if (vKeys.containsKey(keyName)) {
+                                line = leftRaw + "= " + vKeys.get(keyName);
+                                writtenP1Keys.add(keyName);
+                                syncedCount++;
+                            }
+                        } else if (allFields.contains(keyName)) {
+                            line = leftRaw + "= Not used";
+                        }
+                    }
+                }
+                if (i > 0) out.append(lineSep);
+                out.append(line);
+            }
+
+            if (curSec.equalsIgnoreCase("Keys_P1")) {
+                for (java.util.Map.Entry<String, String> kv : vKeys.entrySet()) {
+                    if (!writtenP1Keys.contains(kv.getKey())) {
+                        out.append(lineSep).append(kv.getKey()).append(" = ").append(kv.getValue());
+                        writtenP1Keys.add(kv.getKey());
+                        syncedCount++;
+                    }
+                }
+            }
+
+            if (!foundKeysP1) {
+                out.append(lineSep).append(lineSep).append("[Keys_P1]");
+                for (java.util.Map.Entry<String, String> kv : vKeys.entrySet()) {
+                    out.append(lineSep).append(kv.getKey()).append(" = ").append(kv.getValue());
+                    syncedCount++;
+                }
+            }
+
+            try (FileOutputStream fos = new FileOutputStream(cfgFile, false)) {
+                fos.write(out.toString().getBytes("UTF-8"));
+            }
+
+            // 同步兼容旧版 save/config.json 中的 KeyConfig (如存在)
+            File cfgJson = new File(saveDir, "config.json");
+            if (cfgJson.exists() && cfgJson.isFile()) {
+                try {
+                    org.json.JSONObject jo = new org.json.JSONObject(readTextAutoCharset(cfgJson));
+                    org.json.JSONArray kc = jo.optJSONArray("KeyConfig");
+                    if (kc != null && kc.length() > 0) {
+                        org.json.JSONObject p1 = kc.optJSONObject(0);
+                        if (p1 != null) {
+                            org.json.JSONArray btns = new org.json.JSONArray();
+                            String[] order = {"up", "down", "left", "right", "a", "b", "c", "x", "y", "z", "start", "d", "w", "menu"};
+                            for (String k : order) btns.put(vKeys.containsKey(k) ? vKeys.get(k) : "Not used");
+                            p1.put("Buttons", btns);
+                            try (FileOutputStream fos = new FileOutputStream(cfgJson, false)) {
+                                fos.write(jo.toString(2).getBytes("UTF-8"));
+                            }
+                            if (logCb != null) logCb.onLog(L("      已同步更新旧版 save/config.json 按键配置"));
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+        } catch (Exception e) {
+            if (logCb != null) logCb.onLog(L("⚠️ 按键映射同步异常: ") + e.getMessage());
+        }
+        return syncedCount;
     }
 
 // ================= 【机制注入】多语言补丁快捷助手 =================

@@ -2360,20 +2360,7 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
         // 【新增：主程序快速启动列表】
         layout.addView(createMenuButton(L("🗂️ 主程序列表管理系统"), v -> { showFolderPresetManagerDialog(); dialog.dismiss(); }));
 
-        // 【新增：整合包兼容模式 UI 开关】
-        layout.addView(createMenuButton(isIntegrationModeEnabled ? L("📦 整合包兼容直读模式: [已开启]") : L("📦 整合包兼容直读模式: [已关闭]"), v -> {
-            isIntegrationModeEnabled = !isIntegrationModeEnabled;
-            saveConfig();
-            if (isIntegrationModeEnabled) {
-                new AlertDialog.Builder(getContext(), android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                    .setTitle(L("📦 兼容模式已开启"))
-                    .setMessage(L("此模式专为第三方整合包设计。\n\n引擎将自动扫描文件夹内是否有【任意.exe文件】或【data/system.def】。\n如果检测到，将直接读取整合包数据，绝对不会释放并覆盖官方脚本！"))
-                    .setPositiveButton(L("我知道了"), null).show();
-            } else {
-                Toast.makeText(getContext(), L("已关闭：将恢复原版官方文件校验机制"), Toast.LENGTH_SHORT).show();
-            }
-            dialog.dismiss(); showMainMenu();
-        }));
+        // 整合包兼容功能已升级并迁移至【桌面模式 -> 📦 整合包兼容中心】
 
         layout.addView(createMenuButton(L("⏱️ 面板自动隐藏设置"), v -> { showAutoHideSettingsDialog(); dialog.dismiss(); }));
         layout.addView(createMenuButton(L("🎨 按键风格管理系统"), v -> { showStyleManagerDialog(); dialog.dismiss(); }));
@@ -2765,7 +2752,7 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
             launchBtn.setOnClickListener(v -> {
                 new AlertDialog.Builder(getContext(), android.R.style.Theme_DeviceDefault_Dialog_Alert)
                     .setTitle(L("🔄 即将重新加载数据"))
-                    .setMessage(L("确定要无缝切换到【") + preset.name + L("】并重新加载游戏吗？\n\n⚠️ 警告：如果您读取的是第三方整合包或非官方引擎，请务必确保已在设置中开启【📦 整合包兼容直读模式】，否则可能导致原版素材被无损注入覆盖或数据异常！"))
+                    .setMessage(L("确定要无缝切换到【") + preset.name + L("】并重新加载游戏吗？\n\n💡 提示：如需全自动解压与兼容第三方 MUGEN/IK 整合包，请前往桌面模式使用【📦 整合包兼容中心】。"))
                     .setPositiveButton(L("立刻加载"), (d, w) -> {
                         if (getContext() instanceof SDLActivity) {
                             dialog.dismiss();
@@ -4778,6 +4765,72 @@ editor.putInt("AutoHideSec_" + currentSlot, autoHideSeconds);
         float sysBaseY = sh - 130 * scale;
         buttons.add(new VirtualButton("ESC", sw / 2f - 150 * scale, sysBaseY, sysBtnRadius, Color.DKGRAY, 150, Color.WHITE, SHAPE_SQUARE, "ESC", false));
         buttons.add(new VirtualButton("START", sw / 2f + 150 * scale, sysBaseY, sysBtnRadius, Color.DKGRAY, 150, Color.WHITE, SHAPE_SQUARE, "RETURN", false));
+    }
+
+    // 【新增】供桌面模式整合包兼容中心实时读取当前软件全部虚拟按键映射（方向键 + abcxyz/dw + start + menu/esc）
+    public static java.util.Map<String, String> getCurrentVirtualKeyMappings() {
+        java.util.LinkedHashMap<String, String> map = new java.util.LinkedHashMap<>();
+        map.put("up", "UP");
+        map.put("down", "DOWN");
+        map.put("left", "LEFT");
+        map.put("right", "RIGHT");
+        map.put("a", "a");
+        map.put("b", "b");
+        map.put("c", "c");
+        map.put("x", "x");
+        map.put("y", "y");
+        map.put("z", "z");
+        map.put("start", "RETURN");
+        map.put("d", "d");
+        map.put("w", "w");
+        map.put("menu", "ESCAPE");
+
+        if (instance != null && instance.buttons != null) {
+            for (VirtualButton btn : instance.buttons) {
+                if (btn == null || btn.id == null) continue;
+                String idUp = btn.id.trim().toUpperCase(java.util.Locale.US);
+                String rawKey = (btn.keyMapStr != null && !btn.keyMapStr.trim().isEmpty())
+                        ? btn.keyMapStr.trim() : idUp;
+                if (rawKey.contains("+") || rawKey.contains(",")) continue;
+                String ikKey = normalizeToIkemenKeyName(rawKey);
+                if (ikKey == null || ikKey.isEmpty()) continue;
+
+                if (idUp.equals("UP") || idUp.equals("DOWN") || idUp.equals("LEFT") || idUp.equals("RIGHT")) {
+                    map.put(idUp.toLowerCase(java.util.Locale.US), ikKey);
+                } else if (idUp.equals("A") || idUp.equals("B") || idUp.equals("C")
+                        || idUp.equals("X") || idUp.equals("Y") || idUp.equals("Z")
+                        || idUp.equals("D") || idUp.equals("W")) {
+                    map.put(idUp.toLowerCase(java.util.Locale.US), ikKey);
+                } else if (idUp.equals("START") || idUp.equals("RETURN") || idUp.equals("ENTER")) {
+                    map.put("start", ikKey);
+                } else if (idUp.equals("ESC") || idUp.equals("ESCAPE") || idUp.equals("MENU")) {
+                    map.put("menu", ikKey);
+                }
+            }
+        }
+        return map;
+    }
+
+    private static String normalizeToIkemenKeyName(String raw) {
+        if (raw == null) return "";
+        String u = raw.trim().toUpperCase(java.util.Locale.US);
+        if (u.equals("UP") || u.equals("DPAD_UP")) return "UP";
+        if (u.equals("DOWN") || u.equals("DPAD_DOWN")) return "DOWN";
+        if (u.equals("LEFT") || u.equals("DPAD_LEFT")) return "LEFT";
+        if (u.equals("RIGHT") || u.equals("DPAD_RIGHT")) return "RIGHT";
+        if (u.equals("ENTER") || u.equals("RETURN") || u.equals("START")) return "RETURN";
+        if (u.equals("ESC") || u.equals("ESCAPE") || u.equals("MENU")) return "ESCAPE";
+        if (u.equals("SPACE")) return "SPACE";
+        if (u.equals("TAB")) return "TAB";
+        if (u.equals("LSHIFT") || u.equals("SHIFT")) return "LSHIFT";
+        if (u.equals("LCTRL") || u.equals("CTRL")) return "LCTRL";
+        if (u.equals("LALT") || u.equals("ALT")) return "LALT";
+        if (u.length() == 1) {
+            char c = u.charAt(0);
+            if (c >= 'A' && c <= 'Z') return String.valueOf(Character.toLowerCase(c));
+            if (c >= '0' && c <= '9') return String.valueOf(c);
+        }
+        return raw.trim();
     }
                
             

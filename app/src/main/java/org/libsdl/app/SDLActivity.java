@@ -350,14 +350,49 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
             
             String motifPath = ""; 
 
+            // 1. 优先读取由「整合包兼容中心 / 主程序列表」绑定的专属 Motif
+            String activeMotif = mSharedPrefs.getString("ActivePackMotif", "");
+            if (activeMotif != null && !activeMotif.trim().isEmpty()) {
+                String norm = activeMotif.trim().replace("\\", "/");
+                if (new File(baseDir, norm).exists()) {
+                    motifPath = norm;
+                }
+            }
+
+            // 2. 其次读取现代 Ikemen GO 配置文件 save/config.ini
+            if (motifPath.isEmpty()) {
+                File iniCfg = new File(baseDir, "save/config.ini");
+                if (iniCfg.exists()) {
+                    try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(new java.io.FileInputStream(iniCfg), "UTF-8"))) {
+                        String line;
+                        while ((line = br.readLine()) != null) {
+                            String trimmed = line.trim();
+                            if (trimmed.toLowerCase().startsWith("motif") && trimmed.contains("=")) {
+                                String[] parts = trimmed.split("=", 2);
+                                if (parts.length > 1) {
+                                    String cand = parts[1].trim().replace("\\", "/").replace("\"", "");
+                                    if (!cand.isEmpty() && new File(baseDir, cand).exists()) {
+                                        motifPath = cand;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } catch (Exception e) {}
+                }
+            }
+
+            // 3. 兼容旧版 Ikemen GO save/config.json（大小写键名双兼容）
             File ikemenCfg = new File(baseDir, "save/config.json");
-            if (ikemenCfg.exists()) {
+            if (motifPath.isEmpty() && ikemenCfg.exists()) {
                 try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(ikemenCfg))) {
                     StringBuilder sb = new StringBuilder(); String line;
                     while ((line = br.readLine()) != null) sb.append(line);
                     org.json.JSONObject json = new org.json.JSONObject(sb.toString());
-                    if (json.has("motif")) {
-                        motifPath = json.getString("motif");
+                    if (json.has("Motif")) {
+                        motifPath = json.getString("Motif").replace("\\", "/");
+                    } else if (json.has("motif")) {
+                        motifPath = json.getString("motif").replace("\\", "/");
                     }
                 } catch (Exception e) {}
             }
@@ -790,7 +825,11 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         // 2. 写入免打扰标记，告诉下一次启动“是我主动重启的，直接进游戏别弹窗”
         mSharedPrefs.edit().putBoolean("SkipNextAsk", true).commit();
         // 3. 【新增】：将卡片绑定的专属主题存入档案，启动时直接截获！
-        mSharedPrefs.edit().putString("TargetMotif", motifPath != null ? motifPath : "").commit();
+        String cleanMotif = motifPath != null ? motifPath.trim().replace("\\", "/") : "";
+        mSharedPrefs.edit()
+            .putString("TargetMotif", cleanMotif)
+            .putString("ActivePackMotif", cleanMotif)
+            .commit();
         
         // 3. 完美复刻官方的无缝重启逻辑，去除多余延迟，瞬间拉起新进程
         Intent intent = getBaseContext().getPackageManager().getLaunchIntentForPackage(getBaseContext().getPackageName());
@@ -800,6 +839,14 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
             android.os.Process.killProcess(android.os.Process.myPid());
             Runtime.getRuntime().exit(0);
         }
+    }
+
+    // 【新增】供桌面模式「📦 整合包兼容中心」一键启动已兼容主程序（自动开启底层直读兼容）
+    public void saveAndRestartWithCompatPack(String folderPath, String motifPath) {
+        SharedPreferences gamepadPrefs = getSharedPreferences("IkemenGamepad_Pro_V5", Context.MODE_PRIVATE);
+        gamepadPrefs.edit().putBoolean("IntegrationMode", true).commit();
+        DynamicGamepadView.isIntegrationModeEnabled = true;
+        saveAndRestartWithPresetUri(folderPath, motifPath);
     }
     // =========================================================================
 
