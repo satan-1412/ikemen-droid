@@ -176,7 +176,6 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         Log.d("SDL", L("最终写入 config.ini 的 Motif 路径: ") + finalMotif);
 
         // 写回 config.ini
-        File root = new File(gamePath);
         File saveDir = new File(root, "save");
         if (!saveDir.exists()) saveDir.mkdirs();
         File configFile = new File(saveDir, "config.ini");
