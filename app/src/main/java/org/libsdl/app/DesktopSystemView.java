@@ -15689,6 +15689,7 @@ else {
         String rootPath = "";
         String motifPath = "";
         String accentHex = "#38BDF8";
+        boolean manualKeymap = false;
         long updatedAt = 0L;
     }
 
@@ -15757,6 +15758,7 @@ else {
                 e.rootPath = o.optString("rootPath", "");
                 e.motifPath = o.optString("motifPath", "data/system.def");
                 e.accentHex = o.optString("accentHex", "#38BDF8");
+                e.manualKeymap = o.optBoolean("manualKeymap", false);
                 e.updatedAt = o.optLong("updatedAt", System.currentTimeMillis());
                 if (!e.rootPath.isEmpty()) list.add(e);
             }
@@ -15776,6 +15778,7 @@ else {
                 o.put("rootPath", e.rootPath);
                 o.put("motifPath", e.motifPath);
                 o.put("accentHex", e.accentHex);
+                o.put("manualKeymap", e.manualKeymap);
                 o.put("updatedAt", e.updatedAt);
                 arr.put(o);
             }
@@ -15795,17 +15798,21 @@ else {
         Button b = new Button(getContext());
         b.setText(text);
         b.setAllCaps(false);
+        b.setSingleLine(true);
+        b.setEllipsize(android.text.TextUtils.TruncateAt.END);
         b.setTextColor(textColor);
-        applyGlobalFontSettings(b, 0.92f, true);
+        applyGlobalFontSettings(b, 0.88f, true);
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(bgColor);
         gd.setCornerRadius(8f * density);
         b.setBackground(gd);
-        int ph = (int) (12 * density);
+        int ph = (int) (10 * density);
         int pv = (int) (8 * density);
         b.setPadding(ph, pv, ph, pv);
         b.setMinHeight(0);
         b.setMinimumHeight(0);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
         return b;
     }
 
@@ -16126,6 +16133,29 @@ else {
                     card.addView(tvTag, tgLp);
                 }
 
+                // 当前挂载状态 & 按键模式徽标行
+                String activeRoot = (SDLActivity.mSingleton != null) ? SDLActivity.mSingleton.getActiveCompatPackPath() : "";
+                boolean isActivePack = !activeRoot.isEmpty() && activeRoot.equals(entry.rootPath);
+                boolean isPendingSw = isActivePack && SDLActivity.mSingleton != null && SDLActivity.mSingleton.isPendingPackSwitch();
+
+                LinearLayout statusRow = new LinearLayout(getContext());
+                statusRow.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(-1, -2);
+                stLp.topMargin = (int) (5 * density);
+                if (isActivePack) {
+                    TextView activeBadge = makePackBadge(
+                            isPendingSw ? L("⚡ 已后台切换·进游生效") : L("✅ 当前主程序"),
+                            0xFF064E3B, 0xFF6EE7B7);
+                    LinearLayout.LayoutParams abLp = new LinearLayout.LayoutParams(-2, -2);
+                    abLp.rightMargin = (int) (6 * density);
+                    statusRow.addView(activeBadge, abLp);
+                }
+                TextView keyBadge = makePackBadge(
+                        entry.manualKeymap ? L("⌨️ 手动按键") : L("⌨️ 自动同步按键"),
+                        0xFF1E293B, entry.manualKeymap ? 0xFFFDE68A : 0xFF93C5FD);
+                statusRow.addView(keyBadge);
+                card.addView(statusRow, stLp);
+
                 TextView tvMeta = new TextView(getContext());
                 boolean exists = new File(entry.rootPath).exists();
                 tvMeta.setText(L("🎯 主题: ") + entry.motifPath + "\n📁 " + entry.rootPath + (exists ? "" : L("  [⚠️目录不存在]")));
@@ -16136,25 +16166,66 @@ else {
                 mtLp.bottomMargin = (int) (8 * density);
                 card.addView(tvMeta, mtLp);
 
-                // 操作按钮行
-                LinearLayout actRow = new LinearLayout(getContext());
-                actRow.setOrientation(LinearLayout.HORIZONTAL);
+                // 第一行主操作：后台无感切换 + 立即重启进游
+                LinearLayout primaryRow = new LinearLayout(getContext());
+                primaryRow.setOrientation(LinearLayout.HORIZONTAL);
 
-                Button btnLaunch = makePackActionBtn(L("🚀 一键启动"), 0xFF16A34A, 0xFFFFFFFF);
-                btnLaunch.setOnClickListener(v -> {
+                Button btnBgSwitch = makePackActionBtn(
+                        isActivePack ? L("✅ 已后台挂载") : L("🚀 后台切换"),
+                        isActivePack ? 0xFF047857 : 0xFF16A34A, 0xFFFFFFFF);
+                btnBgSwitch.setOnClickListener(v -> {
                     File rf = new File(entry.rootPath);
                     if (!rf.exists() || !rf.isDirectory()) {
                         Toast.makeText(getContext(), L("❌ 该主程序目录已不存在或被移动"), Toast.LENGTH_LONG).show();
                         return;
                     }
-                    // 启动前静默再同步一次按键映射，确保当前虚拟按键 100% 生效
-                    syncPackKeymapToConfig(rf, null);
-                    if (getContext() instanceof SDLActivity) {
-                        ((SDLActivity) getContext()).saveAndRestartWithCompatPack(entry.rootPath, entry.motifPath);
+                    if (!entry.manualKeymap) {
+                        syncPackKeymapToConfig(rf, null);
+                    }
+                    if (SDLActivity.mSingleton != null) {
+                        SDLActivity.mSingleton.stageCompatPackInBackground(entry.rootPath, entry.motifPath);
+                        Toast.makeText(getContext(),
+                                L("✅ 已后台切换为【") + entry.name + L("】\n桌面模式不受影响，点击底部「进入游戏」即可启动"),
+                                Toast.LENGTH_LONG).show();
+                        refreshCardsRef[0].run();
+                    } else {
+                        Toast.makeText(getContext(), L("❌ 未检测到主程序引擎实例"), Toast.LENGTH_SHORT).show();
                     }
                 });
 
-                Button btnEdit = makePackActionBtn(L("✏️ 改名"), 0xFF334155, 0xFFF8FAFC);
+                Button btnInstantLaunch = makePackActionBtn(L("⚡ 立即进游"), 0xFF0284C7, 0xFFFFFFFF);
+                btnInstantLaunch.setOnClickListener(v -> {
+                    File rf = new File(entry.rootPath);
+                    if (!rf.exists() || !rf.isDirectory()) {
+                        Toast.makeText(getContext(), L("❌ 该主程序目录已不存在或被移动"), Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    if (!entry.manualKeymap) {
+                        syncPackKeymapToConfig(rf, null);
+                    }
+                    if (SDLActivity.mSingleton != null) {
+                        SDLActivity.mSingleton.saveAndRestartWithCompatPack(entry.rootPath, entry.motifPath);
+                    } else {
+                        Toast.makeText(getContext(), L("❌ 未检测到主程序引擎实例"), Toast.LENGTH_SHORT).show();
+                    }
+                });
+
+                LinearLayout.LayoutParams lpBgSw = new LinearLayout.LayoutParams(0, -2, 1.15f);
+                lpBgSw.rightMargin = (int) (6 * density);
+                primaryRow.addView(btnBgSwitch, lpBgSw);
+                primaryRow.addView(btnInstantLaunch, new LinearLayout.LayoutParams(0, -2, 0.95f));
+                card.addView(primaryRow);
+
+                // 第二行辅助工具：按键编辑/重置 + 编辑/配色 + 重适配 + 删除（全单行不折行）
+                LinearLayout toolRow = new LinearLayout(getContext());
+                toolRow.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(-1, -2);
+                trLp.topMargin = (int) (6 * density);
+
+                Button btnKeymap = makePackActionBtn(L("⌨️ 按键"), 0xFF1E293B, 0xFFFDE68A);
+                btnKeymap.setOnClickListener(v -> showPackKeymapDialog(entry, () -> refreshCardsRef[0].run()));
+
+                Button btnEdit = makePackActionBtn(L("🎨 编辑"), 0xFF334155, 0xFFF8FAFC);
                 btnEdit.setOnClickListener(v -> showEditCompatPackDialog(entry, () -> refreshCardsRef[0].run()));
 
                 Button btnRefix = makePackActionBtn(L("🔧 重适配"), 0xFF1E3A8A, 0xFFBAE6FD);
@@ -16188,19 +16259,19 @@ else {
                             .show();
                 });
 
-                LinearLayout.LayoutParams lpLaunch = new LinearLayout.LayoutParams(0, -2, 1.35f);
-                lpLaunch.rightMargin = (int) (5 * density);
-                LinearLayout.LayoutParams lpEdit = new LinearLayout.LayoutParams(0, -2, 0.85f);
+                LinearLayout.LayoutParams lpKey = new LinearLayout.LayoutParams(0, -2, 1f);
+                lpKey.rightMargin = (int) (5 * density);
+                LinearLayout.LayoutParams lpEdit = new LinearLayout.LayoutParams(0, -2, 1f);
                 lpEdit.rightMargin = (int) (5 * density);
-                LinearLayout.LayoutParams lpRefix = new LinearLayout.LayoutParams(0, -2, 0.95f);
+                LinearLayout.LayoutParams lpRefix = new LinearLayout.LayoutParams(0, -2, 1.05f);
                 lpRefix.rightMargin = (int) (5 * density);
                 LinearLayout.LayoutParams lpDel = new LinearLayout.LayoutParams(-2, -2);
 
-                actRow.addView(btnLaunch, lpLaunch);
-                actRow.addView(btnEdit, lpEdit);
-                actRow.addView(btnRefix, lpRefix);
-                actRow.addView(btnDel, lpDel);
-                card.addView(actRow);
+                toolRow.addView(btnKeymap, lpKey);
+                toolRow.addView(btnEdit, lpEdit);
+                toolRow.addView(btnRefix, lpRefix);
+                toolRow.addView(btnDel, lpDel);
+                card.addView(toolRow, trLp);
                 cardsBox.addView(card, cLp);
             }
         };
@@ -16455,48 +16526,21 @@ else {
         spMotif.setBackground(makePackGlassCard(0xFF1E293B, 0xFF334155, 8f));
         box.addView(spMotif, new LinearLayout.LayoutParams(-1, -2));
 
-        // 卡片主题配色选择
-        final String[] palette = {"#38BDF8", "#34D399", "#A78BFA", "#F59E0B", "#F43F5E", "#EC4899"};
-        final String[] selectedColor = {palette[0]};
-        LinearLayout colorRow = new LinearLayout(getContext());
-        colorRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams crLp = new LinearLayout.LayoutParams(-1, -2);
-        crLp.topMargin = (int) (10 * density);
-        final View[] swatches = new View[palette.length];
-        for (int i = 0; i < palette.length; i++) {
-            final int idx = i;
-            View sw = new View(getContext());
-            swatches[i] = sw;
-            GradientDrawable sg = new GradientDrawable();
-            sg.setShape(GradientDrawable.OVAL);
-            sg.setColor(Color.parseColor(palette[i]));
-            sg.setStroke((int) ((i == 0 ? 3 : 1) * density), i == 0 ? Color.WHITE : 0xFF334155);
-            sw.setBackground(sg);
-            LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams((int) (26 * density), (int) (26 * density));
-            swLp.rightMargin = (int) (10 * density);
-            sw.setOnClickListener(v -> {
-                selectedColor[0] = palette[idx];
-                for (int j = 0; j < palette.length; j++) {
-                    GradientDrawable g = new GradientDrawable();
-                    g.setShape(GradientDrawable.OVAL);
-                    g.setColor(Color.parseColor(palette[j]));
-                    g.setStroke((int) ((j == idx ? 3 : 1) * density), j == idx ? Color.WHITE : 0xFF334155);
-                    swatches[j].setBackground(g);
-                }
-            });
-            colorRow.addView(sw, swLp);
-        }
-        box.addView(colorRow, crLp);
+         // 卡片主题配色选择器（18色预设 + Hex代码输入 + RGB调色滑块）
+        final String[] selectedColor = {"#38BDF8"};
+        LinearLayout.LayoutParams cpLp = new LinearLayout.LayoutParams(-1, -2);
+        cpLp.topMargin = (int) (10 * density);
+        box.addView(buildPackColorPickerWidget(selectedColor[0], hex -> selectedColor[0] = hex), cpLp);
 
         LinearLayout btnRow = new LinearLayout(getContext());
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(-1, -2);
         brLp.topMargin = (int) (14 * density);
 
-        Button btnSaveOnly = makePackActionBtn(L("💾 保存到列表"), 0xFF0284C7, 0xFFFFFFFF);
-        Button btnSaveLaunch = makePackActionBtn(L("🚀 保存并启动"), 0xFF16A34A, 0xFFFFFFFF);
+        Button btnSaveOnly = makePackActionBtn(L("💾 仅保存"), 0xFF0284C7, 0xFFFFFFFF);
+        Button btnSaveMount = makePackActionBtn(L("🚀 保存并后台切换"), 0xFF16A34A, 0xFFFFFFFF);
 
-        final PackSaveAction doSave = launchNow -> {
+        final PackSaveAction doSave = mountNow -> {
             String finalName = etName.getText().toString().trim();
             if (finalName.isEmpty()) finalName = report.gameRoot.getName();
             String finalMotif = spMotif.getSelectedItem() != null ? spMotif.getSelectedItem().toString() : report.primaryMotif;
@@ -16511,6 +16555,7 @@ else {
             entry.rootPath = report.gameRoot.getAbsolutePath();
             entry.motifPath = finalMotif;
             entry.accentHex = selectedColor[0];
+            entry.manualKeymap = false;
             entry.updatedAt = System.currentTimeMillis();
 
             java.util.List<CompatPackEntry> list = loadCompatPackEntries();
@@ -16527,36 +16572,223 @@ else {
             if (!replaced) list.add(0, entry);
             saveCompatPackEntries(list);
             d.dismiss();
-            if (onSaved != null) onSaved.run();
-            if (launchNow && getContext() instanceof SDLActivity) {
-                ((SDLActivity) getContext()).saveAndRestartWithCompatPack(entry.rootPath, entry.motifPath);
+            if (mountNow && SDLActivity.mSingleton != null) {
+                SDLActivity.mSingleton.stageCompatPackInBackground(entry.rootPath, entry.motifPath);
+                Toast.makeText(getContext(),
+                        L("✅ 已保存并后台切换为【") + entry.name + L("】，点击底部「进入游戏」即可生效"),
+                        Toast.LENGTH_LONG).show();
             }
+            if (onSaved != null) onSaved.run();
         };
 
         btnSaveOnly.setOnClickListener(v -> doSave.save(false));
-        btnSaveLaunch.setOnClickListener(v -> doSave.save(true));
+        btnSaveMount.setOnClickListener(v -> doSave.save(true));
 
-        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, -2, 1f);
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, -2, 0.85f);
         lp1.rightMargin = (int) (6 * density);
         btnRow.addView(btnSaveOnly, lp1);
-        btnRow.addView(btnSaveLaunch, new LinearLayout.LayoutParams(0, -2, 1f));
+        btnRow.addView(btnSaveMount, new LinearLayout.LayoutParams(0, -2, 1.25f));
         box.addView(btnRow, brLp);
 
         d.setContentView(sv);
         d.show();
     }
 
+    // 【新增】多色板 + 自定义 Hex 代码 + RGB 交互式调色盘组件
+    private View buildPackColorPickerWidget(String initialHex, final PackStringCb onColorChanged) {
+        final String[] palette = {
+                "#38BDF8", "#0EA5E9", "#3B82F6", "#6366F1", "#8B5CF6", "#A78BFA",
+                "#EC4899", "#F43F5E", "#EF4444", "#F97316", "#F59E0B", "#EAB308",
+                "#84CC16", "#22C55E", "#34D399", "#14B8A6", "#06B6D4", "#94A3B8"
+        };
+        int initColor = 0xFF38BDF8;
+        try {
+            if (initialHex != null && !initialHex.trim().isEmpty()) {
+                String h = initialHex.trim();
+                if (!h.startsWith("#")) h = "#" + h;
+                initColor = Color.parseColor(h);
+            }
+        } catch (Exception ignored) {}
+        final int[] curColor = {initColor};
+        final boolean[] syncing = {false};
+
+        LinearLayout wrap = new LinearLayout(getContext());
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setBackground(makePackGlassCard(0xFF131E31, 0xFF293A54, 10f));
+        wrap.setPadding((int) (10 * density), (int) (8 * density), (int) (10 * density), (int) (8 * density));
+
+        TextView lbl = new TextView(getContext());
+        lbl.setText(L("🎨 卡片主题配色（预设色板 / Hex 代码 / RGB 调色）"));
+        lbl.setTextColor(0xFF93C5FD);
+        applyGlobalFontSettings(lbl, 0.80f, true);
+        wrap.addView(lbl);
+
+        // 1. 18色预设色板（2行 x 9列）
+        final View[] swatches = new View[palette.length];
+        for (int rowIdx = 0; rowIdx < 2; rowIdx++) {
+            LinearLayout swRow = new LinearLayout(getContext());
+            swRow.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams srLp = new LinearLayout.LayoutParams(-1, -2);
+            srLp.topMargin = (int) (7 * density);
+            for (int col = 0; col < 9; col++) {
+                final int idx = rowIdx * 9 + col;
+                View sw = new View(getContext());
+                swatches[idx] = sw;
+                LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(0, (int) (22 * density), 1f);
+                if (col < 8) swLp.rightMargin = (int) (5 * density);
+                swRow.addView(sw, swLp);
+            }
+            wrap.addView(swRow, srLp);
+        }
+
+        // 2. 实时预览圆点 + 自定义 Hex 输入框
+        LinearLayout hexRow = new LinearLayout(getContext());
+        hexRow.setOrientation(LinearLayout.HORIZONTAL);
+        hexRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams hrLp = new LinearLayout.LayoutParams(-1, -2);
+        hrLp.topMargin = (int) (9 * density);
+
+        final View previewDot = new View(getContext());
+        LinearLayout.LayoutParams pdLp = new LinearLayout.LayoutParams((int) (26 * density), (int) (26 * density));
+        pdLp.rightMargin = (int) (8 * density);
+        hexRow.addView(previewDot, pdLp);
+
+        final EditText etHex = new EditText(getContext());
+        etHex.setSingleLine(true);
+        etHex.setHint("#38BDF8");
+        etHex.setHintTextColor(0xFF64748B);
+        etHex.setTextColor(0xFFF8FAFC);
+        etHex.setBackground(makePackGlassCard(0xFF0F172A, 0xFF334155, 6f));
+        etHex.setPadding((int) (8 * density), (int) (5 * density), (int) (8 * density), (int) (5 * density));
+        applyGlobalFontSettings(etHex, 0.84f, true);
+        hexRow.addView(etHex, new LinearLayout.LayoutParams(0, -2, 1f));
+        wrap.addView(hexRow, hrLp);
+
+        // 3. RGB 交互式调色滑块
+        final android.widget.SeekBar[] sliders = new android.widget.SeekBar[3];
+        final TextView[] valLabels = new TextView[3];
+        String[] chNames = {"R", "G", "B"};
+        int[] chColors = {0xFFF87171, 0xFF4ADE80, 0xFF60A5FA};
+        for (int c = 0; c < 3; c++) {
+            LinearLayout sRow = new LinearLayout(getContext());
+            sRow.setOrientation(LinearLayout.HORIZONTAL);
+            sRow.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams slLp = new LinearLayout.LayoutParams(-1, -2);
+            slLp.topMargin = (int) (4 * density);
+
+            TextView tvCh = new TextView(getContext());
+            tvCh.setText(chNames[c]);
+            tvCh.setTextColor(chColors[c]);
+            applyGlobalFontSettings(tvCh, 0.78f, true);
+            sRow.addView(tvCh, new LinearLayout.LayoutParams((int) (18 * density), -2));
+
+            android.widget.SeekBar sb = new android.widget.SeekBar(getContext());
+            sb.setMax(255);
+            sliders[c] = sb;
+            sRow.addView(sb, new LinearLayout.LayoutParams(0, -2, 1f));
+
+            TextView tvVal = new TextView(getContext());
+            tvVal.setTextColor(0xFFCBD5E1);
+            tvVal.setGravity(Gravity.END);
+            applyGlobalFontSettings(tvVal, 0.76f, false);
+            valLabels[c] = tvVal;
+            sRow.addView(tvVal, new LinearLayout.LayoutParams((int) (32 * density), -2));
+
+            wrap.addView(sRow, slLp);
+        }
+
+        final Runnable refreshAll = () -> {
+            syncing[0] = true;
+            int colVal = curColor[0];
+            String hexStr = String.format(java.util.Locale.US, "#%06X", (0xFFFFFF & colVal));
+            GradientDrawable pvBg = new GradientDrawable();
+            pvBg.setShape(GradientDrawable.OVAL);
+            pvBg.setColor(colVal);
+            pvBg.setStroke((int) (2 * density), Color.WHITE);
+            previewDot.setBackground(pvBg);
+
+            for (int j = 0; j < palette.length; j++) {
+                int pCol = Color.parseColor(palette[j]);
+                boolean sel = ((pCol & 0xFFFFFF) == (colVal & 0xFFFFFF));
+                GradientDrawable g = new GradientDrawable();
+                g.setCornerRadius(6f * density);
+                g.setColor(pCol);
+                g.setStroke((int) ((sel ? 2.5f : 1f) * density), sel ? Color.WHITE : 0xFF334155);
+                swatches[j].setBackground(g);
+            }
+
+            int r = Color.red(colVal), g = Color.green(colVal), b = Color.blue(colVal);
+            if (sliders[0].getProgress() != r) sliders[0].setProgress(r);
+            if (sliders[1].getProgress() != g) sliders[1].setProgress(g);
+            if (sliders[2].getProgress() != b) sliders[2].setProgress(b);
+            valLabels[0].setText(String.valueOf(r));
+            valLabels[1].setText(String.valueOf(g));
+            valLabels[2].setText(String.valueOf(b));
+
+            if (!etHex.getText().toString().trim().equalsIgnoreCase(hexStr)) {
+                etHex.setText(hexStr);
+                etHex.setSelection(hexStr.length());
+            }
+            if (onColorChanged != null) onColorChanged.onValue(hexStr);
+            syncing[0] = false;
+        };
+
+        for (int i = 0; i < palette.length; i++) {
+            final int idx = i;
+            swatches[i].setOnClickListener(v -> {
+                curColor[0] = Color.parseColor(palette[idx]);
+                refreshAll.run();
+            });
+        }
+
+        android.widget.SeekBar.OnSeekBarChangeListener rgbListener = new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(android.widget.SeekBar seekBar, int progress, boolean fromUser) {
+                if (syncing[0] || !fromUser) return;
+                curColor[0] = Color.rgb(sliders[0].getProgress(), sliders[1].getProgress(), sliders[2].getProgress());
+                refreshAll.run();
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar seekBar) {}
+        };
+        sliders[0].setOnSeekBarChangeListener(rgbListener);
+        sliders[1].setOnSeekBarChangeListener(rgbListener);
+        sliders[2].setOnSeekBarChangeListener(rgbListener);
+
+        etHex.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override
+            public void afterTextChanged(android.text.Editable s) {
+                if (syncing[0]) return;
+                String raw = s.toString().trim();
+                if (!raw.startsWith("#")) raw = "#" + raw;
+                if (raw.matches("^#[0-9A-Fa-f]{6}$")) {
+                    try {
+                        curColor[0] = Color.parseColor(raw);
+                        refreshAll.run();
+                    } catch (Exception ignored) {}
+                }
+            }
+        });
+
+        refreshAll.run();
+        return wrap;
+    }
+
     private void showEditCompatPackDialog(final CompatPackEntry entry, final Runnable onUpdated) {
         final Dialog d = new Dialog(getContext());
         if (d.getWindow() != null) d.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
 
+        ScrollView sv = new ScrollView(getContext());
         LinearLayout box = new LinearLayout(getContext());
         box.setOrientation(LinearLayout.VERTICAL);
         box.setBackground(makePackGlassCard(0xFF0F172A, 0xFF38BDF8, 12f));
         box.setPadding((int) (16 * density), (int) (14 * density), (int) (16 * density), (int) (14 * density));
+        sv.addView(box);
 
         TextView title = new TextView(getContext());
-        title.setText(L("✏️ 编辑主程序信息"));
+        title.setText(L("🎨 编辑主程序信息与配色"));
         title.setTextColor(0xFF38BDF8);
         applyGlobalFontSettings(title, 1.06f, true);
         box.addView(title);
@@ -16589,38 +16821,10 @@ else {
         etMotif.setPadding((int) (10 * density), (int) (8 * density), (int) (10 * density), (int) (8 * density));
         box.addView(etMotif, fLp);
 
-        final String[] palette = {"#38BDF8", "#34D399", "#A78BFA", "#F59E0B", "#F43F5E", "#EC4899"};
         final String[] chosenColor = {entry.accentHex};
-        LinearLayout cRow = new LinearLayout(getContext());
-        cRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams crLp = new LinearLayout.LayoutParams(-1, -2);
-        crLp.topMargin = (int) (10 * density);
-        final View[] sws = new View[palette.length];
-        for (int i = 0; i < palette.length; i++) {
-            final int idx = i;
-            View sw = new View(getContext());
-            sws[i] = sw;
-            boolean sel = palette[i].equalsIgnoreCase(chosenColor[0]);
-            GradientDrawable g = new GradientDrawable();
-            g.setShape(GradientDrawable.OVAL);
-            g.setColor(Color.parseColor(palette[i]));
-            g.setStroke((int) ((sel ? 3 : 1) * density), sel ? Color.WHITE : 0xFF334155);
-            sw.setBackground(g);
-            LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams((int) (24 * density), (int) (24 * density));
-            swLp.rightMargin = (int) (10 * density);
-            sw.setOnClickListener(v -> {
-                chosenColor[0] = palette[idx];
-                for (int j = 0; j < palette.length; j++) {
-                    GradientDrawable g2 = new GradientDrawable();
-                    g2.setShape(GradientDrawable.OVAL);
-                    g2.setColor(Color.parseColor(palette[j]));
-                    g2.setStroke((int) ((j == idx ? 3 : 1) * density), j == idx ? Color.WHITE : 0xFF334155);
-                    sws[j].setBackground(g2);
-                }
-            });
-            cRow.addView(sw, swLp);
-        }
-        box.addView(cRow, crLp);
+        LinearLayout.LayoutParams cpLp = new LinearLayout.LayoutParams(-1, -2);
+        cpLp.topMargin = (int) (10 * density);
+        box.addView(buildPackColorPickerWidget(entry.accentHex, hex -> chosenColor[0] = hex), cpLp);
 
         LinearLayout row = new LinearLayout(getContext());
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -16653,9 +16857,10 @@ else {
         row.addView(btnSave, new LinearLayout.LayoutParams(0, -2, 1f));
         box.addView(row, rlp);
 
-        d.setContentView(box);
+        d.setContentView(sv);
         d.show();
     }
+
 
     // ================= 全格式安全解压引擎 (ZIP / 7Z / RAR / TAR / GZ / XZ / BZ2) =================
     private void extractArchiveSmart(
@@ -17118,9 +17323,214 @@ else {
     }
 
     private int syncPackKeymapToConfig(File gameRoot, PackLogCb logCb) {
+        return syncPackKeymapToConfig(gameRoot, DynamicGamepadView.getCurrentVirtualKeyMappings(), logCb);
+    }
+
+    private java.util.LinkedHashMap<String, String> getOfficialDefaultPackKeymap() {
+        java.util.LinkedHashMap<String, String> def = new java.util.LinkedHashMap<>();
+        def.put("up", "UP");
+        def.put("down", "DOWN");
+        def.put("left", "LEFT");
+        def.put("right", "RIGHT");
+        def.put("a", "a");
+        def.put("b", "b");
+        def.put("c", "c");
+        def.put("x", "x");
+        def.put("y", "y");
+        def.put("z", "z");
+        def.put("start", "RETURN");
+        def.put("d", "d");
+        def.put("w", "w");
+        def.put("menu", "ESCAPE");
+        return def;
+    }
+
+    private java.util.LinkedHashMap<String, String> readPackKeymapFromConfig(File gameRoot) {
+        java.util.LinkedHashMap<String, String> map = new java.util.LinkedHashMap<>(DynamicGamepadView.getCurrentVirtualKeyMappings());
+        try {
+            File cfgFile = new File(new File(gameRoot, "save"), "config.ini");
+            if (!cfgFile.exists()) return map;
+            String raw = readTextAutoCharset(cfgFile);
+            String[] lines = raw.replace("\r\n", "\n").split("\n");
+            String curSec = "";
+            for (String line : lines) {
+                String t = line.trim();
+                if (t.startsWith("[") && t.endsWith("]")) {
+                    curSec = t.substring(1, t.length() - 1).trim();
+                } else if (curSec.equalsIgnoreCase("Keys_P1") && !t.isEmpty() && !t.startsWith(";")) {
+                    int eq = t.indexOf('=');
+                    if (eq > 0) {
+                        String k = t.substring(0, eq).trim().toLowerCase(java.util.Locale.US);
+                        String v = t.substring(eq + 1).trim();
+                        if (map.containsKey(k) && !v.isEmpty()) {
+                            map.put(k, v);
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return map;
+    }
+
+    private void showPackKeymapDialog(final CompatPackEntry entry, final Runnable onUpdated) {
+        final File rf = new File(entry.rootPath);
+        if (!rf.exists() || !rf.isDirectory()) {
+            Toast.makeText(getContext(), L("❌ 该主程序目录不存在"), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final Dialog d = new Dialog(getContext());
+        if (d.getWindow() != null) d.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+
+        ScrollView sv = new ScrollView(getContext());
+        LinearLayout box = new LinearLayout(getContext());
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(makePackGlassCard(0xFF0F172A, 0xFF38BDF8, 12f));
+        box.setPadding((int) (14 * density), (int) (12 * density), (int) (14 * density), (int) (12 * density));
+        sv.addView(box);
+
+        TextView title = new TextView(getContext());
+        title.setText(L("⌨️ 按键映射管理 — ") + entry.name);
+        title.setTextColor(0xFF38BDF8);
+        applyGlobalFontSettings(title, 1.02f, true);
+        box.addView(title);
+
+        TextView sub = new TextView(getContext());
+        sub.setText(entry.manualKeymap
+                ? L("当前模式：✍️ 手动自定义（启动时保留以下键位，不会被自动覆盖）")
+                : L("当前模式：🤖 自动同步软件虚拟按键（每次切换/启动自动对齐）"));
+        sub.setTextColor(entry.manualKeymap ? 0xFFFDE68A : 0xFF86EFAC);
+        applyGlobalFontSettings(sub, 0.78f, false);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(-1, -2);
+        subLp.topMargin = (int) (4 * density);
+        subLp.bottomMargin = (int) (8 * density);
+        box.addView(sub, subLp);
+
+        final String[][] fields = {
+                {"up", "上 (up)"}, {"down", "下 (down)"},
+                {"left", "左 (left)"}, {"right", "右 (right)"},
+                {"a", "轻拳 (a)"}, {"b", "中拳 (b)"},
+                {"c", "重拳 (c)"}, {"x", "轻脚 (x)"},
+                {"y", "中脚 (y)"}, {"z", "重脚 (z)"},
+                {"start", "开始 (start)"}, {"menu", "菜单/ESC (menu)"},
+                {"d", "辅助D (d)"}, {"w", "辅助W (w)"}
+        };
+        java.util.LinkedHashMap<String, String> curMap = readPackKeymapFromConfig(rf);
+        final java.util.LinkedHashMap<String, EditText> inputs = new java.util.LinkedHashMap<>();
+
+        for (int i = 0; i < fields.length; i += 2) {
+            LinearLayout row = new LinearLayout(getContext());
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(-1, -2);
+            rLp.bottomMargin = (int) (6 * density);
+            for (int col = 0; col < 2 && (i + col) < fields.length; col++) {
+                String k = fields[i + col][0];
+                String label = fields[i + col][1];
+                LinearLayout cell = new LinearLayout(getContext());
+                cell.setOrientation(LinearLayout.VERTICAL);
+
+                TextView tvL = new TextView(getContext());
+                tvL.setText(L(label));
+                tvL.setTextColor(0xFF94A3B8);
+                applyGlobalFontSettings(tvL, 0.74f, false);
+                cell.addView(tvL);
+
+                EditText et = new EditText(getContext());
+                et.setSingleLine(true);
+                et.setText(curMap.containsKey(k) ? curMap.get(k) : "");
+                et.setTextColor(0xFFF8FAFC);
+                et.setBackground(makePackGlassCard(0xFF1E293B, 0xFF334155, 6f));
+                et.setPadding((int) (8 * density), (int) (5 * density), (int) (8 * density), (int) (5 * density));
+                applyGlobalFontSettings(et, 0.84f, true);
+                cell.addView(et, new LinearLayout.LayoutParams(-1, -2));
+                inputs.put(k, et);
+
+                LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, -2, 1f);
+                if (col == 0) cLp.rightMargin = (int) (6 * density);
+                row.addView(cell, cLp);
+            }
+            box.addView(row, rLp);
+        }
+
+        // 快捷操作行：一键同步软件虚拟按键 + 重置官方默认
+        LinearLayout quickRow = new LinearLayout(getContext());
+        quickRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams qLp = new LinearLayout.LayoutParams(-1, -2);
+        qLp.topMargin = (int) (6 * density);
+
+        Button btnAutoSync = makePackActionBtn(L("🔄 同步软件按键"), 0xFF0369A1, 0xFFE0F2FE);
+        btnAutoSync.setOnClickListener(v -> {
+            java.util.Map<String, String> vKeys = DynamicGamepadView.getCurrentVirtualKeyMappings();
+            for (java.util.Map.Entry<String, EditText> kv : inputs.entrySet()) {
+                if (vKeys.containsKey(kv.getKey())) kv.getValue().setText(vKeys.get(kv.getKey()));
+            }
+            syncPackKeymapToConfig(rf, vKeys, null);
+            java.util.List<CompatPackEntry> list = loadCompatPackEntries();
+            for (CompatPackEntry item : list) {
+                if (item.id.equals(entry.id)) { item.manualKeymap = false; break; }
+            }
+            saveCompatPackEntries(list);
+            Toast.makeText(getContext(), L("✅ 已同步软件虚拟按键并恢复自动同步模式"), Toast.LENGTH_SHORT).show();
+            d.dismiss();
+            if (onUpdated != null) onUpdated.run();
+        });
+
+        Button btnResetDef = makePackActionBtn(L("♻️ 重置默认"), 0xFF475569, 0xFFF8FAFC);
+        btnResetDef.setOnClickListener(v -> {
+            java.util.LinkedHashMap<String, String> defs = getOfficialDefaultPackKeymap();
+            for (java.util.Map.Entry<String, EditText> kv : inputs.entrySet()) {
+                if (defs.containsKey(kv.getKey())) kv.getValue().setText(defs.get(kv.getKey()));
+            }
+            Toast.makeText(getContext(), L("已填入官方默认键位，点击下方「保存手动映射」生效"), Toast.LENGTH_SHORT).show();
+        });
+
+        LinearLayout.LayoutParams lq1 = new LinearLayout.LayoutParams(0, -2, 1.15f);
+        lq1.rightMargin = (int) (6 * density);
+        quickRow.addView(btnAutoSync, lq1);
+        quickRow.addView(btnResetDef, new LinearLayout.LayoutParams(0, -2, 0.85f));
+        box.addView(quickRow, qLp);
+
+        // 底部保存/取消行
+        LinearLayout footRow = new LinearLayout(getContext());
+        footRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(-1, -2);
+        fLp.topMargin = (int) (8 * density);
+
+        Button btnCancel = makePackActionBtn(L("取消"), 0xFF334155, 0xFFCBD5E1);
+        btnCancel.setOnClickListener(v -> d.dismiss());
+
+        Button btnSaveManual = makePackActionBtn(L("💾 保存手动映射"), 0xFF16A34A, 0xFFFFFFFF);
+        btnSaveManual.setOnClickListener(v -> {
+            java.util.LinkedHashMap<String, String> custom = new java.util.LinkedHashMap<>();
+            for (java.util.Map.Entry<String, EditText> kv : inputs.entrySet()) {
+                String val = kv.getValue().getText().toString().trim();
+                custom.put(kv.getKey(), val.isEmpty() ? "Not used" : val);
+            }
+            syncPackKeymapToConfig(rf, custom, null);
+            java.util.List<CompatPackEntry> list = loadCompatPackEntries();
+            for (CompatPackEntry item : list) {
+                if (item.id.equals(entry.id)) { item.manualKeymap = true; break; }
+            }
+            saveCompatPackEntries(list);
+            Toast.makeText(getContext(), L("✅ 手动按键映射已写入 save/config.ini"), Toast.LENGTH_SHORT).show();
+            d.dismiss();
+            if (onUpdated != null) onUpdated.run();
+        });
+
+        LinearLayout.LayoutParams lf1 = new LinearLayout.LayoutParams(0, -2, 0.75f);
+        lf1.rightMargin = (int) (6 * density);
+        footRow.addView(btnCancel, lf1);
+        footRow.addView(btnSaveManual, new LinearLayout.LayoutParams(0, -2, 1.25f));
+        box.addView(footRow, fLp);
+
+        d.setContentView(sv);
+        d.show();
+    }
+
+    private int syncPackKeymapToConfig(File gameRoot, java.util.Map<String, String> customKeys, PackLogCb logCb) {
         int syncedCount = 0;
         try {
-            java.util.Map<String, String> vKeys = DynamicGamepadView.getCurrentVirtualKeyMappings();
+            java.util.Map<String, String> vKeys = (customKeys != null && !customKeys.isEmpty())
+                    ? customKeys : DynamicGamepadView.getCurrentVirtualKeyMappings();
             File saveDir = new File(gameRoot, "save");
             if (!saveDir.exists()) saveDir.mkdirs();
             File cfgFile = new File(saveDir, "config.ini");

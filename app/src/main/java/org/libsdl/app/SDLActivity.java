@@ -266,6 +266,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
     protected static ViewGroup mLayout;
     private DesktopSystemView mDesktopSystemView; // 桌面模式的主视图
     private boolean isDesktopModeActive = false;
+    private boolean mPendingPackSwitch = false; // 桌面模式后台挂载新主程序标记（切回游戏时无缝生效）
     private boolean mPendingLandscapeResume = false;
     private final android.os.Handler mDesktopResumeHandler = new android.os.Handler(android.os.Looper.getMainLooper());
     private Runnable mPendingResumeRunnable = null;
@@ -821,32 +822,68 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
 
     public void saveAndRestartWithPresetUri(String uri, String motifPath) {
         // 1. 保存玩家选择的预设路径为当前主路径
-        mSharedPrefs.edit().putString(getString(R.string.game_folder_key), uri).commit();
-        // 2. 写入免打扰标记，告诉下一次启动“是我主动重启的，直接进游戏别弹窗”
-        mSharedPrefs.edit().putBoolean("SkipNextAsk", true).commit();
-        // 3. 【新增】：将卡片绑定的专属主题存入档案，启动时直接截获！
         String cleanMotif = motifPath != null ? motifPath.trim().replace("\\", "/") : "";
         mSharedPrefs.edit()
+            .putString(getString(R.string.game_folder_key), uri)
+            .putBoolean("SkipNextAsk", true)
             .putString("TargetMotif", cleanMotif)
             .putString("ActivePackMotif", cleanMotif)
             .commit();
-        
-        // 3. 完美复刻官方的无缝重启逻辑，去除多余延迟，瞬间拉起新进程
+        mBasePath = uri;
+        mPendingPackSwitch = false;
+
+        // 2. 使用 CLEAR_TASK + 180ms 缓冲拉起新进程，确保高版本 Android 不会丢失重启 Intent
         Intent intent = getBaseContext().getPackageManager().getLaunchIntentForPackage(getBaseContext().getPackageName());
         if (intent != null) {
-            intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_NEW_TASK);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
             startActivity(intent);
-            android.os.Process.killProcess(android.os.Process.myPid());
-            Runtime.getRuntime().exit(0);
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    android.os.Process.killProcess(android.os.Process.myPid());
+                    System.exit(0);
+                }
+            }, 180);
         }
     }
 
-    // 【新增】供桌面模式「📦 整合包兼容中心」一键启动已兼容主程序（自动开启底层直读兼容）
+    // 【新增】供桌面模式「📦 整合包兼容中心」立即重启并启动已兼容主程序
     public void saveAndRestartWithCompatPack(String folderPath, String motifPath) {
         SharedPreferences gamepadPrefs = getSharedPreferences("IkemenGamepad_Pro_V5", Context.MODE_PRIVATE);
         gamepadPrefs.edit().putBoolean("IntegrationMode", true).commit();
         DynamicGamepadView.isIntegrationModeEnabled = true;
         saveAndRestartWithPresetUri(folderPath, motifPath);
+    }
+
+    // 【新增】桌面模式后台无感切换主程序：直接更新配置与运行目录，不关闭桌面模式、不闪退，切回游戏或重启时自动生效
+    public void stageCompatPackInBackground(String folderPath, String motifPath) {
+        SharedPreferences gamepadPrefs = getSharedPreferences("IkemenGamepad_Pro_V5", Context.MODE_PRIVATE);
+        gamepadPrefs.edit().putBoolean("IntegrationMode", true).commit();
+        DynamicGamepadView.isIntegrationModeEnabled = true;
+
+        String cleanMotif = motifPath != null ? motifPath.trim().replace("\\", "/") : "";
+        mSharedPrefs.edit()
+            .putString(getString(R.string.game_folder_key), folderPath)
+            .putBoolean("SkipNextAsk", true)
+            .putString("TargetMotif", cleanMotif)
+            .putString("ActivePackMotif", cleanMotif)
+            .commit();
+        mBasePath = folderPath;
+        mPendingPackSwitch = true;
+    }
+
+    public String getActiveCompatPackPath() {
+        try {
+            if (mSharedPrefs != null) {
+                String p = mSharedPrefs.getString(getString(R.string.game_folder_key), "");
+                if (p != null && !p.trim().isEmpty()) return p.trim();
+            }
+        } catch (Exception ignored) {}
+        return mBasePath != null ? mBasePath : "";
+    }
+
+    public boolean isPendingPackSwitch() {
+        return mPendingPackSwitch;
     }
     // =========================================================================
 
@@ -2516,6 +2553,22 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
                     org.libsdl.app.DesktopSystemView.mSingleton.applySavedDesktopOrientation();
 
                 } else {
+                    // 若玩家在桌面模式已通过「后台切换」挂载了新主程序，切回游戏时自动无缝加载新主程序
+                    if (mPendingPackSwitch) {
+                        mPendingPackSwitch = false;
+                        String stagedPath = mSharedPrefs != null
+                                ? mSharedPrefs.getString(getString(R.string.game_folder_key), "") : "";
+                        String stagedMotif = mSharedPrefs != null
+                                ? mSharedPrefs.getString("ActivePackMotif", "") : "";
+                        if (stagedPath != null && !stagedPath.trim().isEmpty()) {
+                            if (org.libsdl.app.DesktopSystemView.mSingleton != null) {
+                                org.libsdl.app.DesktopSystemView.mSingleton.dismiss();
+                            }
+                            saveAndRestartWithCompatPack(stagedPath, stagedMotif);
+                            return;
+                        }
+                    }
+
                     boolean wasPortrait = false;
                     try {
                         wasPortrait = (getResources().getConfiguration().orientation == Configuration.ORIENTATION_PORTRAIT);

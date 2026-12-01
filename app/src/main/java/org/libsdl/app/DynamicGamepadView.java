@@ -2357,10 +2357,7 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
             dialog.dismiss(); showMainMenu();
         }));
         
-        // 【新增：主程序快速启动列表】
-        layout.addView(createMenuButton(L("🗂️ 主程序列表管理系统"), v -> { showFolderPresetManagerDialog(); dialog.dismiss(); }));
-
-        // 整合包兼容功能已升级并迁移至【桌面模式 -> 📦 整合包兼容中心】
+        // 主程序列表管理与整合包兼容功能已统一整合至【桌面模式 -> 📦 整合包兼容中心】
 
         layout.addView(createMenuButton(L("⏱️ 面板自动隐藏设置"), v -> { showAutoHideSettingsDialog(); dialog.dismiss(); }));
         layout.addView(createMenuButton(L("🎨 按键风格管理系统"), v -> { showStyleManagerDialog(); dialog.dismiss(); }));
