@@ -77,6 +77,11 @@ android {
 dependencies {
     // 👇 核心修改：让安卓能够读取我们未来用 Go 生成的 .aar 模块包
     implementation fileTree(include: ['*.jar', '*.aar'], dir: 'libs')
+    // 📦 整合包全格式解压引擎 (均兼容 Android minSdk 21，避免 API 26+ java.nio.file 崩溃)
+    implementation 'net.lingala.zip4j:zip4j:2.11.5'
+    implementation 'org.apache.commons:commons-compress:1.20'
+    implementation 'org.tukaani:xz:1.9'
+    implementation 'com.github.junrar:junrar:7.5.5'
 }
 
 // =========================================================
