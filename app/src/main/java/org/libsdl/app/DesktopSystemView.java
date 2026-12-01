@@ -132,9 +132,28 @@ public class DesktopSystemView extends Dialog {
         rootLayer.postDelayed(() -> {
             try {
                 if (getContext() == null) return;
+                applyImmersiveMode(getWindow());
                 int screenW = getContext().getResources().getDisplayMetrics().widthPixels;
                 int screenH = getContext().getResources().getDisplayMetrics().heightPixels;
                 if (screenW <= 0 || screenH <= 0) return;
+
+                ViewGroup.LayoutParams rootLp = rootLayer.getLayoutParams();
+                if (rootLp != null) {
+                    rootLp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+                    rootLp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+                    rootLayer.setLayoutParams(rootLp);
+                }
+                if (desktopBgLayer != null) {
+                    ViewGroup.LayoutParams bgLp = desktopBgLayer.getLayoutParams();
+                    if (bgLp != null) {
+                        bgLp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+                        bgLp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+                        desktopBgLayer.setLayoutParams(bgLp);
+                    }
+                    refreshDesktopBackground();
+                    desktopBgLayer.requestLayout();
+                    desktopBgLayer.invalidate();
+                }
 
                 if (taskbar != null) {
                     int dynamicTaskbarHeight = Math.max((int)(40 * density), screenH / 14);
@@ -171,8 +190,17 @@ public class DesktopSystemView extends Dialog {
                         }
                     }
                 }
+                if (mouseX >= 0 && mouseY >= 0) {
+                    mouseX = Math.max(0f, Math.min(mouseX, screenW - 1f));
+                    mouseY = Math.max(0f, Math.min(mouseY, screenH - 1f));
+                }
                 setupDesktopIcons();
-                applyImmersiveMode(getWindow());
+                if (mouseOverlayView != null) {
+                    mouseOverlayView.bringToFront();
+                    mouseOverlayView.invalidate();
+                }
+                rootLayer.requestLayout();
+                rootLayer.invalidate();
             } catch (Exception ignored) {}
         }, 120);
     }
@@ -194,8 +222,11 @@ public class DesktopSystemView extends Dialog {
     public float uiScale = 1.0f;
 
     private float mouseX = -1f, mouseY = -1f;
+    private boolean isMousePressed = false;
+    private long mouseClickTime = 0L;
     private Path cursorPath;
-    private Paint cursorPaintFill, cursorPaintStroke;
+    private Paint cursorPaintFill, cursorPaintStroke, mouseClickRingPaint;
+    private View mouseOverlayView;
 
     private FrameLayout rootLayer;
     private FrameLayout desktopBgLayer;
@@ -204,9 +235,9 @@ public class DesktopSystemView extends Dialog {
     private LinearLayout taskbar; 
     private LinearLayout taskbarAppsLayout;
 
-    public int bgAlpha = 180; 
+    public int bgAlpha = 255; 
     public int gridSizeBase = 100;
-    public boolean showGrid = false;
+    public boolean showGrid = true;
     public String customDesktopBg = "";
     public String customWindowBg = "";
     
@@ -244,6 +275,7 @@ public class DesktopSystemView extends Dialog {
 
     private void applyImmersiveMode(Window window) {
         if (window != null) {
+            window.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT);
             window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
             window.getDecorView().setSystemUiVisibility(
                     View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
@@ -255,6 +287,50 @@ public class DesktopSystemView extends Dialog {
                 window.setAttributes(layoutParams);
             }
         }
+    }
+
+    private void updateDesktopCursorFromEvent(MotionEvent event) {
+        if (event == null || rootLayer == null) return;
+        int action = event.getActionMasked();
+        float nx = event.getX();
+        float ny = event.getY();
+        if (rootLayer.isAttachedToWindow()) {
+            int[] loc = new int[2];
+            rootLayer.getLocationOnScreen(loc);
+            float rx = event.getRawX() - loc[0];
+            float ry = event.getRawY() - loc[1];
+            if (rootLayer.getWidth() > 0 && rootLayer.getHeight() > 0) {
+                nx = Math.max(0f, Math.min(rx, rootLayer.getWidth() - 1f));
+                ny = Math.max(0f, Math.min(ry, rootLayer.getHeight() - 1f));
+            } else {
+                nx = rx;
+                ny = ry;
+            }
+        }
+        mouseX = nx;
+        mouseY = ny;
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+            isMousePressed = true;
+            mouseClickTime = android.os.SystemClock.uptimeMillis();
+        } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            isMousePressed = false;
+        }
+        if (mouseOverlayView != null) {
+            mouseOverlayView.bringToFront();
+            mouseOverlayView.invalidate();
+        }
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        updateDesktopCursorFromEvent(ev);
+        return super.dispatchTouchEvent(ev);
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent ev) {
+        updateDesktopCursorFromEvent(ev);
+        return super.dispatchGenericMotionEvent(ev);
     }
 
     @Override
@@ -272,33 +348,24 @@ public class DesktopSystemView extends Dialog {
         loadDesktopSettings();
         initMouseEngine();
 
-        rootLayer = new FrameLayout(getContext()) {
+        rootLayer = new FrameLayout(getContext());
+        rootLayer.setClickable(true);
+
+        desktopBgLayer = new FrameLayout(getContext()) {
             @Override
             protected void dispatchDraw(Canvas canvas) {
                 super.dispatchDraw(canvas);
                 if (showGrid) {
-                    Paint gridPaint = new Paint(); gridPaint.setColor(Color.argb(50, 255, 255, 255)); gridPaint.setStrokeWidth(1);
-                    float actualGrid = gridSizeBase * density;
+                    Paint gridPaint = new Paint();
+                    gridPaint.setColor(Color.argb(50, 255, 255, 255));
+                    gridPaint.setStrokeWidth(Math.max(1f, density * 0.75f));
+                    float actualGrid = Math.max(40f, gridSizeBase * density);
                     for (float x = 0; x < getWidth(); x += actualGrid) canvas.drawLine(x, 0, x, getHeight(), gridPaint);
                     for (float y = 0; y < getHeight(); y += actualGrid) canvas.drawLine(0, y, getWidth(), y, gridPaint);
                 }
-                if (mouseX >= 0 && mouseY >= 0) {
-                    canvas.save(); canvas.translate(mouseX, mouseY);
-                    canvas.drawPath(cursorPath, cursorPaintFill); canvas.drawPath(cursorPath, cursorPaintStroke);
-                    canvas.restore();
-                }
-            }
-            @Override
-            public boolean dispatchTouchEvent(MotionEvent event) {
-                int action = event.getActionMasked();
-                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) { mouseX = -1f; mouseY = -1f; }
-                else { mouseX = event.getX(); mouseY = event.getY(); }
-                invalidate(); return super.dispatchTouchEvent(event);
             }
         };
-        rootLayer.setClickable(true);
-
-        desktopBgLayer = new FrameLayout(getContext());
+        desktopBgLayer.setWillNotDraw(false);
         rootLayer.addView(desktopBgLayer, new FrameLayout.LayoutParams(-1, -1));
         refreshDesktopBackground();
 
@@ -402,13 +469,51 @@ public class DesktopSystemView extends Dialog {
         trayClock.postDelayed(clockTick, 15000);
         taskbar.addView(trayClock, new LinearLayout.LayoutParams(-2, -2));
 
+        mouseOverlayView = new View(getContext()) {
+            @Override
+            protected void onDraw(Canvas canvas) {
+                super.onDraw(canvas);
+                if (mouseX < 0 || mouseY < 0 || cursorPath == null) return;
+                long now = android.os.SystemClock.uptimeMillis();
+                long elapsed = now - mouseClickTime;
+                if (isMousePressed || (elapsed >= 0 && elapsed < 260)) {
+                    float progress = isMousePressed ? 0.35f : (elapsed / 260f);
+                    float radius = (6f + progress * 14f) * density;
+                    int ringAlpha = isMousePressed ? 170 : (int)((1f - progress) * 160f);
+                    if (mouseClickRingPaint != null && ringAlpha > 0) {
+                        mouseClickRingPaint.setAlpha(ringAlpha);
+                        canvas.drawCircle(mouseX, mouseY, radius, mouseClickRingPaint);
+                    }
+                    if (!isMousePressed && elapsed < 260) {
+                        postInvalidateOnAnimation();
+                    }
+                }
+                canvas.save();
+                canvas.translate(mouseX, mouseY);
+                if (isMousePressed) canvas.scale(0.92f, 0.92f);
+                canvas.drawPath(cursorPath, cursorPaintFill);
+                canvas.drawPath(cursorPath, cursorPaintStroke);
+                canvas.restore();
+            }
+        };
+        mouseOverlayView.setClickable(false);
+        mouseOverlayView.setFocusable(false);
+        mouseOverlayView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        mouseOverlayView.setElevation(200f * density);
+        mouseOverlayView.setTranslationZ(200f * density);
+        rootLayer.addView(mouseOverlayView, new FrameLayout.LayoutParams(-1, -1));
+
         setContentView(rootLayer);
-        rootLayer.post(() -> setupDesktopIcons());
+        rootLayer.post(() -> {
+            setupDesktopIcons();
+            if (mouseOverlayView != null) mouseOverlayView.bringToFront();
+        });
     }
 
     private void initMouseEngine() {
         cursorPaintFill = new Paint(Paint.ANTI_ALIAS_FLAG); cursorPaintFill.setColor(Color.WHITE); cursorPaintFill.setStyle(Paint.Style.FILL);
         cursorPaintStroke = new Paint(Paint.ANTI_ALIAS_FLAG); cursorPaintStroke.setColor(Color.BLACK); cursorPaintStroke.setStyle(Paint.Style.STROKE); cursorPaintStroke.setStrokeWidth(1.5f * density);
+        mouseClickRingPaint = new Paint(Paint.ANTI_ALIAS_FLAG); mouseClickRingPaint.setColor(Color.parseColor("#60A5FA")); mouseClickRingPaint.setStyle(Paint.Style.STROKE); mouseClickRingPaint.setStrokeWidth(2f * density);
         cursorPath = new Path(); cursorPath.moveTo(0, 0); cursorPath.lineTo(0, 35); cursorPath.lineTo(9, 26); cursorPath.lineTo(16, 42); cursorPath.lineTo(22, 38); cursorPath.lineTo(15, 22); cursorPath.lineTo(26, 22); cursorPath.close();
         Matrix scaleMatrix = new Matrix(); scaleMatrix.setScale(density * 0.4f, density * 0.4f); cursorPath.transform(scaleMatrix);
     }
@@ -454,6 +559,31 @@ public class DesktopSystemView extends Dialog {
 
         if (isVideo) {
             final TextureView tv = new TextureView(mContext); mediaContainer.addView(tv, new FrameLayout.LayoutParams(-1, -1));
+            final int[] videoDims = new int[]{0, 0};
+            final Runnable updateVideoLayout = () -> {
+                int vw = videoDims[0];
+                int vh = videoDims[1];
+                int pw = mediaContainer.getWidth();
+                int ph = mediaContainer.getHeight();
+                if (pw > 0 && ph > 0 && vw > 0 && vh > 0) {
+                    FrameLayout.LayoutParams lp;
+                    if (mediaScaleMode == 2) {
+                        float scale = Math.min((float)pw / vw, (float)ph / vh);
+                        lp = new FrameLayout.LayoutParams(Math.max(1, (int)(vw * scale)), Math.max(1, (int)(vh * scale)), Gravity.CENTER);
+                    } else if (mediaScaleMode == 1) {
+                        float scale = Math.max((float)pw / vw, (float)ph / vh);
+                        lp = new FrameLayout.LayoutParams(Math.max(1, (int)(vw * scale)), Math.max(1, (int)(vh * scale)), Gravity.CENTER);
+                    } else {
+                        lp = new FrameLayout.LayoutParams(-1, -1);
+                    }
+                    tv.setLayoutParams(lp);
+                }
+            };
+            mediaContainer.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or2, ob) -> {
+                if ((r - l) != (or2 - ol) || (b - t) != (ob - ot)) {
+                    mediaContainer.post(updateVideoLayout);
+                }
+            });
             tv.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
                 private MediaPlayer mp;
                 @Override public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
@@ -462,20 +592,17 @@ public class DesktopSystemView extends Dialog {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) mp.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build());
                         mp.prepareAsync();
                         mp.setOnPreparedListener(m -> {
-                            int vw = m.getVideoWidth(); int vh = m.getVideoHeight(); int pw = mediaContainer.getWidth(); int ph = mediaContainer.getHeight();
-                            if (pw > 0 && ph > 0 && vw > 0 && vh > 0) {
-                                FrameLayout.LayoutParams lp;
-                                if (mediaScaleMode == 2) lp = new FrameLayout.LayoutParams(vw, vh, Gravity.CENTER);
-                                else if (mediaScaleMode == 1) { float scale = Math.max((float)pw/vw, (float)ph/vh); lp = new FrameLayout.LayoutParams((int)(vw*scale), (int)(vh*scale), Gravity.CENTER); } 
-                                else lp = new FrameLayout.LayoutParams(-1, -1);
-                                tv.setLayoutParams(lp);
-                            }
+                            videoDims[0] = m.getVideoWidth();
+                            videoDims[1] = m.getVideoHeight();
+                            updateVideoLayout.run();
                             if (isDesktopBg) { bgMediaPlayer = m; if (savedVideoPositionDesk > 0) m.seekTo(savedVideoPositionDesk); } else { winMediaPlayers.add(m); if (savedVideoPositionWin > 0) m.seekTo(savedVideoPositionWin); }
                             updateMediaVolumes(); m.start();
                         });
                     } catch (Exception e) {}
                 }
-                @Override public void onSurfaceTextureSizeChanged(SurfaceTexture surface, int width, int height) {}
+                @Override public void onSurfaceTextureSizeChanged(SurfaceTexture surface, int width, int height) {
+                    mediaContainer.post(updateVideoLayout);
+                }
                 @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
                     if (mp != null) { 
                         if (isDesktopBg) { savedVideoPositionDesk = mp.getCurrentPosition(); bgMediaPlayer = null; } else { savedVideoPositionWin = mp.getCurrentPosition(); winMediaPlayers.remove(mp); }
@@ -491,15 +618,23 @@ public class DesktopSystemView extends Dialog {
             wv.setBackgroundColor(Color.TRANSPARENT); wv.setAlpha(alpha / 255f); return wv;
         } else {
             ImageView iv = new ImageView(mContext); iv.setImageURI(uri); 
-            if (mediaScaleMode == 2) iv.setScaleType(ImageView.ScaleType.CENTER); else if (mediaScaleMode == 1) iv.setScaleType(ImageView.ScaleType.CENTER_CROP); else iv.setScaleType(ImageView.ScaleType.FIT_XY);
+            if (mediaScaleMode == 2) iv.setScaleType(ImageView.ScaleType.FIT_CENTER); else if (mediaScaleMode == 1) iv.setScaleType(ImageView.ScaleType.CENTER_CROP); else iv.setScaleType(ImageView.ScaleType.FIT_XY);
             iv.setAlpha(alpha / 255f); return iv;
         }
     }
 
     private void refreshDesktopBackground() {
-        desktopBgLayer.removeAllViews(); View media = createMediaBackground(customDesktopBg, bgAlpha, true);
-        if (media != null) desktopBgLayer.addView(media, new FrameLayout.LayoutParams(-1, -1));
-        else { GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{Color.parseColor("#1B1B1B"), Color.parseColor("#2D2D30")}); bg.setAlpha(bgAlpha); desktopBgLayer.setBackground(bg); }
+        if (desktopBgLayer == null) return;
+        desktopBgLayer.removeAllViews();
+        GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{Color.parseColor("#1B1B1B"), Color.parseColor("#2D2D30")});
+        bg.setAlpha(bgAlpha);
+        desktopBgLayer.setBackground(bg);
+        View media = createMediaBackground(customDesktopBg, bgAlpha, true);
+        if (media != null) {
+            desktopBgLayer.addView(media, new FrameLayout.LayoutParams(-1, -1));
+        }
+        desktopBgLayer.requestLayout();
+        desktopBgLayer.invalidate();
     }
 
     private void applyGlobalFontSettings(TextView tv, float sizeMultiplier, boolean isBold) {
@@ -1124,8 +1259,15 @@ public class DesktopSystemView extends Dialog {
         uiScale = prefs.getFloat("dt_uiScale", 1.0f);
         this.density = baseDensity * uiScale;
 
-        bgAlpha = prefs.getInt("dt_bgAlpha", 180); gridSizeBase = prefs.getInt("dt_gridSize", 100); showGrid = prefs.getBoolean("dt_showGrid", false);
+        bgAlpha = prefs.getInt("dt_bgAlpha", 255); gridSizeBase = prefs.getInt("dt_gridSize", 100); showGrid = prefs.getBoolean("dt_showGrid", true);
         customDesktopBg = prefs.getString("dt_customDeskBg", ""); customWindowBg = prefs.getString("dt_customWinBg", "");
+        if (!prefs.getBoolean("dt_bg_opaque_grid_v2", false)) {
+            if (customDesktopBg.isEmpty()) {
+                if (bgAlpha < 255) bgAlpha = 255;
+                showGrid = true;
+            }
+            prefs.edit().putInt("dt_bgAlpha", bgAlpha).putBoolean("dt_showGrid", showGrid).putBoolean("dt_bg_opaque_grid_v2", true).apply();
+        }
         bgMediaVolume = prefs.getInt("dt_bgMediaVol", 50); winMediaVolume = prefs.getInt("dt_winMediaVol", 50); taskbarAlpha = prefs.getInt("dt_taskbarAlpha", 230);
         mediaScaleMode = prefs.getInt("dt_mediaScale", 1); fontPath = prefs.getString("dt_fontPath", ""); fontColor = prefs.getInt("dt_fontColor", Color.WHITE);
         fontSize = prefs.getFloat("dt_fontSize", 12f); fontShadowEnabled = prefs.getBoolean("dt_fontShadow", true); fontShadowColor = prefs.getInt("dt_fontShadowC", Color.BLACK);
@@ -1185,10 +1327,10 @@ public class DesktopSystemView extends Dialog {
         tbAlphaBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() { public void onProgressChanged(SeekBar s, int p, boolean b) { taskbarAlpha = p; if (taskbar != null) taskbar.setBackgroundColor(Color.argb(p, 17, 17, 17)); } public void onStartTrackingTouch(SeekBar s){} public void onStopTrackingTouch(SeekBar s){} }); layout.addView(tbAlphaBar);
 
         layout.addView(createSubTitle(L("桌面网格间距:"))); SeekBar gridBar = new SeekBar(getContext()); gridBar.setMax(250); gridBar.setProgress(gridSizeBase);
-        gridBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() { public void onProgressChanged(SeekBar s, int p, boolean b) { gridSizeBase = Math.max(60, p); rootLayer.invalidate(); } public void onStartTrackingTouch(SeekBar s){} public void onStopTrackingTouch(SeekBar s){ setupDesktopIcons(); } }); layout.addView(gridBar);
+        gridBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() { public void onProgressChanged(SeekBar s, int p, boolean b) { gridSizeBase = Math.max(60, p); if (desktopBgLayer != null) desktopBgLayer.invalidate(); } public void onStartTrackingTouch(SeekBar s){} public void onStopTrackingTouch(SeekBar s){ setupDesktopIcons(); } }); layout.addView(gridBar);
 
         Button gridToggle = createButton(showGrid ? L("✔️ 网格辅助线：开启") : L("❌ 网格辅助线：关闭"), "#333333");
-        gridToggle.setOnClickListener(v -> { showGrid = !showGrid; gridToggle.setText(showGrid ? L("✔️ 网格辅助线：开启") : L("❌ 网格辅助线：关闭")); rootLayer.invalidate(); }); layout.addView(gridToggle);
+        gridToggle.setOnClickListener(v -> { showGrid = !showGrid; gridToggle.setText(showGrid ? L("✔️ 网格辅助线：开启") : L("❌ 网格辅助线：关闭")); if (desktopBgLayer != null) desktopBgLayer.invalidate(); }); layout.addView(gridToggle);
 
         layout.addView(createSubTitle(L("布局与屏幕适配:")));
         Button cutoutToggle = createButton(forceCutoutFullscreen ? L("✔️ 强制全屏 (延伸至刘海/打孔区)") : L("❌ 默认显示 (避开刘海屏黑边)"), "#333333");
@@ -1225,13 +1367,40 @@ public class DesktopSystemView extends Dialog {
 
         layout.addView(createSubTitle(L("多媒体渲染模式:"))); Spinner scaleSpinner = new Spinner(getContext());
         ArrayAdapter<String> scaleAdapter = new ArrayAdapter<>(getContext(), android.R.layout.simple_spinner_dropdown_item, new String[]{L("📏 强制拉伸填满"), L("✂️ 居中裁切填满"), L("🎯 保持原比例居中")});
-        scaleSpinner.setAdapter(scaleAdapter); scaleSpinner.setSelection(mediaScaleMode); layout.addView(scaleSpinner);
+        scaleSpinner.setAdapter(scaleAdapter); scaleSpinner.setSelection(mediaScaleMode);
+        scaleSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(android.widget.AdapterView<?> parent, View view, int pos, long id) {
+                if (mediaScaleMode != pos) {
+                    mediaScaleMode = pos;
+                    refreshDesktopBackground();
+                }
+            }
+            @Override public void onNothingSelected(android.widget.AdapterView<?> parent) {}
+        });
+        layout.addView(scaleSpinner);
 
         final TextView deskBgLabel = createSubTitle(L("桌面壁纸: ") + (customDesktopBg.isEmpty() ? L("未配置") : L("已应用"))); layout.addView(deskBgLabel);
         Button pickDesk = createButton(L("📂 浏览本地选取桌面动态壁纸"), "#444444"); pickDesk.setOnClickListener(v -> showWin10FilePicker(L("选择桌面动态壁纸"), 1, deskBgLabel, scroll, null)); layout.addView(pickDesk);
+        Button resetDesk = createButton(L("♻️ 恢复默认网格背景"), "#2D3748");
+        resetDesk.setOnClickListener(v -> {
+            customDesktopBg = "";
+            bgAlpha = 255;
+            showGrid = true;
+            alphaBar.setProgress(255);
+            gridToggle.setText(L("✔️ 网格辅助线：开启"));
+            deskBgLabel.setText(L("桌面壁纸: ") + L("未配置"));
+            refreshDesktopBackground();
+        });
+        layout.addView(resetDesk);
 
         final TextView winBgLabel = createSubTitle(L("窗口壁纸: ") + (customWindowBg.isEmpty() ? L("未配置") : L("已应用"))); layout.addView(winBgLabel);
         Button pickWin = createButton(L("📂 浏览本地选取窗口动态壁纸"), "#444444"); pickWin.setOnClickListener(v -> showWin10FilePicker(L("选择窗口动态壁纸"), 2, winBgLabel, scroll, null)); layout.addView(pickWin);
+        Button resetWin = createButton(L("♻️ 恢复默认窗口背景"), "#2D3748");
+        resetWin.setOnClickListener(v -> {
+            customWindowBg = "";
+            winBgLabel.setText(L("窗口壁纸: ") + L("未配置"));
+        });
+        layout.addView(resetWin);
 
         Button saveBtn = createButton(L("💾 保存设置并应用"), "#0078D7"); LinearLayout.LayoutParams btnP = new LinearLayout.LayoutParams(-1, -2); btnP.setMargins(0, (int)(30*density), 0, 0); saveBtn.setLayoutParams(btnP);
         saveBtn.setOnClickListener(v -> {
