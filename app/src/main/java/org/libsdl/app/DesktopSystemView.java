@@ -11941,16 +11941,42 @@ else {
                                     existingStateTxt = stripClonedSkillBlocks(existingStateTxt, activeSkillKey + "_NEG2", null);
                                 }
                                 String finalStateTxt = existingStateTxt + wrappedStatesBlock;
-                                // 将 -2 联动与防卡死控制器安全合并注入目标已有的 [Statedef -2] 中，彻底避免重复声明 [Statedef -2] 覆盖目标角色或其他已移植技能的 -2
+                                // 全角色状态文件扫描已有 [Statedef -2]，优先合并到真正宿主文件，绝不重复新建 [Statedef -2] 挤掉角色原有 AI
                                 if (!srcIsZss && neg2InnerControllers.length() > 0) {
                                     String wrappedNeg2Inner = "\n; [IK_CLONE_BEGIN:" + activeSkillKey + "_NEG2] cmd=" + cmdName + " entry=" + entryNewStateNo + "\n"
                                             + neg2InnerControllers.toString()
                                             + "; [IK_CLONE_END:" + activeSkillKey + "_NEG2]\n";
-                                    java.util.regex.Matcher neg2HdrM = java.util.regex.Pattern.compile("(?im)^\\s*\\[\\s*statedef\\s+-2\\s*\\][^\\r\\n]*\\r?\\n?").matcher(finalStateTxt);
+                                    java.util.regex.Pattern neg2Pat = java.util.regex.Pattern.compile("(?im)^\\s*\\[\\s*statedef\\s+-2\\s*\\][^\\r\\n]*\\r?\\n?");
+                                    java.util.regex.Matcher neg2HdrM = neg2Pat.matcher(finalStateTxt);
                                     if (neg2HdrM.find()) {
                                         finalStateTxt = finalStateTxt.substring(0, neg2HdrM.end()) + wrappedNeg2Inner + finalStateTxt.substring(neg2HdrM.end());
                                     } else {
-                                        finalStateTxt = finalStateTxt + "\n\n[Statedef -2]\n" + wrappedNeg2Inner;
+                                        File neg2HostFile = null;
+                                        for (File tsf : tAllStFiles) {
+                                            if (tsf == null || !tsf.exists() || tsf.equals(writeStateFile)) continue;
+                                            String fnLow = tsf.getName().toLowerCase();
+                                            if (fnLow.endsWith(".zss") || fnLow.equals("common1.cns")) continue;
+                                            String otherTxt = readTextAutoCharset(tsf);
+                                            if (doOverwrite && otherTxt.contains(activeSkillKey + "_NEG2")) {
+                                                otherTxt = stripClonedSkillBlocks(otherTxt, activeSkillKey + "_NEG2", null);
+                                                try (FileOutputStream fosO = new FileOutputStream(tsf, false)) { fosO.write(otherTxt.getBytes("UTF-8")); }
+                                            }
+                                            if (neg2HostFile == null && neg2Pat.matcher(otherTxt).find()) {
+                                                neg2HostFile = tsf;
+                                            }
+                                        }
+                                        if (neg2HostFile != null) {
+                                            File hostBak = new File(neg2HostFile.getAbsolutePath() + ".bak");
+                                            if (!hostBak.exists()) copyFileToSandbox(neg2HostFile, hostBak);
+                                            String hostTxt = readTextAutoCharset(neg2HostFile);
+                                            java.util.regex.Matcher hm = neg2Pat.matcher(hostTxt);
+                                            if (hm.find()) {
+                                                hostTxt = hostTxt.substring(0, hm.end()) + wrappedNeg2Inner + hostTxt.substring(hm.end());
+                                                try (FileOutputStream fosH = new FileOutputStream(neg2HostFile, false)) { fosH.write(hostTxt.getBytes("UTF-8")); }
+                                            }
+                                        } else {
+                                            finalStateTxt = finalStateTxt + "\n\n[Statedef -2]\n" + wrappedNeg2Inner;
+                                        }
                                     }
                                 }
                                 try (FileOutputStream fos = new FileOutputStream(writeStateFile, false)) { fos.write(finalStateTxt.getBytes("UTF-8")); }
@@ -12284,9 +12310,31 @@ else {
                                 String condCns1 = entryIsAirOrHelper ? "ctrl" : "statetype != A && ctrl";
                                 String condCns2 = entryIsAirOrHelper ? "stateno = [200, 499] && time <= 3" : "statetype != A && stateno = [200, 499] && time <= 3";
                                 String condZss = entryIsAirOrHelper ? "(ctrl || (stateNo = [200, 499] && time <= 3))" : "stateType != A && (ctrl || (stateNo = [200, 499] && time <= 3))";
+                                // 自动分析技能耗气与射程，为目标角色 AI 注入自然出招触发器（不干扰玩家手操，也不抢占角色原生 AI）
+                                String entryCodeLow = (entryStateItem.codePreview != null) ? entryStateItem.codePreview.toLowerCase() : "";
+                                int aiNeedPower = 0;
+                                java.util.regex.Matcher pwrM = java.util.regex.Pattern.compile("poweradd\\s*=\\s*-(\\d+)").matcher(entryCodeLow);
+                                while (pwrM.find()) {
+                                    try { int pv = Integer.parseInt(pwrM.group(1)); if (pv > aiNeedPower && pv <= 5000) aiNeedPower = pv; } catch (Exception ignored) {}
+                                }
+                                int aiMaxDist = (entryCodeLow.contains("projectile") || entryCodeLow.contains("helper")) ? 280 : 145;
+                                int aiRate = (aiNeedPower >= 1000) ? 6 : 12;
+                                String aiPwrCns = (aiNeedPower > 0) ? ("\ntriggerall = Power >= " + aiNeedPower) : "";
+                                String aiPwrZss = (aiNeedPower > 0) ? ("power >= " + aiNeedPower + " && ") : "";
                                 String stateNeg1Block = cmdIsZss
-                                        ? ("\n# [IK_CLONE_BEGIN:" + activeSkillKey + "]\n# [自动移植触发器] " + finalCmdName + "\nif " + cmdTriggerExpr + " && " + condZss + " {\n\tchangeState{value: " + entryNewStateNo + "}\n}\n# [IK_CLONE_END:" + activeSkillKey + "]\n")
-                                        : ("\n; [IK_CLONE_BEGIN:" + activeSkillKey + "]\n; [自动移植触发器] " + finalCmdName + "\n[State -1, " + finalCmdName + "]\ntype = ChangeState\nvalue = " + entryNewStateNo + "\ntriggerall = " + cmdTriggerExpr + "\ntrigger1 = " + condCns1 + "\ntrigger2 = " + condCns2 + "\n; [IK_CLONE_END:" + activeSkillKey + "]\n");
+                                        ? ("\n# [IK_CLONE_BEGIN:" + activeSkillKey + "]\n# [自动移植触发器] " + finalCmdName
+                                                + "\nif aiLevel = 0 && " + cmdTriggerExpr + " && " + condZss + " {\n\tchangeState{value: " + entryNewStateNo + "}\n}"
+                                                + "\n# [自动移植AI出招] " + finalCmdName
+                                                + "\nif aiLevel > 0 && roundState = 2 && p2Life > 0 && p2StateType != L && p2BodyDist x = [-15, " + aiMaxDist + "] && " + aiPwrZss + "random < aiLevel * " + aiRate + " && " + condZss + " {\n\tchangeState{value: " + entryNewStateNo + "}\n}\n# [IK_CLONE_END:" + activeSkillKey + "]\n")
+                                        : ("\n; [IK_CLONE_BEGIN:" + activeSkillKey + "]\n; [自动移植触发器] " + finalCmdName
+                                                + "\n[State -1, " + finalCmdName + "]\ntype = ChangeState\nvalue = " + entryNewStateNo + "\ntriggerall = AILevel = 0\ntriggerall = " + cmdTriggerExpr + "\ntrigger1 = " + condCns1 + "\ntrigger2 = " + condCns2
+                                                + "\n\n; [自动移植AI出招] " + finalCmdName
+                                                + "\n[State -1, " + finalCmdName + "_AI]\ntype = ChangeState\nvalue = " + entryNewStateNo
+                                                + "\ntriggerall = AILevel > 0 && RoundState = 2 && P2Life > 0 && P2StateType != L"
+                                                + "\ntriggerall = P2BodyDist X = [-15, " + aiMaxDist + "]" + aiPwrCns
+                                                + "\ntriggerall = Random < AILevel * " + aiRate
+                                                + "\ntrigger1 = " + condCns1
+                                                + "\ntrigger2 = " + condCns2 + " && MoveContact\n; [IK_CLONE_END:" + activeSkillKey + "]\n");
 
                                 // 严格行首锚定；纯组合键的 [Command] 优先插到首个 [Command] 之前，确保最高优先级响应
                                 java.util.regex.Matcher neg1M = java.util.regex.Pattern.compile("(?im)^\\s*(\\[\\s*statedef\\s+-1[^\\]]*\\][^\\r\\n]*\\r?\\n?)").matcher(cmdOrig);

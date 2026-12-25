@@ -2214,57 +2214,113 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
     // =====================================
     // UI 面板渲染与系统弹窗
     // =====================================
-        private void showMainMenu() {
+    private int mainMenuTab = 0;
+
+    private void showMainMenu() {
         final android.app.Dialog dialog = new android.app.Dialog(getContext(), android.R.style.Theme_DeviceDefault_Dialog);
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
-        
+        final float d = getResources().getDisplayMetrics().density;
+
         LinearLayout rootLayout = new LinearLayout(getContext());
         rootLayout.setOrientation(LinearLayout.VERTICAL);
-        rootLayout.setBackground(getCustomDialogBackground()); // 统一应用自定义背景
+        rootLayout.setBackground(getCustomDialogBackground()); // 统一应用自定义背景/图片
+
+        // 顶部格斗游戏 HUD 标题拖拽栏
+        LinearLayout headerBar = new LinearLayout(getContext());
+        headerBar.setOrientation(LinearLayout.HORIZONTAL);
+        headerBar.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        headerBar.setPadding((int)(14 * d), (int)(11 * d), (int)(12 * d), (int)(11 * d));
+        android.graphics.drawable.GradientDrawable titleBg = new android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{Color.argb(145, 10, 18, 34), Color.argb(95, 18, 28, 48)});
+        titleBg.setCornerRadii(new float[]{28f, 28f, 28f, 28f, 0f, 0f, 0f, 0f});
+        headerBar.setBackground(titleBg);
+
+        View accentBar = new View(getContext());
+        android.graphics.drawable.GradientDrawable accBg = new android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{Color.parseColor("#00E5FF"), Color.parseColor("#FF2E63")});
+        accBg.setCornerRadius(4 * d);
+        accentBar.setBackground(accBg);
+        LinearLayout.LayoutParams accLp = new LinearLayout.LayoutParams((int)(4 * d), (int)(20 * d));
+        accLp.setMargins(0, 0, (int)(10 * d), 0);
+        headerBar.addView(accentBar, accLp);
 
         TextView dragHandle = new TextView(getContext());
-        dragHandle.setText(L("✋ 拖拽此处 | ⚙️ 游戏面板全局设置"));
-                        android.graphics.drawable.GradientDrawable titleBg = new android.graphics.drawable.GradientDrawable();
-        titleBg.setColor(Color.argb(50, 0, 0, 0)); // 【修复1】改用半透明遮罩，完美融合下方自定义背景色
-        titleBg.setCornerRadii(new float[]{35f, 35f, 35f, 35f, 0f, 0f, 0f, 0f});
-        dragHandle.setBackground(titleBg); 
-        dragHandle.setTextColor(dialogTextColor); // 【修复2】文字颜色跟随全局
-        dragHandle.setPadding(40, 30, 40, 30); 
-        dragHandle.setTextSize(dialogTextSize + 2f); // 【修复2】文字大小跟随全局(标题略大2号)
-        dragHandle.setTypeface(null, Typeface.BOLD);                
-        rootLayout.addView(dragHandle);
+        dragHandle.setText(L("✋ 高级设置 · 格斗操控中心"));
+        dragHandle.setTextColor(dialogTextColor);
+        dragHandle.setTextSize(dialogTextSize + 2f);
+        dragHandle.setTypeface(null, Typeface.BOLD);
+        dragHandle.setSingleLine(true);
+        dragHandle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        headerBar.addView(dragHandle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-                        ScrollView scroll = new ScrollView(getContext()) {
+        TextView closeBtn = new TextView(getContext());
+        closeBtn.setText("✕");
+        closeBtn.setTextColor(Color.WHITE);
+        closeBtn.setTextSize(13f);
+        closeBtn.setTypeface(null, Typeface.BOLD);
+        closeBtn.setGravity(android.view.Gravity.CENTER);
+        android.graphics.drawable.GradientDrawable closeBg = new android.graphics.drawable.GradientDrawable();
+        closeBg.setColor(Color.argb(150, 239, 68, 68));
+        closeBg.setCornerRadius(14 * d);
+        closeBtn.setBackground(closeBg);
+        LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams((int)(28 * d), (int)(28 * d));
+        closeLp.setMargins((int)(8 * d), 0, 0, 0);
+        closeBtn.setOnClickListener(v -> dialog.dismiss());
+        headerBar.addView(closeBtn, closeLp);
+        rootLayout.addView(headerBar);
+
+        // 霓虹渐变分割线
+        View divider = new View(getContext());
+        divider.setBackground(new android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{Color.parseColor("#00E5FF"), Color.parseColor("#FF2E63"), Color.TRANSPARENT}));
+        rootLayout.addView(divider, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Math.max(2, (int)(1.5f * d))));
+
+        // 分类页签栏（操控布局 / 视觉外观 / 系统外设）
+        LinearLayout tabBar = new LinearLayout(getContext());
+        tabBar.setOrientation(LinearLayout.HORIZONTAL);
+        tabBar.setPadding((int)(12 * d), (int)(8 * d), (int)(12 * d), (int)(4 * d));
+        final TextView tabBtn0 = createFgTabBtn(L("⚔️ 操控布局"), mainMenuTab == 0, d);
+        final TextView tabBtn1 = createFgTabBtn(L("🎨 视觉外观"), mainMenuTab == 1, d);
+        final TextView tabBtn2 = createFgTabBtn(L("⚙️ 系统外设"), mainMenuTab == 2, d);
+        tabBar.addView(tabBtn0); tabBar.addView(tabBtn1); tabBar.addView(tabBtn2);
+        rootLayout.addView(tabBar);
+
+        ScrollView scroll = new ScrollView(getContext()) {
             @Override
             protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-                // 【核心救命修复】：必须指明是 DynamicGamepadView.this，去拿全屏的真实宽高！
-                // 绝不能让 ScrollView 拿自己还没算出来的高度 (0) 互为因果地死循环！
                 int trueScreenH = Math.min(DynamicGamepadView.this.getWidth(), DynamicGamepadView.this.getHeight());
-                
-                // 按比例截取，留出 120px 给顶部的拖拽条
-                int maxHeight = (int) (trueScreenH * dialogHeightRatio) - 120; 
-                
-                // 终极安全锁：防止在极端瞬间（比如横竖屏刚切换还没渲染完）高度变成负数导致崩溃
-                if (maxHeight < 200) {
-                    maxHeight = 200; 
-                }
-                
-                int customHeightSpec = View.MeasureSpec.makeMeasureSpec(maxHeight, View.MeasureSpec.AT_MOST);
-                super.onMeasure(widthMeasureSpec, customHeightSpec);
+                int maxHeight = (int) (trueScreenH * dialogHeightRatio) - (int)(115 * d);
+                if (maxHeight < 200) maxHeight = 200;
+                super.onMeasure(widthMeasureSpec, View.MeasureSpec.makeMeasureSpec(maxHeight, View.MeasureSpec.AT_MOST));
             }
         };
-        
-        
-        LinearLayout layout = new LinearLayout(getContext()); 
-        layout.setOrientation(LinearLayout.VERTICAL); layout.setPadding(40, 20, 40, 40);
 
-        layout.addView(createMenuButton(isEditMode ? L("💾 保存并退出编辑") : L("🛠️ 开启按键编辑"), v -> { isEditMode = !isEditMode; if (!isEditMode) saveConfig(); invalidate(); dialog.dismiss(); }));
-        layout.addView(createMenuButton(L("➕ 新建组合键/宏"), v -> { 
-            float scale = Math.max(0.5f, getHeight() / 1080f);
-            VirtualButton newBtn = new VirtualButton(L("新键"), getWidth() / 2f, getHeight() / 2f, 90 * scale, Color.RED, 150, Color.WHITE, SHAPE_CIRCLE, "Z+X", false);                                             
-            buttons.add(newBtn); isEditMode = true; showButtonSettingsDialog(newBtn); dialog.dismiss();
-        }));
-        layout.addView(createMenuButton(isGridSnapMode ? L("🧲 网格吸附：已开启") : L("🧲 网格吸附：已关闭"), v -> { isGridSnapMode = !isGridSnapMode; Toast.makeText(getContext(), isGridSnapMode ? L("已开启网格吸附") : L("已开启自由拖动"), Toast.LENGTH_SHORT).show(); dialog.dismiss(); showMainMenu(); }));
+        LinearLayout contentHost = new LinearLayout(getContext());
+        contentHost.setOrientation(LinearLayout.VERTICAL);
+        contentHost.setPadding((int)(12 * d), (int)(6 * d), (int)(12 * d), (int)(14 * d));
+
+        // Tab 0: 操控与布局
+        final LinearLayout layout = new LinearLayout(getContext());
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.addView(createFgCard(
+                isEditMode ? L("💾 保存并退出编辑") : L("🛠️ 开启按键编辑"),
+                isEditMode ? L("点击保存当前键位") : L("自由拖动/调整虚拟按键"),
+                isEditMode ? "#10B981" : "#00E5FF", isEditMode, true, d,
+                v -> { isEditMode = !isEditMode; if (!isEditMode) saveConfig(); invalidate(); dialog.dismiss(); }));
+        layout.addView(createFgRow(d,
+                createFgCard(L("➕ 新建组合键/宏"), L("自定义一键连招"), "#FF2E63", false, false, d, v -> {
+                    float scale = Math.max(0.5f, getHeight() / 1080f);
+                    VirtualButton newBtn = new VirtualButton(L("新键"), getWidth() / 2f, getHeight() / 2f, 90 * scale, Color.RED, 150, Color.WHITE, SHAPE_CIRCLE, "Z+X", false);
+                    buttons.add(newBtn); isEditMode = true; showButtonSettingsDialog(newBtn); dialog.dismiss();
+                }),
+                createFgCard(L("🧲 网格吸附"), isGridSnapMode ? L("对齐模式") : L("自由拖动"), "#38BDF8", isGridSnapMode, true, d, v -> {
+                    isGridSnapMode = !isGridSnapMode;
+                    Toast.makeText(getContext(), isGridSnapMode ? L("已开启网格吸附") : L("已开启自由拖动"), Toast.LENGTH_SHORT).show();
+                    dialog.dismiss(); showMainMenu();
+                })));
         if (isGridSnapMode) {
             // 1. 网格大小滑条 (加入 invalidate 实现实时预览)
             final SeekBar gridBar = createColorBar(layout, L("📐 网格尺寸步长 (拖动实时预览)"), gridSize);
@@ -2334,72 +2390,212 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
             layout.addView(bgColorSpinner);
         }
 
-        layout.addView(createMenuButton(L("🕹️ 切换摇杆形态"), v -> { joystickMode = (joystickMode + 1) % 5; if (joystickMode == JOYSTICK_MODE_STYLE) refreshJoystickStyle(); saveConfig(); invalidate(); dialog.dismiss(); showMainMenu(); }));
-        layout.addView(createMenuButton(L("⚙️ 全局设置配置区"), v -> { showVibrationSettingsDialog(); dialog.dismiss(); }));
-        layout.addView(createMenuButton(L("📂 布局存档与导入导出"), v -> { showProfileManager(); dialog.dismiss(); }));
-        layout.addView(createMenuButton(L("🔄 恢复初始默认布局"), v -> { loadDefaultLayout(); saveConfig(); invalidate(); dialog.dismiss(); }));
-        
-        // 👇 这里是新增的动态缩放开关 👇
-        layout.addView(createMenuButton(isDynamicScaleEnabled ? L("📱 跨设备动态缩放适配: [已开启]") : L("📱 跨设备动态缩放适配: [已关闭(原版)]"), v -> {
-            isDynamicScaleEnabled = !isDynamicScaleEnabled;
-            saveConfig();
-            Toast.makeText(getContext(), isDynamicScaleEnabled ? L("已开启: 自动缩放适配不同分辨率屏幕") : L("已关闭: 恢复原版像素1:1映射"), Toast.LENGTH_SHORT).show();
-            dialog.dismiss(); showMainMenu();
-        }));
-        layout.addView(createMenuButton(L("🖼️ 屏幕遮罩详细设置"), v -> { showOverlaySettingsDialog(); dialog.dismiss(); }));
-        layout.addView(createMenuButton(isOverlayVisible ? L("👁️ 隐藏遮罩图 (当前:显示)") : L("👁️ 显示遮罩图 (当前:隐藏)"), v -> { isOverlayVisible = !isOverlayVisible; invalidate(); dialog.dismiss(); showMainMenu(); }));
-        layout.addView(createMenuButton(L("📁 重新选择游戏数据目录"), v -> { if (getContext() instanceof SDLActivity) ((SDLActivity) getContext()).checkAndPickFolder(); dialog.dismiss(); }));
-        
-        layout.addView(createMenuButton(alwaysAskFolder ? L("📂 每次启动强制重选目录: [已开启]") : L("📂 每次启动强制重选目录: [已关闭]"), v -> {
-            alwaysAskFolder = !alwaysAskFolder;
-            saveConfig();
-            Toast.makeText(getContext(), alwaysAskFolder ? L("已开启: 每次启动/更新都会提示选择目录") : L("已关闭: 启动时将直接进入上次的目录"), Toast.LENGTH_SHORT).show();
-            dialog.dismiss(); showMainMenu();
-        }));
-        
-        // 主程序列表管理与整合包兼容功能已统一整合至【桌面模式 -> 📦 整合包兼容中心】
+        layout.addView(createFgRow(d,
+                createFgCard(L("🕹️ 切换摇杆形态"), L("模式 ") + (joystickMode + 1) + "/5", "#F59E0B", false, false, d, v -> {
+                    joystickMode = (joystickMode + 1) % 5;
+                    if (joystickMode == JOYSTICK_MODE_STYLE) refreshJoystickStyle();
+                    saveConfig(); invalidate(); dialog.dismiss(); showMainMenu();
+                }),
+                createFgCard(L("📱 动态缩放适配"), isDynamicScaleEnabled ? L("多分辨率自适应") : L("原版1:1像素"), "#10B981", isDynamicScaleEnabled, true, d, v -> {
+                    isDynamicScaleEnabled = !isDynamicScaleEnabled; saveConfig();
+                    Toast.makeText(getContext(), isDynamicScaleEnabled ? L("已开启: 自动缩放适配不同分辨率屏幕") : L("已关闭: 恢复原版像素1:1映射"), Toast.LENGTH_SHORT).show();
+                    dialog.dismiss(); showMainMenu();
+                })));
+        layout.addView(createFgRow(d,
+                createFgCard(L("📂 布局存档管理"), L("导入/导出方案"), "#8B5CF6", false, false, d, v -> { showProfileManager(); dialog.dismiss(); }),
+                createFgCard(L("🔄 恢复默认布局"), L("重置全部键位"), "#EF4444", false, false, d, v -> { loadDefaultLayout(); saveConfig(); invalidate(); dialog.dismiss(); })));
 
-        layout.addView(createMenuButton(L("⏱️ 面板自动隐藏设置"), v -> { showAutoHideSettingsDialog(); dialog.dismiss(); }));
-        layout.addView(createMenuButton(L("🎨 按键风格管理系统"), v -> { showStyleManagerDialog(); dialog.dismiss(); }));
-        layout.addView(createMenuButton(L("🎮 物理手柄与外设专区"), v -> { showGamepadSettingsDialog(); dialog.dismiss(); }));
-        layout.addView(createMenuButton(L("🪟 自定义设置弹窗 UI外观"), v -> { showDialogCustomizationSettings(); dialog.dismiss(); }));
-        // 【新增：多语言补丁导入入口】
-        layout.addView(createMenuButton(L("🌐 导入本地化语言补丁 (.json)"), v -> { 
-            android.app.Activity activity = (android.app.Activity) getContext();
-            FileActionFragment fragment = new FileActionFragment();
-            android.os.Bundle args = new android.os.Bundle();
-            args.putInt("action_type", 3); // 3 代表导入语言包
-            fragment.setArguments(args);
-            activity.getFragmentManager().beginTransaction().add(fragment, "file_action").commitAllowingStateLoss();
-            dialog.dismiss(); 
-        }));
-        // 【新增：桌面系统模式入口】
-        layout.addView(createMenuButton(L("💻 进入桌面模式"), v -> { 
-            if (getContext() instanceof SDLActivity) {
-                ((SDLActivity) getContext()).toggleDesktopMode(true);
-            }
-            dialog.dismiss(); 
-        }));
+        // Tab 1: 视觉与外观
+        final LinearLayout tabVisual = new LinearLayout(getContext());
+        tabVisual.setOrientation(LinearLayout.VERTICAL);
+        tabVisual.addView(createFgRow(d,
+                createFgCard(L("🪟 弹窗 UI 外观"), L("背景图/配色/字号"), "#00E5FF", false, false, d, v -> { showDialogCustomizationSettings(); dialog.dismiss(); }),
+                createFgCard(L("🎨 按键风格系统"), L("皮肤/摇杆主题"), "#EC4899", false, false, d, v -> { showStyleManagerDialog(); dialog.dismiss(); })));
+        tabVisual.addView(createFgRow(d,
+                createFgCard(L("🖼️ 屏幕遮罩设置"), L("边框/滤镜调整"), "#F59E0B", false, false, d, v -> { showOverlaySettingsDialog(); dialog.dismiss(); }),
+                createFgCard(L("👁️ 遮罩图显示"), isOverlayVisible ? L("当前显示中") : L("当前已隐藏"), "#10B981", isOverlayVisible, true, d, v -> {
+                    isOverlayVisible = !isOverlayVisible; invalidate(); dialog.dismiss(); showMainMenu();
+                })));
+        tabVisual.addView(createFgCard(L("⏱️ 面板自动隐藏设置"), L("无操作时自动淡出虚拟按键，提升格斗视野"), "#38BDF8", false, false, d, v -> { showAutoHideSettingsDialog(); dialog.dismiss(); }));
 
-        // 【新增：定时休眠功能入口】
-        layout.addView(createMenuButton(L("⏳ 设置定时休眠 (倒计时暂停并息屏)"), v -> { 
-            showSleepTimerDialog(); 
-            dialog.dismiss(); 
+        // Tab 2: 外设与系统
+        final LinearLayout tabSystem = new LinearLayout(getContext());
+        tabSystem.setOrientation(LinearLayout.VERTICAL);
+        tabSystem.addView(createFgCard(L("💻 进入桌面模式"), L("整合包管理 / 角色模组 / 技能移植工作台"), "#00E5FF", false, false, d, v -> {
+            if (getContext() instanceof SDLActivity) ((SDLActivity) getContext()).toggleDesktopMode(true);
+            dialog.dismiss();
         }));
+        tabSystem.addView(createFgRow(d,
+                createFgCard(L("🎮 物理手柄专区"), L("映射与外设调校"), "#A855F7", false, false, d, v -> { showGamepadSettingsDialog(); dialog.dismiss(); }),
+                createFgCard(L("⚙️ 全局设置配置"), L("震动/触控参数"), "#38BDF8", false, false, d, v -> { showVibrationSettingsDialog(); dialog.dismiss(); })));
+        tabSystem.addView(createFgRow(d,
+                createFgCard(L("📁 重选游戏目录"), L("切换数据路径"), "#F59E0B", false, false, d, v -> { if (getContext() instanceof SDLActivity) ((SDLActivity) getContext()).checkAndPickFolder(); dialog.dismiss(); }),
+                createFgCard(L("📂 启动重选目录"), alwaysAskFolder ? L("每次询问") : L("自动进上次"), "#10B981", alwaysAskFolder, true, d, v -> {
+                    alwaysAskFolder = !alwaysAskFolder; saveConfig();
+                    Toast.makeText(getContext(), alwaysAskFolder ? L("已开启: 每次启动/更新都会提示选择目录") : L("已关闭: 启动时将直接进入上次的目录"), Toast.LENGTH_SHORT).show();
+                    dialog.dismiss(); showMainMenu();
+                })));
+        tabSystem.addView(createFgRow(d,
+                createFgCard(L("🌐 导入语言补丁"), L("加载 .json 汉化"), "#06B6D4", false, false, d, v -> {
+                    android.app.Activity activity = (android.app.Activity) getContext();
+                    FileActionFragment fragment = new FileActionFragment();
+                    android.os.Bundle args = new android.os.Bundle();
+                    args.putInt("action_type", 3);
+                    fragment.setArguments(args);
+                    activity.getFragmentManager().beginTransaction().add(fragment, "file_action").commitAllowingStateLoss();
+                    dialog.dismiss();
+                }),
+                createFgCard(L("⏳ 定时休眠"), L("倒计时暂停息屏"), "#EF4444", false, false, d, v -> { showSleepTimerDialog(); dialog.dismiss(); })));
 
+        contentHost.addView(layout);
+        contentHost.addView(tabVisual);
+        contentHost.addView(tabSystem);
 
-        scroll.addView(layout);
+        final Runnable updateTabs = () -> {
+            layout.setVisibility(mainMenuTab == 0 ? View.VISIBLE : View.GONE);
+            tabVisual.setVisibility(mainMenuTab == 1 ? View.VISIBLE : View.GONE);
+            tabSystem.setVisibility(mainMenuTab == 2 ? View.VISIBLE : View.GONE);
+            styleFgTabBtn(tabBtn0, mainMenuTab == 0, d);
+            styleFgTabBtn(tabBtn1, mainMenuTab == 1, d);
+            styleFgTabBtn(tabBtn2, mainMenuTab == 2, d);
+        };
+        tabBtn0.setOnClickListener(v -> { mainMenuTab = 0; updateTabs.run(); });
+        tabBtn1.setOnClickListener(v -> { mainMenuTab = 1; updateTabs.run(); });
+        tabBtn2.setOnClickListener(v -> { mainMenuTab = 2; updateTabs.run(); });
+        updateTabs.run();
+
+        scroll.addView(contentHost);
         rootLayout.addView(scroll);
         dialog.setContentView(rootLayout);
-        setupMovableDialog(dialog, dragHandle);
+        setupMovableDialog(dialog, headerBar);
         dialog.show();
+    }
+
+    private TextView createFgTabBtn(String text, boolean active, float d) {
+        TextView tv = new TextView(getContext());
+        tv.setText(text);
+        tv.setGravity(android.view.Gravity.CENTER);
+        tv.setSingleLine(true);
+        tv.setTextSize(Math.max(11f, dialogTextSize - 1f));
+        tv.setTypeface(null, Typeface.BOLD);
+        tv.setPadding((int)(6 * d), (int)(7 * d), (int)(6 * d), (int)(7 * d));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp.setMargins((int)(3 * d), 0, (int)(3 * d), 0);
+        tv.setLayoutParams(lp);
+        styleFgTabBtn(tv, active, d);
+        return tv;
+    }
+
+    private void styleFgTabBtn(TextView tv, boolean active, float d) {
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setCornerRadius(10 * d);
+        if (active) {
+            bg.setColor(Color.argb(190, 0, 175, 220));
+            bg.setStroke((int)(1.5f * d), Color.parseColor("#7DF9FF"));
+            tv.setTextColor(Color.WHITE);
+        } else {
+            bg.setColor(Color.argb(95, 18, 25, 40));
+            bg.setStroke((int)(1 * d), Color.argb(70, 255, 255, 255));
+            tv.setTextColor(dialogTextColor);
+        }
+        tv.setBackground(bg);
+    }
+
+    private LinearLayout createFgRow(float d, View left, View right) {
+        LinearLayout row = new LinearLayout(getContext());
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams lpL = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        lpL.setMargins(0, (int)(4 * d), (int)(4 * d), (int)(4 * d));
+        LinearLayout.LayoutParams lpR = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        lpR.setMargins((int)(4 * d), (int)(4 * d), 0, (int)(4 * d));
+        row.addView(left, lpL);
+        row.addView(right, lpR);
+        return row;
+    }
+
+    private LinearLayout createFgCard(String title, String sub, String accentHex, boolean isOn, boolean showBadge, float d, View.OnClickListener listener) {
+        LinearLayout card = new LinearLayout(getContext());
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        card.setPadding((int)(10 * d), (int)(9 * d), (int)(10 * d), (int)(9 * d));
+        int accent = Color.parseColor(accentHex);
+
+        android.graphics.drawable.GradientDrawable normalBg = new android.graphics.drawable.GradientDrawable();
+        normalBg.setCornerRadius(12 * d);
+        normalBg.setColor(isOn ? Color.argb(125, 14, 58, 52) : Color.argb(120, 16, 22, 36));
+        normalBg.setStroke((int)(1.2f * d), isOn ? Color.argb(200, 16, 185, 129) : Color.argb(80, Color.red(accent), Color.green(accent), Color.blue(accent)));
+
+        android.graphics.drawable.GradientDrawable pressedBg = new android.graphics.drawable.GradientDrawable();
+        pressedBg.setCornerRadius(12 * d);
+        pressedBg.setColor(Color.argb(170, Color.red(accent), Color.green(accent), Color.blue(accent)));
+        pressedBg.setStroke((int)(1.5f * d), Color.WHITE);
+
+        android.graphics.drawable.StateListDrawable sld = new android.graphics.drawable.StateListDrawable();
+        sld.addState(new int[]{android.R.attr.state_pressed}, pressedBg);
+        sld.addState(new int[]{}, normalBg);
+        card.setBackground(sld);
+
+        View bar = new View(getContext());
+        android.graphics.drawable.GradientDrawable barBg = new android.graphics.drawable.GradientDrawable();
+        barBg.setColor(isOn ? Color.parseColor("#10B981") : accent);
+        barBg.setCornerRadius(3 * d);
+        bar.setBackground(barBg);
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams((int)(3.5f * d), (int)(26 * d));
+        barLp.setMargins(0, 0, (int)(8 * d), 0);
+        card.addView(bar, barLp);
+
+        LinearLayout textCol = new LinearLayout(getContext());
+        textCol.setOrientation(LinearLayout.VERTICAL);
+        TextView tvTitle = new TextView(getContext());
+        tvTitle.setText(title);
+        tvTitle.setTextColor(dialogTextColor);
+        tvTitle.setTextSize(dialogTextSize);
+        tvTitle.setTypeface(null, Typeface.BOLD);
+        tvTitle.setSingleLine(true);
+        tvTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        textCol.addView(tvTitle);
+
+        TextView tvSub = new TextView(getContext());
+        tvSub.setText(sub);
+        tvSub.setTextColor(Color.argb(185, Color.red(dialogTextColor), Color.green(dialogTextColor), Color.blue(dialogTextColor)));
+        tvSub.setTextSize(Math.max(10f, dialogTextSize - 3f));
+        tvSub.setSingleLine(true);
+        tvSub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        textCol.addView(tvSub);
+        card.addView(textCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        if (showBadge) {
+            TextView pill = new TextView(getContext());
+            pill.setText(isOn ? "ON" : "OFF");
+            pill.setTextColor(isOn ? Color.WHITE : Color.parseColor("#94A3B8"));
+            pill.setTextSize(10f);
+            pill.setTypeface(null, Typeface.BOLD);
+            pill.setPadding((int)(6 * d), (int)(2 * d), (int)(6 * d), (int)(2 * d));
+            android.graphics.drawable.GradientDrawable pillBg = new android.graphics.drawable.GradientDrawable();
+            pillBg.setCornerRadius(8 * d);
+            pillBg.setColor(isOn ? Color.parseColor("#10B981") : Color.argb(120, 51, 65, 85));
+            pill.setBackground(pillBg);
+            card.addView(pill);
+        }
+
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardLp.setMargins(0, (int)(4 * d), 0, (int)(4 * d));
+        card.setLayoutParams(cardLp);
+        card.setClickable(true);
+        card.setOnClickListener(listener);
+        return card;
     }
 
     private Button createMenuButton(String text, View.OnClickListener listener) {
         Button btn = new Button(getContext());
         btn.setText(text);
         btn.setTextColor(dialogTextColor);
-        btn.setBackgroundColor(Color.parseColor("#33ffffff")); // 半透明底色
+        btn.setAllCaps(false);
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setColor(Color.argb(115, 18, 25, 40));
+        bg.setCornerRadius(16f);
+        bg.setStroke(2, Color.argb(95, 0, 229, 255));
+        btn.setBackground(bg);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         params.setMargins(0, 10, 0, 10);
         btn.setLayoutParams(params);
@@ -2827,22 +3023,28 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
     }
     // 【注意】这里需要配合在 SDLActivity 里写一个 pickFolderForPreset 的底层方法来实现系统文件夹选择，如果 SDL 那边还没写，我会帮你处理。
 
-    // 动态生成弹窗背景（支持纯色+透明度，或图片+透明度+圆角）
+    // 动态生成弹窗背景（支持自定义图片/纯色/透明度 + 格斗游戏微光边框）
     private android.graphics.drawable.Drawable getCustomDialogBackground() {
         if (dialogBgBitmap != null && !dialogBgBitmap.isRecycled()) {
             return new android.graphics.drawable.Drawable() {
                 Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
                 Paint dimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
                 {
                     android.graphics.BitmapShader shader = new android.graphics.BitmapShader(dialogBgBitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
                     paint.setShader(shader);
                     paint.setAlpha(dialogBgAlpha);
-                    dimPaint.setColor(Color.argb((int)(dialogBgAlpha * 0.4f), 0, 0, 0)); 
+                    dimPaint.setColor(Color.argb((int)(dialogBgAlpha * 0.45f), 8, 12, 22));
+                    strokePaint.setStyle(Paint.Style.STROKE);
+                    strokePaint.setStrokeWidth(3f);
+                    strokePaint.setColor(Color.argb(150, 0, 229, 255));
                 }
                 @Override public void draw(Canvas canvas) {
                     RectF rect = new RectF(getBounds());
-                    canvas.drawRoundRect(rect, 35f, 35f, paint);
-                    canvas.drawRoundRect(rect, 35f, 35f, dimPaint);
+                    canvas.drawRoundRect(rect, 30f, 30f, paint);
+                    canvas.drawRoundRect(rect, 30f, 30f, dimPaint);
+                    RectF border = new RectF(rect.left + 1.5f, rect.top + 1.5f, rect.right - 1.5f, rect.bottom - 1.5f);
+                    canvas.drawRoundRect(border, 29f, 29f, strokePaint);
                 }
                 @Override public void setAlpha(int alpha) {}
                 @Override public void setColorFilter(android.graphics.ColorFilter colorFilter) {}
@@ -2851,7 +3053,8 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
         } else {
             android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
             bg.setColor(Color.argb(dialogBgAlpha, Color.red(dialogBgColor), Color.green(dialogBgColor), Color.blue(dialogBgColor)));
-            bg.setCornerRadius(35f);
+            bg.setCornerRadius(30f);
+            bg.setStroke(3, Color.argb(145, 0, 229, 255));
             return bg;
         }
     }
