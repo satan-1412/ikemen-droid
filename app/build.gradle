@@ -10,7 +10,7 @@ else {
 android {
     aaptOptions {
         // 【极限修复】：禁止压缩所有引擎相关格式，彻底解决首次运行解压闪退和空文件夹问题！
-        noCompress 'txr', 'sff', 'snd', 'def', 'cns', 'st', 'stc', 'cmd', 'mp3', 'ogg', 'wav', 'lua', 'ttf', 'font', 'fnt'
+        noCompress 'txr', 'sff', 'snd', 'def', 'cns', 'st', 'stc', 'cmd', 'zss', 'air', 'act', 'ini', 'json', 'mp3', 'ogg', 'wav', 'flac', 'lua', 'ttf', 'font', 'fnt'
     }
     if (buildAsApplication) {
         namespace "org.ikemen_engine.ikemen_go"
@@ -122,9 +122,10 @@ task downloadOfflineAssets {
         ]
         
         downloads.each { url, destFile ->
-            if (destFile.exists()) { destFile.delete() }
-            println "Downloading: " + destFile.name
-            ant.get(src: url, dest: destFile)
+            if (!destFile.exists() || destFile.length() == 0) {
+                println "Downloading: " + destFile.name
+                ant.get(src: url, dest: destFile)
+            }
         }
     }
 }
