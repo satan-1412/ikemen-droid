@@ -592,21 +592,17 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
             } catch (Throwable ignored) {}
 
             if (is64Bit) {
-                long safeAvailMB = Math.max(0L, availMB - threshMB) / 2L;
-                long totalCapMB = (totalMB * 35L) / 100L;
-                long limitMB = Math.max(1024L, Math.min(safeAvailMB, totalCapMB));
-                String gogc = (limitMB >= 5120L) ? "300" : (limitMB >= 3072L ? "250" : (limitMB >= 2048L ? "200" : "150"));
+                long limitMB = Math.max(4096L, (totalMB * 85L) / 100L);
                 System.setProperty("SDL_THREAD_STACK_SIZE", "8388608");
-                android.system.Os.setenv("GOGC", gogc, true);
+                android.system.Os.setenv("GOGC", "100", true);
                 android.system.Os.setenv("GOMEMLIMIT", limitMB + "MiB", true);
-                Log.i(TAG, "IkemenGO 64-bit Dynamic Mem: total=" + totalMB + "MB avail=" + availMB + "MB -> GOMEMLIMIT=" + limitMB + "MiB GOGC=" + gogc);
+                Log.i(TAG, "IkemenGO 64-bit Full Mem: total=" + totalMB + "MB -> GOMEMLIMIT=" + limitMB + "MiB GOGC=100");
             } else {
-                long limitMB = Math.max(256L, Math.min(availMB / 4L, 512L));
+                long limitMB = Math.min(1536L, Math.max(768L, (totalMB * 60L) / 100L));
                 System.setProperty("SDL_THREAD_STACK_SIZE", "4194304");
-                android.system.Os.setenv("GOGC", "90", true);
-                android.system.Os.setenv("GOMAXPROCS", "4", true);
+                android.system.Os.setenv("GOGC", "60", true);
                 android.system.Os.setenv("GOMEMLIMIT", limitMB + "MiB", true);
-                Log.i(TAG, "IkemenGO 32-bit Stable Mem: avail=" + availMB + "MB -> GOMEMLIMIT=" + limitMB + "MiB");
+                Log.i(TAG, "IkemenGO 32-bit Full Mem: total=" + totalMB + "MB -> GOMEMLIMIT=" + limitMB + "MiB GOGC=60");
             }
         } catch (Exception e) {
             Log.e(TAG, "Failed to set Go/SDL environment: " + e.getMessage());
@@ -697,24 +693,25 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         if (is64BitDisplay && Build.VERSION.SDK_INT >= 23) {
             try {
                 Display display = getWindowManager().getDefaultDisplay();
+                Display.Mode curMode = display.getMode();
+                Display.Mode bestMode = curMode;
                 Display.Mode[] modes = display.getSupportedModes();
-                Display.Mode bestMode = null;
-                for (Display.Mode m : modes) {
-                    if (bestMode == null) {
-                        bestMode = m;
-                    } else {
-                        long areaM = (long) m.getPhysicalWidth() * m.getPhysicalHeight();
-                        long areaB = (long) bestMode.getPhysicalWidth() * bestMode.getPhysicalHeight();
-                        if (areaM > areaB || (areaM == areaB && m.getRefreshRate() > bestMode.getRefreshRate())) {
+                if (curMode != null && modes != null) {
+                    for (Display.Mode m : modes) {
+                        if (m.getPhysicalWidth() == curMode.getPhysicalWidth()
+                                && m.getPhysicalHeight() == curMode.getPhysicalHeight()
+                                && m.getRefreshRate() > bestMode.getRefreshRate()) {
                             bestMode = m;
                         }
                     }
                 }
                 if (bestMode != null) {
-                    WindowManager.LayoutParams lp = getWindow().getAttributes();
-                    lp.preferredDisplayModeId = bestMode.getModeId();
-                    getWindow().setAttributes(lp);
                     targetHz = bestMode.getRefreshRate();
+                    if (curMode == null || bestMode.getModeId() != curMode.getModeId()) {
+                        WindowManager.LayoutParams lp = getWindow().getAttributes();
+                        lp.preferredDisplayModeId = bestMode.getModeId();
+                        getWindow().setAttributes(lp);
+                    }
                 }
             } catch (Throwable ignored) {}
         }
@@ -787,9 +784,20 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
             mUIHandler.postDelayed(hideRunnable, dynamicGamepad.autoHideSeconds * 1000L);
         }
 
+        try {
+            Window w = getWindow();
+            w.setStatusBarColor(Color.TRANSPARENT);
+            w.setNavigationBarColor(Color.TRANSPARENT);
+            if (Build.VERSION.SDK_INT >= 28) {
+                WindowManager.LayoutParams wlp = w.getAttributes();
+                wlp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                w.setAttributes(wlp);
+            }
+        } catch (Throwable ignored) {}
+
         setContentView(rootLayout);
 
-        setWindowStyle(false);
+        setWindowStyle(true);
 
         View dv = getWindow().getDecorView();
         dv.setOnSystemUiVisibilityChangeListener(this);
@@ -1457,6 +1465,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
 
            SDLActivity.handleNativeState();
            nativeFocusChanged(true);
+           setWindowStyle(true);
 
         } else {
            nativeFocusChanged(false);
@@ -1482,7 +1491,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
     @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
-        if (!SDLActivity.mBrokenLibraries && level >= TRIM_MEMORY_RUNNING_CRITICAL) {
+        if (!SDLActivity.mBrokenLibraries && (level == TRIM_MEMORY_RUNNING_CRITICAL || level == TRIM_MEMORY_COMPLETE)) {
             SDLActivity.nativeLowMemory();
         }
     }
@@ -1695,34 +1704,33 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
                 }
                 break;
             case COMMAND_CHANGE_WINDOW_STYLE:
-                if (Build.VERSION.SDK_INT >= 19 /* Android 4.4 (KITKAT) */) {
+                if (Build.VERSION.SDK_INT >= 19) {
                     if (context instanceof Activity) {
                         Window window = ((Activity) context).getWindow();
                         if (window != null) {
-                            if ((msg.obj instanceof Integer) && ((Integer) msg.obj != 0)) {
-                                int flags = View.SYSTEM_UI_FLAG_FULLSCREEN |
-                                        View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
-                                        View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY |
-                                        View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN |
-                                        View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION |
-                                        View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.INVISIBLE;
-                                window.getDecorView().setSystemUiVisibility(flags);
-                                window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-                                window.clearFlags(WindowManager.LayoutParams.FLAG_FORCE_NOT_FULLSCREEN);
-                                SDLActivity.mFullscreenModeActive = true;
-                            } else {
-                                int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_VISIBLE;
-                                window.getDecorView().setSystemUiVisibility(flags);
-                                window.addFlags(WindowManager.LayoutParams.FLAG_FORCE_NOT_FULLSCREEN);
-                                window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-                                SDLActivity.mFullscreenModeActive = false;
+                            int flags = View.SYSTEM_UI_FLAG_FULLSCREEN |
+                                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
+                                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY |
+                                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN |
+                                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION |
+                                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE;
+                            window.getDecorView().setSystemUiVisibility(flags);
+                            window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_FORCE_NOT_FULLSCREEN);
+                            window.setStatusBarColor(Color.TRANSPARENT);
+                            window.setNavigationBarColor(Color.TRANSPARENT);
+                            if (Build.VERSION.SDK_INT >= 30) {
+                                try {
+                                    window.setDecorFitsSystemWindows(false);
+                                    android.view.WindowInsetsController ic = window.getInsetsController();
+                                    if (ic != null) {
+                                        ic.hide(android.view.WindowInsets.Type.statusBars() | android.view.WindowInsets.Type.navigationBars());
+                                        ic.setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                                    }
+                                } catch (Throwable ignored) {}
                             }
-                            if (Build.VERSION.SDK_INT >= 28 /* Android 9 (Pie) */) {
-                                window.getAttributes().layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-                            }
+                            SDLActivity.mFullscreenModeActive = true;
                         }
-                    } else {
-                        Log.e(TAG, "error handling message, getContext() returned no Activity");
                     }
                 }
                 break;
@@ -2325,15 +2333,24 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
     private final Runnable rehideSystemUi = new Runnable() {
         @Override
         public void run() {
-            if (Build.VERSION.SDK_INT >= 19 /* Android 4.4 (KITKAT) */) {
+            if (Build.VERSION.SDK_INT >= 19) {
+                Window w = SDLActivity.this.getWindow();
                 int flags = View.SYSTEM_UI_FLAG_FULLSCREEN |
                         View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
                         View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY |
                         View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN |
                         View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION |
-                        View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.INVISIBLE;
-
-                SDLActivity.this.getWindow().getDecorView().setSystemUiVisibility(flags);
+                        View.SYSTEM_UI_FLAG_LAYOUT_STABLE;
+                w.getDecorView().setSystemUiVisibility(flags);
+                if (Build.VERSION.SDK_INT >= 30) {
+                    try {
+                        android.view.WindowInsetsController ic = w.getInsetsController();
+                        if (ic != null) {
+                            ic.hide(android.view.WindowInsets.Type.statusBars() | android.view.WindowInsets.Type.navigationBars());
+                            ic.setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                        }
+                    } catch (Throwable ignored) {}
+                }
             }
         }
     };
