@@ -230,8 +230,9 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
 
 
     static {
-//        System.setProperty("SDL_HIDAPI_IGNORE_DEVICES", "1");
-        System.loadLibrary("main"); // match the Go shared lib name, usually libmain.so
+        try {
+            System.loadLibrary("main");
+        } catch (UnsatisfiedLinkError ignored) {}
     }
     public static native void nativeOnSDLReady(String path);
     private static final String TAG = "SDL";
@@ -574,25 +575,38 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
             // Stop Go from using SIGURG (the Android 14 crasher)
             android.system.Os.setenv("GODEBUG", "asyncpreemptoff=1", true);
 
-            // [性能与内存优化] 动态识别处理器架构
-            String arch = System.getProperty("os.arch");
-            boolean is64Bit = arch != null && (arch.contains("aarch64") || arch.contains("arm64"));
+            boolean is64Bit = (Build.VERSION.SDK_INT >= 23)
+                    ? android.os.Process.is64Bit()
+                    : (System.getProperty("os.arch") != null && (System.getProperty("os.arch").contains("aarch64") || System.getProperty("os.arch").contains("arm64")));
+
+            long totalMB = 4096L, availMB = 2048L, threshMB = 256L;
+            try {
+                android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+                if (am != null) {
+                    android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
+                    am.getMemoryInfo(mi);
+                    totalMB = mi.totalMem / (1024L * 1024L);
+                    availMB = mi.availMem / (1024L * 1024L);
+                    threshMB = mi.threshold / (1024L * 1024L);
+                }
+            } catch (Throwable ignored) {}
 
             if (is64Bit) {
-                // 【64位狂暴模式】：8MB 安全栈空间防止 OOM。GOGC=200 降低回收频率，让游戏无限制占用大内存换取极致性能！
-                System.setProperty("SDL_THREAD_STACK_SIZE", "8388608"); 
-                android.system.Os.setenv("GOGC", "200", true);
-                // 解除软限制，警告 Go 引擎可以使用更多系统内存
-                android.system.Os.setenv("GOMEMLIMIT", "2048MiB", true); 
-                Log.i(TAG, "IkemenGO: Running in 64-bit Extreme Performance Mode");
+                long safeAvailMB = Math.max(0L, availMB - threshMB) / 2L;
+                long totalCapMB = (totalMB * 35L) / 100L;
+                long limitMB = Math.max(1024L, Math.min(safeAvailMB, totalCapMB));
+                String gogc = (limitMB >= 5120L) ? "300" : (limitMB >= 3072L ? "250" : (limitMB >= 2048L ? "200" : "150"));
+                System.setProperty("SDL_THREAD_STACK_SIZE", "8388608");
+                android.system.Os.setenv("GOGC", gogc, true);
+                android.system.Os.setenv("GOMEMLIMIT", limitMB + "MiB", true);
+                Log.i(TAG, "IkemenGO 64-bit Dynamic Mem: total=" + totalMB + "MB avail=" + availMB + "MB -> GOMEMLIMIT=" + limitMB + "MiB GOGC=" + gogc);
             } else {
-                // 【32位狂暴模式】：放弃保守兼容，跑满 32 位性能！
-                // 提升栈空间到 4MB 防巨型脚本栈溢出，GOGC=150 减少垃圾回收引起的卡顿和闪退
+                long limitMB = Math.max(256L, Math.min(availMB / 4L, 512L));
                 System.setProperty("SDL_THREAD_STACK_SIZE", "4194304");
-                android.system.Os.setenv("GOGC", "150", true);
-                // 给 32 位也放开部分物理内存软限
-                android.system.Os.setenv("GOMEMLIMIT", "1024MiB", true); 
-                Log.i(TAG, "IkemenGO: Running in 32-bit Extreme Performance Mode (Abandoning Conservative)");
+                android.system.Os.setenv("GOGC", "90", true);
+                android.system.Os.setenv("GOMAXPROCS", "4", true);
+                android.system.Os.setenv("GOMEMLIMIT", limitMB + "MiB", true);
+                Log.i(TAG, "IkemenGO 32-bit Stable Mem: avail=" + availMB + "MB -> GOMEMLIMIT=" + limitMB + "MiB");
             }
         } catch (Exception e) {
             Log.e(TAG, "Failed to set Go/SDL environment: " + e.getMessage());
@@ -678,17 +692,43 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         mSurface = createSDLSurface(this);
         mSurface.setZOrderOnTop(false);
         mSurface.setZOrderMediaOverlay(true);
+        float targetHz = 60.0f;
+        final boolean is64BitDisplay = (Build.VERSION.SDK_INT >= 23) && android.os.Process.is64Bit();
+        if (is64BitDisplay && Build.VERSION.SDK_INT >= 23) {
+            try {
+                Display display = getWindowManager().getDefaultDisplay();
+                Display.Mode[] modes = display.getSupportedModes();
+                Display.Mode bestMode = null;
+                for (Display.Mode m : modes) {
+                    if (bestMode == null) {
+                        bestMode = m;
+                    } else {
+                        long areaM = (long) m.getPhysicalWidth() * m.getPhysicalHeight();
+                        long areaB = (long) bestMode.getPhysicalWidth() * bestMode.getPhysicalHeight();
+                        if (areaM > areaB || (areaM == areaB && m.getRefreshRate() > bestMode.getRefreshRate())) {
+                            bestMode = m;
+                        }
+                    }
+                }
+                if (bestMode != null) {
+                    WindowManager.LayoutParams lp = getWindow().getAttributes();
+                    lp.preferredDisplayModeId = bestMode.getModeId();
+                    getWindow().setAttributes(lp);
+                    targetHz = bestMode.getRefreshRate();
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        final float finalTargetHz = is64BitDisplay ? targetHz : 60.0f;
         if (mSurface.getHolder() != null) {
-            // 强制启用 32 位 RGBA_8888 真彩色缓冲，消除渐变与暗部色阶断层
             mSurface.getHolder().setFormat(android.graphics.PixelFormat.RGBA_8888);
             if (Build.VERSION.SDK_INT >= 30) {
                 mSurface.getHolder().addCallback(new android.view.SurfaceHolder.Callback() {
                     @Override
                     public void surfaceCreated(android.view.SurfaceHolder holder) {
                         try {
-                            // 通知系统合成器优先按整数倍刷新周期对齐（如 120Hz），消除 90Hz 屏幕下的 3:2 下拉抖动，且不限制超 60 帧主程序渲染
-                            holder.getSurface().setFrameRate(60.0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
-                        } catch ( Throwable ignored ) {}
+                            holder.getSurface().setFrameRate(finalTargetHz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+                        } catch (Throwable ignored) {}
                     }
                     @Override public void surfaceChanged(android.view.SurfaceHolder holder, int format, int width, int height) {}
                     @Override public void surfaceDestroyed(android.view.SurfaceHolder holder) {}
@@ -806,30 +846,30 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
 
     @Override
     public boolean dispatchTouchEvent(MotionEvent ev) {
-        int action = ev.getAction();
-                if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) {
-            if (mLayout != null) {
+        int action = ev.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            if (action == MotionEvent.ACTION_DOWN && mLayout != null) {
                 ViewGroup root = (ViewGroup) mLayout.getParent();
-                int lastChildIndex = root.getChildCount() - 1;
-
-                if (mLayout.getVisibility() != View.VISIBLE || root.getChildAt(lastChildIndex) != mLayout) {
-                    mLayout.setVisibility(View.VISIBLE);
-                    mLayout.bringToFront();
-                    root.requestLayout();
+                if (root != null) {
+                    int lastChildIndex = root.getChildCount() - 1;
+                    if (mLayout.getVisibility() != View.VISIBLE || root.getChildAt(lastChildIndex) != mLayout) {
+                        mLayout.setVisibility(View.VISIBLE);
+                        mLayout.bringToFront();
+                        root.requestLayout();
+                    }
                 }
             }
-            
             mUIHandler.removeCallbacks(hideRunnable);
-            
-            if (DynamicGamepadView.instance != null) {
-                if (DynamicGamepadView.instance.isAutoHideEnabled) {
-                    mUIHandler.postDelayed(hideRunnable, DynamicGamepadView.instance.autoHideSeconds * 1000L);
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                if (DynamicGamepadView.instance != null) {
+                    if (DynamicGamepadView.instance.isAutoHideEnabled) {
+                        mUIHandler.postDelayed(hideRunnable, DynamicGamepadView.instance.autoHideSeconds * 1000L);
+                    }
+                } else {
+                    mUIHandler.postDelayed(hideRunnable, 5000);
                 }
-            } else {
-                mUIHandler.postDelayed(hideRunnable, 5000);
             }
         }
-        
         return super.dispatchTouchEvent(ev);
     }
 
@@ -1440,6 +1480,14 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
     }
 
     @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (!SDLActivity.mBrokenLibraries && level >= TRIM_MEMORY_RUNNING_CRITICAL) {
+            SDLActivity.nativeLowMemory();
+        }
+    }
+
+    @Override
     public void onConfigurationChanged(Configuration newConfig) {
         Log.v(TAG, "onConfigurationChanged()");
         super.onConfigurationChanged(newConfig);
@@ -1607,7 +1655,6 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
             if (mSurface != null && mSurface.mIsSurfaceReady && mHasFocus && mIsResumedCalled) {
                 if (mSDLThread == null) {
                     mSDLThread = new Thread(new SDLMain(), "SDLThread");
-                    mSurface.enableSensor(Sensor.TYPE_ACCELEROMETER, true);
                     mSDLThread.start();
                 } else {
                     nativeResume();

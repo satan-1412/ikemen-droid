@@ -89,6 +89,16 @@ public class SDLAudioManager {
                 audioFormat = AudioFormat.ENCODING_PCM_FLOAT;
             }
             if (desiredChannels < 2) desiredChannels = 2;
+            if (mContext != null) {
+                try {
+                    AudioManager am = (AudioManager) mContext.getSystemService(Context.AUDIO_SERVICE);
+                    String nativeRate = (am != null) ? am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE) : null;
+                    if (nativeRate != null) {
+                        int hwRate = Integer.parseInt(nativeRate);
+                        if (hwRate >= 44100 && hwRate <= 192000) sampleRate = hwRate;
+                    }
+                } catch (Exception ignored) {}
+            }
         } else if (!isCapture) {
             Log.v(TAG, "Arch: 32-bit detected. Enabling Stable Safe Mode.");
             audioFormat = AudioFormat.ENCODING_PCM_16BIT;
@@ -203,7 +213,7 @@ public class SDLAudioManager {
                 }
 
                 if (Build.VERSION.SDK_INT >= 24 && deviceId != 0) {
-                    mAudioRecord.setPreferredDevice(getOutputAudioDeviceInfo(deviceId));
+                    mAudioRecord.setPreferredDevice(getInputAudioDeviceInfo(deviceId));
                 }
 
                 mAudioRecord.startRecording();
@@ -220,45 +230,52 @@ public class SDLAudioManager {
                 // =========================================================
                 if (Build.VERSION.SDK_INT >= 26) {
                     AudioAttributes attributes = new AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_GAME) // 声明为游戏音频
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION) // 强化打击音效优先级
+                            .setUsage(AudioAttributes.USAGE_GAME)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                             .build();
-                    AudioFormat format = new AudioFormat.Builder()
-                            .setSampleRate(sampleRate)
-                            .setChannelMask(channelConfig)
-                            .setEncoding(audioFormat)
-                            .build();
-                    mAudioTrack = new AudioTrack.Builder()
-                            .setAudioAttributes(attributes)
-                            .setAudioFormat(format)
-                            .setBufferSizeInBytes(desiredFrames * frameSize)
-                            .setTransferMode(AudioTrack.MODE_STREAM)
-                            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY) // 核心：请求底层极低延迟
-                            .build();
-                } else if (Build.VERSION.SDK_INT >= 21) {
+                    int[] tryEncodings = (audioFormat == AudioFormat.ENCODING_PCM_FLOAT)
+                            ? new int[]{AudioFormat.ENCODING_PCM_FLOAT, AudioFormat.ENCODING_PCM_16BIT, AudioFormat.ENCODING_PCM_16BIT}
+                            : new int[]{AudioFormat.ENCODING_PCM_16BIT, AudioFormat.ENCODING_PCM_16BIT};
+                    int[] tryModes = (audioFormat == AudioFormat.ENCODING_PCM_FLOAT)
+                            ? new int[]{AudioTrack.PERFORMANCE_MODE_LOW_LATENCY, AudioTrack.PERFORMANCE_MODE_LOW_LATENCY, AudioTrack.PERFORMANCE_MODE_NONE}
+                            : new int[]{AudioTrack.PERFORMANCE_MODE_LOW_LATENCY, AudioTrack.PERFORMANCE_MODE_NONE};
+                    for (int t = 0; t < tryEncodings.length; t++) {
+                        try {
+                            int enc = tryEncodings[t];
+                            int fs = ((enc == AudioFormat.ENCODING_PCM_FLOAT) ? 4 : 2) * desiredChannels;
+                            int minB = Math.max(AudioTrack.getMinBufferSize(sampleRate, channelConfig, enc), desiredFrames * fs);
+                            AudioFormat fmt = new AudioFormat.Builder()
+                                    .setSampleRate(sampleRate).setChannelMask(channelConfig).setEncoding(enc).build();
+                            AudioTrack track = new AudioTrack.Builder()
+                                    .setAudioAttributes(attributes).setAudioFormat(fmt)
+                                    .setBufferSizeInBytes(minB).setTransferMode(AudioTrack.MODE_STREAM)
+                                    .setPerformanceMode(tryModes[t]).build();
+                            if (track.getState() == AudioTrack.STATE_INITIALIZED) {
+                                mAudioTrack = track;
+                                desiredFrames = minB / fs;
+                                break;
+                            }
+                            track.release();
+                        } catch (Throwable ignored) {}
+                    }
+                } else {
                     AudioAttributes attributes = new AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_GAME)
                             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                             .build();
                     AudioFormat format = new AudioFormat.Builder()
-                            .setSampleRate(sampleRate)
-                            .setChannelMask(channelConfig)
-                            .setEncoding(audioFormat)
-                            .build();
+                            .setSampleRate(sampleRate).setChannelMask(channelConfig).setEncoding(audioFormat).build();
                     mAudioTrack = new AudioTrack(attributes, format, desiredFrames * frameSize, AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE);
-                } else {
-                    mAudioTrack = new AudioTrack(AudioManager.STREAM_MUSIC, sampleRate, channelConfig, audioFormat, desiredFrames * frameSize, AudioTrack.MODE_STREAM);
                 }
 
-                if (mAudioTrack.getState() != AudioTrack.STATE_INITIALIZED) {
+                if (mAudioTrack == null || mAudioTrack.getState() != AudioTrack.STATE_INITIALIZED) {
                     Log.e(TAG, "Failed during initialization of Audio Track");
-                    mAudioTrack.release();
-                    mAudioTrack = null;
+                    if (mAudioTrack != null) { mAudioTrack.release(); mAudioTrack = null; }
                     return null;
                 }
 
                 if (Build.VERSION.SDK_INT >= 24 && deviceId != 0) {
-                    mAudioTrack.setPreferredDevice(getInputAudioDeviceInfo(deviceId));
+                    mAudioTrack.setPreferredDevice(getOutputAudioDeviceInfo(deviceId));
                 }
 
                 mAudioTrack.play();
@@ -423,7 +440,7 @@ public class SDLAudioManager {
             } else {
                 Thread.currentThread().setName("SDLAudioP" + device_id);
             }
-            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
         } catch (Exception e) {
             Log.v(TAG, "modify thread properties failed " + e.toString());
         }

@@ -253,13 +253,21 @@ import java.util.List;
     public Bitmap overlayBmp1 = null;
     public float overlayX1 = 0, overlayY1 = 0, overlayScaleX1 = 1.0f, overlayScaleY1 = 1.0f;
     public float overlayCurvature1 = 0f; // 【新增】图1的边缘弯曲度
-    private Bitmap movieBuffer1 = null;  // 【新增】图1的GIF缓冲
-    
+    private Bitmap movieBuffer1 = null;
+    private Canvas movieCanvas1 = null;
+    private Bitmap cachedCurved1 = null, cachedCurvedSrc1 = null;
+    private float[] cachedMesh1 = null;
+    private float lastMeshW1 = -1, lastMeshH1 = -1, lastMeshC1 = -1;
+
     public String overlayUri2 = "";
     public Bitmap overlayBmp2 = null;
     public float overlayX2 = 0, overlayY2 = 0, overlayScaleX2 = 1.0f, overlayScaleY2 = 1.0f;
-    public float overlayCurvature2 = 0f; // 【新增】图2的边缘弯曲度
-    private Bitmap movieBuffer2 = null;  // 【新增】图2的GIF缓冲
+    public float overlayCurvature2 = 0f;
+    private Bitmap movieBuffer2 = null;
+    private Canvas movieCanvas2 = null;
+    private Bitmap cachedCurved2 = null, cachedCurvedSrc2 = null;
+    private float[] cachedMesh2 = null;
+    private float lastMeshW2 = -1, lastMeshH2 = -1, lastMeshC2 = -1;
     
     public float overlayRotation1 = 0f; // 遮罩图1旋转角度
     public float overlayRotation2 = 0f; // 遮罩图2旋转角度
@@ -324,6 +332,9 @@ import java.util.List;
         public String keyMapStr = "";
         public List<Integer> keyCodes = new ArrayList<>();
         public boolean isPressed = false;
+        public RadialGradient cachedGrad = null;
+        public float gradCx = -1, gradCy = -1, gradR = -1;
+        public int gradBase = 0, gradDark = 0;
         public String customImageUri = ""; 
         public Bitmap skinBitmap = null;
         public boolean isDirectional = false; 
@@ -1027,25 +1038,32 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
                         if (movieStart1 == 0) movieStart1 = now;
                         int dur = overlayMovie1.duration(); if (dur == 0) dur = 1000;
                         overlayMovie1.setTime((int)((now - movieStart1) % dur));
-                        invalidate();
+                        postInvalidateDelayed(33);
                     }
 
-                    if (overlayCurvature1 > 0) { // 启用图片弯曲
-                        float[] mesh = generateOverlayMesh(finalW, finalH, overlayCurvature1);
+                    if (overlayCurvature1 > 0) {
+                        if (cachedMesh1 == null || lastMeshW1 != finalW || lastMeshH1 != finalH || lastMeshC1 != overlayCurvature1) {
+                            cachedMesh1 = generateOverlayMesh(finalW, finalH, overlayCurvature1);
+                            lastMeshW1 = finalW; lastMeshH1 = finalH; lastMeshC1 = overlayCurvature1;
+                        }
                         canvas.translate(overlayX1, overlayY1);
                         if (overlayMovie1 != null) {
                             if (movieBuffer1 == null || movieBuffer1.getWidth() != (int)rawW || movieBuffer1.getHeight() != (int)rawH) {
                                 if (movieBuffer1 != null) movieBuffer1.recycle();
                                 movieBuffer1 = Bitmap.createBitmap((int)rawW, (int)rawH, Bitmap.Config.ARGB_8888);
+                                movieCanvas1 = new Canvas(movieBuffer1);
                             }
                             movieBuffer1.eraseColor(Color.TRANSPARENT);
-                            Canvas mc = new Canvas(movieBuffer1);
-                            overlayMovie1.draw(mc, 0, 0);
-                            canvas.drawBitmapMesh(movieBuffer1, 20, 20, mesh, 0, null, 0, paintBtn);
+                            overlayMovie1.draw(movieCanvas1, 0, 0);
+                            canvas.drawBitmapMesh(movieBuffer1, 20, 20, cachedMesh1, 0, null, 0, paintBtn);
                         } else if (overlayBmp1 != null) {
-                            Bitmap scaled = Bitmap.createScaledBitmap(overlayBmp1, (int)finalW, (int)finalH, true);
-                            canvas.drawBitmapMesh(scaled, 20, 20, mesh, 0, null, 0, paintBtn);
-                            if (scaled != overlayBmp1) scaled.recycle();
+                            int tw = Math.max(1, (int)finalW), th = Math.max(1, (int)finalH);
+                            if (cachedCurved1 == null || cachedCurvedSrc1 != overlayBmp1 || cachedCurved1.getWidth() != tw || cachedCurved1.getHeight() != th) {
+                                if (cachedCurved1 != null && cachedCurved1 != cachedCurvedSrc1) cachedCurved1.recycle();
+                                cachedCurved1 = Bitmap.createScaledBitmap(overlayBmp1, tw, th, true);
+                                cachedCurvedSrc1 = overlayBmp1;
+                            }
+                            canvas.drawBitmapMesh(cachedCurved1, 20, 20, cachedMesh1, 0, null, 0, paintBtn);
                         }
                         canvas.translate(-overlayX1, -overlayY1);
                     } else { // 常规拉宽拉长
@@ -1084,25 +1102,32 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
                         if (movieStart2 == 0) movieStart2 = now;
                         int dur = overlayMovie2.duration(); if (dur == 0) dur = 1000;
                         overlayMovie2.setTime((int)((now - movieStart2) % dur));
-                        invalidate();
+                        postInvalidateDelayed(33);
                     }
 
                     if (overlayCurvature2 > 0) {
-                        float[] mesh = generateOverlayMesh(finalW, finalH, overlayCurvature2);
+                        if (cachedMesh2 == null || lastMeshW2 != finalW || lastMeshH2 != finalH || lastMeshC2 != overlayCurvature2) {
+                            cachedMesh2 = generateOverlayMesh(finalW, finalH, overlayCurvature2);
+                            lastMeshW2 = finalW; lastMeshH2 = finalH; lastMeshC2 = overlayCurvature2;
+                        }
                         canvas.translate(overlayX2, overlayY2);
                         if (overlayMovie2 != null) {
                             if (movieBuffer2 == null || movieBuffer2.getWidth() != (int)rawW || movieBuffer2.getHeight() != (int)rawH) {
                                 if (movieBuffer2 != null) movieBuffer2.recycle();
                                 movieBuffer2 = Bitmap.createBitmap((int)rawW, (int)rawH, Bitmap.Config.ARGB_8888);
+                                movieCanvas2 = new Canvas(movieBuffer2);
                             }
                             movieBuffer2.eraseColor(Color.TRANSPARENT);
-                            Canvas mc = new Canvas(movieBuffer2);
-                            overlayMovie2.draw(mc, 0, 0);
-                            canvas.drawBitmapMesh(movieBuffer2, 20, 20, mesh, 0, null, 0, paintBtn);
+                            overlayMovie2.draw(movieCanvas2, 0, 0);
+                            canvas.drawBitmapMesh(movieBuffer2, 20, 20, cachedMesh2, 0, null, 0, paintBtn);
                         } else if (overlayBmp2 != null) {
-                            Bitmap scaled = Bitmap.createScaledBitmap(overlayBmp2, (int)finalW, (int)finalH, true);
-                            canvas.drawBitmapMesh(scaled, 20, 20, mesh, 0, null, 0, paintBtn);
-                            if (scaled != overlayBmp2) scaled.recycle();
+                            int tw = Math.max(1, (int)finalW), th = Math.max(1, (int)finalH);
+                            if (cachedCurved2 == null || cachedCurvedSrc2 != overlayBmp2 || cachedCurved2.getWidth() != tw || cachedCurved2.getHeight() != th) {
+                                if (cachedCurved2 != null && cachedCurved2 != cachedCurvedSrc2) cachedCurved2.recycle();
+                                cachedCurved2 = Bitmap.createScaledBitmap(overlayBmp2, tw, th, true);
+                                cachedCurvedSrc2 = overlayBmp2;
+                            }
+                            canvas.drawBitmapMesh(cachedCurved2, 20, 20, cachedMesh2, 0, null, 0, paintBtn);
                         }
                         canvas.translate(-overlayX2, -overlayY2);
                     } else {
@@ -1285,19 +1310,14 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
                 int baseColor = Color.argb(drawAlpha, Color.red(drawColor), Color.green(drawColor), Color.blue(drawColor));
                 int darkColor = Color.argb(drawAlpha, Math.max(0, Color.red(drawColor)-80), Math.max(0, Color.green(drawColor)-80), Math.max(0, Color.blue(drawColor)-80));
                 
-                RadialGradient gradient = new RadialGradient(btn.cx - drawRadius * 0.3f, btn.cy - drawRadius * 0.3f, drawRadius * 1.3f, baseColor, darkColor, Shader.TileMode.CLAMP);
-                paintBtn.setShader(gradient);
-                
-                if (allowPressColor) {
-                    paintBtn.setShadowLayer(25.0f, 0.0f, 0.0f, drawColor);
-                } else if (currentAlpha > 80) {
-                    paintBtn.setShadowLayer(10.0f, 0.0f, 5.0f, Color.argb(currentAlpha/2, 0, 0, 0));
-                } else { paintBtn.clearShadowLayer(); }          
-                
+                if (btn.cachedGrad == null || btn.gradCx != btn.cx || btn.gradCy != btn.cy || btn.gradR != drawRadius || btn.gradBase != baseColor || btn.gradDark != darkColor) {
+                    btn.cachedGrad = new RadialGradient(btn.cx - drawRadius * 0.3f, btn.cy - drawRadius * 0.3f, drawRadius * 1.3f, baseColor, darkColor, Shader.TileMode.CLAMP);
+                    btn.gradCx = btn.cx; btn.gradCy = btn.cy; btn.gradR = drawRadius; btn.gradBase = baseColor; btn.gradDark = darkColor;
+                }
+                paintBtn.setShader(btn.cachedGrad);
                 if (isCircleShape(btn.shape)) canvas.drawCircle(btn.cx, btn.cy, drawRadius, paintBtn);
-                else canvas.drawRoundRect(tempRect, drawRadius*0.3f, drawRadius*0.3f, paintBtn);
-                
-                paintBtn.clearShadowLayer(); paintBtn.setShader(null);                
+                else canvas.drawRoundRect(tempRect, drawRadius * 0.3f, drawRadius * 0.3f, paintBtn);
+                paintBtn.setShader(null);
             }
 
             // 绘制文字（若为纯净无字描边模式，在非编辑状态下不绘制任何键值字符）
@@ -1492,24 +1512,30 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
         triggerVibrate(vibrationIntensity);
     }
     
-    // 【终极修复】：缓存 Vibrator 实例。绝对不能在触控高频事件中重复获取 SystemService，否则必导致UI线程卡死、断触！
     private android.os.Vibrator cachedVibrator = null;
+    private android.os.Handler vibHandler = null;
 
-    // 【新增】支持接收独立强度参数的底层引擎
-    private void triggerVibrate(int intensity) {
+    private void triggerVibrate(final int intensity) {
         if (!isVibrationOn || intensity <= 0) return;
-        try {
-            if (cachedVibrator == null) {
-                cachedVibrator = (android.os.Vibrator) getContext().getSystemService(Context.VIBRATOR_SERVICE);
-            }
-            if (cachedVibrator != null && cachedVibrator.hasVibrator()) {
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                    cachedVibrator.vibrate(android.os.VibrationEffect.createOneShot(intensity, android.os.VibrationEffect.DEFAULT_AMPLITUDE));
-                } else {
-                    cachedVibrator.vibrate(intensity);
+        if (vibHandler == null) {
+            android.os.HandlerThread ht = new android.os.HandlerThread("IkemenVib");
+            ht.start();
+            vibHandler = new android.os.Handler(ht.getLooper());
+        }
+        vibHandler.post(() -> {
+            try {
+                if (cachedVibrator == null) {
+                    cachedVibrator = (android.os.Vibrator) getContext().getSystemService(Context.VIBRATOR_SERVICE);
                 }
-            }
-        } catch (Exception e) {}
+                if (cachedVibrator != null && cachedVibrator.hasVibrator()) {
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                        cachedVibrator.vibrate(android.os.VibrationEffect.createOneShot(intensity, android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+                    } else {
+                        cachedVibrator.vibrate(intensity);
+                    }
+                }
+            } catch (Exception ignored) {}
+        });
     }
     
     
@@ -1620,10 +1646,10 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
         triggerDirection("LEFT", left);
         triggerDirection("RIGHT", right);
         
-        // 2. 【新增】同步屏幕上的摇杆球视觉位置
+        float oldKx = joyKnobX, oldKy = joyKnobY;
         if (joystickMode > 0) {
             float dist = (float) Math.hypot(x, y);
-            if (dist > 1.0f) dist = 1.0f; // 限制最大半径比例
+            if (dist > 1.0f) dist = 1.0f;
             if (dist > gamepadDeadzone) {
                 float maxDist = joyRadius * 0.75f;
                 joyKnobX = joyBaseX + x * maxDist;
@@ -1633,9 +1659,9 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
                 joyKnobY = joyBaseY;
             }
         }
-        
-        // 3. UI 联动与刷新
-        if (gamepadUIMode == 1) invalidate(); // 屏幕按键/摇杆球同步刷新
+        if (gamepadUIMode == 1 && (Math.abs(joyKnobX - oldKx) > 0.5f || Math.abs(joyKnobY - oldKy) > 0.5f)) {
+            invalidate();
+        }
         if (gamepadUIMode == 2 && (up || down || left || right) && isLayoutVisible()) {
             hideLayoutTemporarily();
         }
@@ -1804,8 +1830,6 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
                 }
                 btn.isPressed = true;
                 btn.pressTimestamp = System.currentTimeMillis();
-                triggerVibrate(btn.useCustomVib ? btn.customVib : vibrationIntensity);
-                
                 if (btn.isTurbo) {
                     btn.startTurbo();
                 } else if (btn.macroSteps.size() > 1) {
@@ -1813,6 +1837,8 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
                 } else if (!btn.macroSteps.isEmpty()) {
                     for (int code : btn.macroSteps.get(0)) sendProxyKeyDown(code);
                 }
+                triggerVibrate(btn.useCustomVib ? btn.customVib : vibrationIntensity);
+                invalidate();
             } else if (btn.isPressed && !isTouchedNow) {
                 btn.isPressed = false;
                 
@@ -1836,25 +1862,25 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
                         for (int code : codesToRel) sendProxyKeyUp(code);
                     }
                 }
+                invalidate();
             }
         }
-        invalidate();   // <--- 【补上这行】刷新屏幕
-        return true;    // <--- 【补上这行】结束触控事件
-    }                   // <--- 【补上这个大括号】把 onTouchEvent 关上
+        if (joyPointerId != -1 || action != MotionEvent.ACTION_MOVE) invalidate();
+        return true;
+    }
 
-    // 【只保留这一个完整的就行了！】
-        // 替换原有的 triggerDirection 方法
     private void triggerDirection(String dirId, boolean pressed) {
         for (VirtualButton btn : buttons) {
             if (btn.id.equals(dirId) && btn.isDirectional) {
-                if (pressed && !btn.isPressed) { 
-                    btn.isPressed = true; 
-                    triggerVibrate(); // 【新增】摇杆拨动触发震动
-                    for (int c : btn.keyCodes) sendProxyKeyDown(c); 
-                } 
-                else if (!pressed && btn.isPressed) { 
-                    btn.isPressed = false; 
-                    for (int c : btn.keyCodes) sendProxyKeyUp(c); 
+                if (pressed && !btn.isPressed) {
+                    btn.isPressed = true;
+                    for (int c : btn.keyCodes) sendProxyKeyDown(c);
+                    triggerVibrate();
+                    invalidate();
+                } else if (!pressed && btn.isPressed) {
+                    btn.isPressed = false;
+                    for (int c : btn.keyCodes) sendProxyKeyUp(c);
+                    invalidate();
                 }
                 break;
             }
