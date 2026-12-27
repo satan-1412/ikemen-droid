@@ -1,0 +1,99 @@
+===============================================================================
+PART 1: I.K.E.M.E.N-Droid-Pro Original Modifications & Additions (MIT License)
+===============================================================================
+
+Copyright (c) 2025-2026 satan-1412 (I.K.E.M.E.N-Droid-Pro Contributors)
+
+Applies to all original code and modifications created for this repository,
+including but not limited to:
+- DynamicGamepadView.java, DesktopSystemView.java, AssetExtractor.java,
+  and Pro enhancements in SDLActivity.java / SDLSurface.java / SDLAudioManager.java
+- go_engine/ (SFF/SND/GIF/Stage Go modules and gomobile API)
+- app/jni/src/gles_vram_proxy.cpp and app/jni/src/lz4_codec.h
+- Build scripts, packaging configurations, and documentation
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+===============================================================================
+PART 2: Simple DirectMedia Layer (SDL2) Android Wrapper (zlib License)
+===============================================================================
+(Preserved unmodified per Clause 3 of the original SDL license)
+
+Copyright (C) 1997-2025 Sam Lantinga <slouken@libsdl.org>
+
+This software is provided 'as-is', without any express or implied
+warranty.  In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+
+
+===============================================================================
+PART 3: Upstream & Third-Party Open Source Notices
+===============================================================================
+
+This repository builds upon and integrates the following open-source projects,
+each governed by its respective license:
+
+1. I.K.E.M.E.N GO & ikemen-droid
+   - Upstream: https://github.com/ikemen-engine/Ikemen-GO
+               https://github.com/Jesuszilla/ikemen-droid
+   - License:  MIT License
+
+2. ByteHook (Android PLT Hook Library)
+   - Upstream: https://github.com/bytedance/bhook
+   - License:  MIT License
+
+3. Zip4j
+   - Upstream: https://github.com/srikanth-lingala/zip4j
+   - License:  Apache License 2.0
+
+4. Apache Commons Compress
+   - Upstream: https://commons.apache.org/proper/commons-compress/
+   - License:  Apache License 2.0
+
+5. ProcessPhoenix
+   - Upstream: https://github.com/JakeWharton/ProcessPhoenix
+   - License:  Apache License 2.0
+
+6. XZ for Java (org.tukaani:xz)
+   - Upstream: https://tukaani.org/xz/java.html
+   - License:  Public Domain
+
+7. Junrar
+   - Upstream: https://github.com/junrar/junrar
+   - License:  UnRAR Freeware License (note: extraction/decompression only;
+               may not be used to re-create the RAR compression algorithm)
+
+8. Web / 3D Offline Assets (fetched at build time)
+   - Three.js & Loaders: MIT License (https://github.com/mrdoob/three.js)
+   - nipplejs:           MIT License (https://github.com/yoannmoinet/nipplejs)
+   - fflate:             MIT License (https://github.com/101arrowz/fflate)
+   - Draco Decoder:      Apache License 2.0 (https://github.com/google/draco)
