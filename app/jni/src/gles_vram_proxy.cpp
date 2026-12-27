@@ -1,0 +1,990 @@
+// gles_vram_proxy.cpp
+// 3-Tier 100% Lossless OpenGL ES Texture Virtualization Proxy for Ikemen GO Android
+// - L1: GPU Resident LRU Pool (configurable by 32/64-bit & device RAM)
+// - L2: RAM LZ4 Lossless Hot Cache (strictly bit-exact; pure-zero transparent frames stored as 0 bytes)
+// - L3: App Cache UFS Disk Swap (unlinked fd -> auto-deleted by kernel on exit/crash)
+// - Zero official Go engine modification; hooks libmain.so via ByteHook + GetProcAddress/dlsym
+// - Supports armeabi-v7a (32-bit) & arm64-v8a (64-bit), minSdkVersion 21+
+
+#include <jni.h>
+#include <android/log.h>
+#include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
+#include <EGL/egl.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <malloc.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <atomic>
+#include <list>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "bytehook.h"
+#include "lz4_codec.h"
+
+#define LOG_TAG "GLES_VRAM_PROXY"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+#ifndef GL_UNPACK_ROW_LENGTH
+#define GL_UNPACK_ROW_LENGTH 0x0CF2
+#endif
+#ifndef GL_RED
+#define GL_RED 0x1903
+#endif
+#ifndef GL_RG
+#define GL_RG 0x8227
+#endif
+
+namespace {
+
+// -----------------------------------------------------------------------------
+// Real GLES / EGL / dl function pointer types
+// -----------------------------------------------------------------------------
+using PFN_glTexImage2D = void (*)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*);
+using PFN_glTexSubImage2D = void (*)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void*);
+using PFN_glCopyTexImage2D = void (*)(GLenum, GLint, GLenum, GLint, GLint, GLsizei, GLsizei, GLint);
+using PFN_glCopyTexSubImage2D = void (*)(GLenum, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei);
+using PFN_glBindTexture = void (*)(GLenum, GLuint);
+using PFN_glDeleteTextures = void (*)(GLsizei, const GLuint*);
+using PFN_glTexParameteri = void (*)(GLenum, GLenum, GLint);
+using PFN_glTexParameterf = void (*)(GLenum, GLenum, GLfloat);
+using PFN_glFramebufferTexture2D = void (*)(GLenum, GLenum, GLenum, GLuint, GLint);
+using PFN_glActiveTexture = void (*)(GLenum);
+using PFN_glPixelStorei = void (*)(GLenum, GLint);
+using PFN_eglGetProcAddress = __eglMustCastToProperFunctionPointerType (*)(const char*);
+using PFN_SDL_GL_GetProcAddress = void* (*)(const char*);
+using PFN_dlsym = void* (*)(void*, const char*);
+using PFN_eglSwapBuffers = EGLBoolean (*)(EGLDisplay, EGLSurface);
+using PFN_eglDestroyContext = EGLBoolean (*)(EGLDisplay, EGLContext);
+
+static PFN_glTexImage2D            real_glTexImage2D            = nullptr;
+static PFN_glTexSubImage2D         real_glTexSubImage2D         = nullptr;
+static PFN_glCopyTexImage2D        real_glCopyTexImage2D        = nullptr;
+static PFN_glCopyTexSubImage2D     real_glCopyTexSubImage2D     = nullptr;
+static PFN_glBindTexture           real_glBindTexture           = nullptr;
+static PFN_glDeleteTextures        real_glDeleteTextures        = nullptr;
+static PFN_glTexParameteri         real_glTexParameteri         = nullptr;
+static PFN_glTexParameterf         real_glTexParameterf         = nullptr;
+static PFN_glFramebufferTexture2D  real_glFramebufferTexture2D  = nullptr;
+static PFN_glActiveTexture         real_glActiveTexture         = nullptr;
+static PFN_glPixelStorei           real_glPixelStorei           = nullptr;
+
+static void resolve_real_gles_once() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        void* gles = dlopen("libGLESv2.so", RTLD_NOW | RTLD_LOCAL);
+        auto loadGL = [gles](const char* name) -> void* {
+            void* p = gles ? dlsym(gles, name) : nullptr;
+            if (!p) p = dlsym(RTLD_DEFAULT, name);
+            return p;
+        };
+        if (!real_glTexImage2D)           real_glTexImage2D           = (PFN_glTexImage2D)loadGL("glTexImage2D");
+        if (!real_glTexSubImage2D)        real_glTexSubImage2D        = (PFN_glTexSubImage2D)loadGL("glTexSubImage2D");
+        if (!real_glCopyTexImage2D)       real_glCopyTexImage2D       = (PFN_glCopyTexImage2D)loadGL("glCopyTexImage2D");
+        if (!real_glCopyTexSubImage2D)    real_glCopyTexSubImage2D    = (PFN_glCopyTexSubImage2D)loadGL("glCopyTexSubImage2D");
+        if (!real_glBindTexture)          real_glBindTexture          = (PFN_glBindTexture)loadGL("glBindTexture");
+        if (!real_glDeleteTextures)       real_glDeleteTextures       = (PFN_glDeleteTextures)loadGL("glDeleteTextures");
+        if (!real_glTexParameteri)        real_glTexParameteri        = (PFN_glTexParameteri)loadGL("glTexParameteri");
+        if (!real_glTexParameterf)        real_glTexParameterf        = (PFN_glTexParameterf)loadGL("glTexParameterf");
+        if (!real_glFramebufferTexture2D) real_glFramebufferTexture2D = (PFN_glFramebufferTexture2D)loadGL("glFramebufferTexture2D");
+        if (!real_glActiveTexture)        real_glActiveTexture        = (PFN_glActiveTexture)loadGL("glActiveTexture");
+        if (!real_glPixelStorei)          real_glPixelStorei          = (PFN_glPixelStorei)loadGL("glPixelStorei");
+    });
+}
+
+// -----------------------------------------------------------------------------
+// Configuration & Global State
+// -----------------------------------------------------------------------------
+static std::recursive_mutex g_mutex;
+static std::atomic<bool> g_enabled{false};
+static std::atomic<bool> g_hooked{false};
+
+static uint64_t g_l1_limit_bytes = 160ULL * 1024ULL * 1024ULL; // GPU resident LRU pool
+static uint64_t g_l2_limit_bytes = 128ULL * 1024ULL * 1024ULL; // RAM LZ4 hot cache
+static uint64_t g_l1_bytes = 0;
+static uint64_t g_l2_bytes = 0;
+static uint64_t g_frame_counter = 1;
+static uint64_t g_freed_since_purge = 0;
+
+// L3 Disk Swap (unlinked fd in app cache dir)
+static int      g_swap_fd = -1;
+static uint64_t g_swap_write_cursor = 0;
+static uint64_t g_l3_live_count = 0;
+static std::string g_cache_dir;
+
+// Track GL state (per-unit bound 2D texture + pixel unpack alignment)
+static constexpr int kMaxTexUnits = 32;
+static int    g_active_unit = 0;
+static GLuint g_bound_tex[kMaxTexUnits] = {0};
+static GLint  g_unpack_alignment = 4;
+static GLint  g_unpack_row_length = 0;
+
+enum class BackingTier : uint8_t {
+    NONE = 0,
+    ZERO_EMPTY = 1, // Pure 0x00 transparent frame (0 bytes stored)
+    L2_RAM_LZ4 = 2, // Compressed LZ4 in RAM
+    L3_DISK_LZ4 = 3 // Compressed LZ4 flushed to UFS swap file
+};
+
+struct TexEntry {
+    GLuint id = 0;
+    GLint internalFormat = GL_RGBA;
+    GLsizei width = 0;
+    GLsizei height = 0;
+    GLenum format = GL_RGBA;
+    GLenum type = GL_UNSIGNED_BYTE;
+    GLint unpackAlignment = 4;
+    uint32_t rawBytes = 0;
+
+    bool pinned = false;
+    bool residentInGpu = false;
+    uint64_t lastUsedFrame = 0;
+
+    BackingTier tier = BackingTier::NONE;
+    std::vector<uint8_t> lz4Ram;
+    uint64_t diskOffset = 0;
+    uint32_t diskSize = 0;
+
+    // Saved glTexParameteri states so re-upload restores exact filtering/wrapping
+    bool hasMinFilter = false; GLint minFilter = GL_NEAREST;
+    bool hasMagFilter = false; GLint magFilter = GL_NEAREST;
+    bool hasWrapS = false;     GLint wrapS = GL_CLAMP_TO_EDGE;
+    bool hasWrapT = false;     GLint wrapT = GL_CLAMP_TO_EDGE;
+
+    bool inL1Lru = false;
+    std::list<GLuint>::iterator l1It;
+    bool inL2Lru = false;
+    std::list<GLuint>::iterator l2It;
+};
+
+static std::unordered_map<GLuint, TexEntry> g_textures;
+static std::list<GLuint> g_l1_lru; // front = MRU, back = LRU
+static std::list<GLuint> g_l2_lru; // front = MRU, back = LRU
+
+// -----------------------------------------------------------------------------
+// Helper Utilities
+// -----------------------------------------------------------------------------
+static int bytes_per_pixel(GLenum format, GLenum type) {
+    if (type != GL_UNSIGNED_BYTE) return 0;
+    switch (format) {
+        case GL_RGBA: return 4;
+        case GL_RGB: return 3;
+        case GL_LUMINANCE_ALPHA:
+        case GL_RG: return 2;
+        case GL_RED:
+        case GL_ALPHA:
+        case GL_LUMINANCE: return 1;
+        default: return 0;
+    }
+}
+
+// Strict bit-exact all-zero check (only pure 0x00 transparent frames qualify).
+// If even a single byte in the entire texture is non-zero, returns false.
+static bool is_strictly_all_zero(const uint8_t* data, size_t len) {
+    size_t i = 0;
+    for (; i + 8 <= len; i += 8) {
+        uint64_t v;
+        memcpy(&v, data + i, 8);
+        if (v != 0ULL) return false;
+    }
+    for (; i < len; i++) {
+        if (data[i] != 0u) return false;
+    }
+    return true;
+}
+
+static bool open_swap_file_if_needed() {
+    if (g_swap_fd >= 0) return true;
+    if (g_cache_dir.empty()) return false;
+    std::string path = g_cache_dir + "/gles_vram_swap.bin";
+    int fd = open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return false;
+    // Unlink immediately: kernel auto-deletes on exit or crash, zero storage leak
+    unlink(path.c_str());
+    g_swap_fd = fd;
+    g_swap_write_cursor = 0;
+    g_l3_live_count = 0;
+    return true;
+}
+
+static bool pwrite_all(int fd, const uint8_t* buf, size_t len, uint64_t offset) {
+    size_t written = 0;
+    while (written < len) {
+#if defined(__ANDROID__) && !defined(__LP64__)
+        ssize_t n = pwrite64(fd, buf + written, len - written, (off64_t)(offset + written));
+#else
+        ssize_t n = pwrite(fd, buf + written, len - written, (off_t)(offset + written));
+#endif
+        if (n <= 0) return false;
+        written += (size_t)n;
+    }
+    return true;
+}
+
+static bool pread_all(int fd, uint8_t* buf, size_t len, uint64_t offset) {
+    size_t got = 0;
+    while (got < len) {
+#if defined(__ANDROID__) && !defined(__LP64__)
+        ssize_t n = pread64(fd, buf + got, len - got, (off64_t)(offset + got));
+#else
+        ssize_t n = pread(fd, buf + got, len - got, (off_t)(offset + got));
+#endif
+        if (n <= 0) return false;
+        got += (size_t)n;
+    }
+    return true;
+}
+
+static void l1_remove(TexEntry& e) {
+    if (e.inL1Lru) {
+        g_l1_lru.erase(e.l1It);
+        e.inL1Lru = false;
+    }
+}
+
+static void l1_touch(TexEntry& e) {
+    if (e.inL1Lru) {
+        g_l1_lru.splice(g_l1_lru.begin(), g_l1_lru, e.l1It);
+    } else {
+        g_l1_lru.push_front(e.id);
+        e.l1It = g_l1_lru.begin();
+        e.inL1Lru = true;
+    }
+}
+
+static void l2_remove(TexEntry& e) {
+    if (e.inL2Lru) {
+        g_l2_lru.erase(e.l2It);
+        e.inL2Lru = false;
+    }
+}
+
+static void l2_touch(TexEntry& e) {
+    if (e.inL2Lru) {
+        g_l2_lru.splice(g_l2_lru.begin(), g_l2_lru, e.l2It);
+    } else {
+        g_l2_lru.push_front(e.id);
+        e.l2It = g_l2_lru.begin();
+        e.inL2Lru = true;
+    }
+}
+
+static void release_backing(TexEntry& e) {
+    if (e.tier == BackingTier::L2_RAM_LZ4) {
+        l2_remove(e);
+        if (g_l2_bytes >= e.lz4Ram.size()) g_l2_bytes -= e.lz4Ram.size();
+        else g_l2_bytes = 0;
+        g_freed_since_purge += e.lz4Ram.size();
+        std::vector<uint8_t>().swap(e.lz4Ram);
+    } else if (e.tier == BackingTier::L3_DISK_LZ4) {
+        if (g_l3_live_count > 0) g_l3_live_count--;
+        e.diskOffset = 0;
+        e.diskSize = 0;
+        if (g_l3_live_count == 0 && g_swap_fd >= 0) {
+            if (ftruncate(g_swap_fd, 0) == 0) {
+                g_swap_write_cursor = 0;
+            }
+        }
+    }
+    e.tier = BackingTier::NONE;
+}
+
+static void flush_l2_to_l3_if_needed() {
+    if (g_l2_bytes <= g_l2_limit_bytes) return;
+    if (!open_swap_file_if_needed()) return;
+
+    while (g_l2_bytes > g_l2_limit_bytes && !g_l2_lru.empty()) {
+        GLuint victimId = g_l2_lru.back();
+        auto it = g_textures.find(victimId);
+        if (it == g_textures.end()) {
+            g_l2_lru.pop_back();
+            continue;
+        }
+        TexEntry& ve = it->second;
+        if (ve.tier != BackingTier::L2_RAM_LZ4 || ve.lz4Ram.empty()) {
+            l2_remove(ve);
+            continue;
+        }
+
+        uint64_t offset = g_swap_write_cursor;
+        uint32_t sz = (uint32_t)ve.lz4Ram.size();
+        if (!pwrite_all(g_swap_fd, ve.lz4Ram.data(), sz, offset)) {
+            break;
+        }
+
+        g_swap_write_cursor += sz;
+        ve.diskOffset = offset;
+        ve.diskSize = sz;
+        ve.tier = BackingTier::L3_DISK_LZ4;
+        g_l3_live_count++;
+
+        l2_remove(ve);
+        if (g_l2_bytes >= sz) g_l2_bytes -= sz;
+        else g_l2_bytes = 0;
+        g_freed_since_purge += sz;
+        std::vector<uint8_t>().swap(ve.lz4Ram);
+    }
+}
+
+static void replay_tex_params(const TexEntry& e) {
+    if (!real_glTexParameteri) return;
+    if (e.hasMinFilter) real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, e.minFilter);
+    if (e.hasMagFilter) real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, e.magFilter);
+    if (e.hasWrapS)     real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, e.wrapS);
+    if (e.hasWrapT)     real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, e.wrapT);
+}
+
+static void evict_l1_if_needed(GLuint protectId) {
+    if (g_l1_bytes <= g_l1_limit_bytes) return;
+    if (!real_glBindTexture || !real_glTexImage2D) return;
+
+    GLuint savedBound = g_bound_tex[g_active_unit];
+    bool boundChanged = false;
+
+    auto itList = g_l1_lru.end();
+    while (g_l1_bytes > g_l1_limit_bytes && itList != g_l1_lru.begin()) {
+        --itList;
+        GLuint victimId = *itList;
+        if (victimId == protectId) continue;
+
+        auto mapIt = g_textures.find(victimId);
+        if (mapIt == g_textures.end()) {
+            itList = g_l1_lru.erase(itList);
+            continue;
+        }
+        TexEntry& ve = mapIt->second;
+        if (ve.pinned || !ve.residentInGpu || ve.lastUsedFrame == g_frame_counter || ve.tier == BackingTier::NONE) {
+            continue;
+        }
+
+        real_glBindTexture(GL_TEXTURE_2D, victimId);
+        boundChanged = true;
+        real_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+
+        ve.residentInGpu = false;
+        if (g_l1_bytes >= ve.rawBytes) g_l1_bytes -= ve.rawBytes;
+        else g_l1_bytes = 0;
+
+        ve.inL1Lru = false;
+        itList = g_l1_lru.erase(itList);
+    }
+
+    if (boundChanged) {
+        real_glBindTexture(GL_TEXTURE_2D, savedBound);
+    }
+}
+
+static void upload_to_gpu_now(TexEntry& e, const uint8_t* rawPixels) {
+    if (!real_glTexImage2D) return;
+
+    bool restoreAlign = (real_glPixelStorei != nullptr && g_unpack_alignment != e.unpackAlignment);
+    if (restoreAlign) {
+        real_glPixelStorei(GL_UNPACK_ALIGNMENT, e.unpackAlignment);
+    }
+
+    real_glTexImage2D(GL_TEXTURE_2D, 0, e.internalFormat, e.width, e.height, 0, e.format, e.type, rawPixels);
+    replay_tex_params(e);
+
+    if (restoreAlign) {
+        real_glPixelStorei(GL_UNPACK_ALIGNMENT, g_unpack_alignment);
+    }
+
+    if (!e.residentInGpu) {
+        e.residentInGpu = true;
+        g_l1_bytes += e.rawBytes;
+    }
+    e.lastUsedFrame = g_frame_counter;
+    l1_touch(e);
+    evict_l1_if_needed(e.id);
+}
+
+static void ensure_resident_on_bind(TexEntry& e) {
+    if (e.pinned) return;
+    e.lastUsedFrame = g_frame_counter;
+    if (e.residentInGpu) {
+        l1_touch(e);
+        return;
+    }
+    if (e.tier == BackingTier::NONE || e.rawBytes == 0) return;
+
+    std::vector<uint8_t> rawBuf;
+    try {
+        if (e.tier == BackingTier::ZERO_EMPTY) {
+            rawBuf.assign(e.rawBytes, 0u);
+        } else if (e.tier == BackingTier::L2_RAM_LZ4) {
+            rawBuf.resize(e.rawBytes);
+            int dec = lz4c_decompress(e.lz4Ram.data(), rawBuf.data(), (int)e.lz4Ram.size(), (int)e.rawBytes);
+            if (dec != (int)e.rawBytes) {
+                LOGE("LZ4 RAM decompress mismatch for tex %u (%d != %u)", e.id, dec, e.rawBytes);
+                return;
+            }
+            l2_touch(e);
+        } else if (e.tier == BackingTier::L3_DISK_LZ4) {
+            if (g_swap_fd < 0 || e.diskSize == 0) return;
+            std::vector<uint8_t> comp(e.diskSize);
+            if (!pread_all(g_swap_fd, comp.data(), e.diskSize, e.diskOffset)) {
+                LOGE("L3 swap pread failed for tex %u", e.id);
+                return;
+            }
+            rawBuf.resize(e.rawBytes);
+            int dec = lz4c_decompress(comp.data(), rawBuf.data(), (int)e.diskSize, (int)e.rawBytes);
+            if (dec != (int)e.rawBytes) {
+                LOGE("LZ4 L3 decompress mismatch for tex %u (%d != %u)", e.id, dec, e.rawBytes);
+                return;
+            }
+        }
+    } catch (...) {
+        return;
+    }
+
+    upload_to_gpu_now(e, rawBuf.data());
+}
+
+static void maybe_purge_allocator() {
+#ifdef M_PURGE
+    if (g_freed_since_purge >= 16ULL * 1024ULL * 1024ULL) {
+        g_freed_since_purge = 0;
+        mallopt(M_PURGE, 0);
+    }
+#endif
+}
+
+// -----------------------------------------------------------------------------
+// Proxy GLES / EGL Implementations
+// -----------------------------------------------------------------------------
+static void proxy_glActiveTexture(GLenum texture) {
+    resolve_real_gles_once();
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
+        int unit = (int)texture - (int)GL_TEXTURE0;
+        if (unit >= 0 && unit < kMaxTexUnits) {
+            g_active_unit = unit;
+        }
+    }
+    if (real_glActiveTexture) real_glActiveTexture(texture);
+}
+
+static void proxy_glPixelStorei(GLenum pname, GLint param) {
+    resolve_real_gles_once();
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
+        if (pname == GL_UNPACK_ALIGNMENT && (param == 1 || param == 2 || param == 4 || param == 8)) {
+            g_unpack_alignment = param;
+        } else if (pname == GL_UNPACK_ROW_LENGTH) {
+            g_unpack_row_length = param;
+        }
+    }
+    if (real_glPixelStorei) real_glPixelStorei(pname, param);
+}
+
+static void proxy_glBindTexture(GLenum target, GLuint texture) {
+    resolve_real_gles_once();
+    if (real_glBindTexture) real_glBindTexture(target, texture);
+
+    if (!g_enabled.load(std::memory_order_relaxed) || target != GL_TEXTURE_2D) return;
+
+    std::lock_guard<std::recursive_mutex> lk(g_mutex);
+    g_bound_tex[g_active_unit] = texture;
+    if (texture == 0) return;
+
+    auto it = g_textures.find(texture);
+    if (it != g_textures.end()) {
+        ensure_resident_on_bind(it->second);
+    }
+}
+
+static void proxy_glTexParameteri(GLenum target, GLenum pname, GLint param) {
+    resolve_real_gles_once();
+    if (real_glTexParameteri) real_glTexParameteri(target, pname, param);
+
+    if (target != GL_TEXTURE_2D) return;
+    std::lock_guard<std::recursive_mutex> lk(g_mutex);
+    GLuint id = g_bound_tex[g_active_unit];
+    if (id == 0) return;
+
+    TexEntry& e = g_textures[id];
+    e.id = id;
+    switch (pname) {
+        case GL_TEXTURE_MIN_FILTER: e.hasMinFilter = true; e.minFilter = param; break;
+        case GL_TEXTURE_MAG_FILTER: e.hasMagFilter = true; e.magFilter = param; break;
+        case GL_TEXTURE_WRAP_S:     e.hasWrapS = true;     e.wrapS = param; break;
+        case GL_TEXTURE_WRAP_T:     e.hasWrapT = true;     e.wrapT = param; break;
+        default: break;
+    }
+}
+
+static void proxy_glTexParameterf(GLenum target, GLenum pname, GLfloat param) {
+    resolve_real_gles_once();
+    if (real_glTexParameterf) real_glTexParameterf(target, pname, param);
+    if (target == GL_TEXTURE_2D) {
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
+        GLuint id = g_bound_tex[g_active_unit];
+        if (id != 0) {
+            TexEntry& e = g_textures[id];
+            e.id = id;
+            GLint ip = (GLint)param;
+            switch (pname) {
+                case GL_TEXTURE_MIN_FILTER: e.hasMinFilter = true; e.minFilter = ip; break;
+                case GL_TEXTURE_MAG_FILTER: e.hasMagFilter = true; e.magFilter = ip; break;
+                case GL_TEXTURE_WRAP_S:     e.hasWrapS = true;     e.wrapS = ip; break;
+                case GL_TEXTURE_WRAP_T:     e.hasWrapT = true;     e.wrapT = ip; break;
+                default: break;
+            }
+        }
+    }
+}
+
+static void pin_texture_locked(GLuint id) {
+    if (id == 0) return;
+    auto it = g_textures.find(id);
+    if (it == g_textures.end()) {
+        TexEntry& e = g_textures[id];
+        e.id = id;
+        e.pinned = true;
+        return;
+    }
+    TexEntry& e = it->second;
+    if (!e.residentInGpu && e.tier != BackingTier::NONE) {
+        ensure_resident_on_bind(e);
+    }
+    e.pinned = true;
+    l1_remove(e);
+    if (e.residentInGpu && g_l1_bytes >= e.rawBytes) {
+        g_l1_bytes -= e.rawBytes;
+    }
+    release_backing(e);
+}
+
+static void proxy_glTexImage2D(GLenum target, GLint level, GLint internalformat,
+                               GLsizei width, GLsizei height, GLint border,
+                               GLenum format, GLenum type, const void* pixels) {
+    resolve_real_gles_once();
+    if (!real_glTexImage2D) return;
+
+    if (!g_enabled.load(std::memory_order_relaxed) || target != GL_TEXTURE_2D) {
+        real_glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
+        return;
+    }
+
+    std::lock_guard<std::recursive_mutex> lk(g_mutex);
+    GLuint id = g_bound_tex[g_active_unit];
+    if (id == 0) {
+        real_glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
+        return;
+    }
+
+    TexEntry& e = g_textures[id];
+    e.id = id;
+
+    if (e.residentInGpu && !e.pinned) {
+        l1_remove(e);
+        if (g_l1_bytes >= e.rawBytes) g_l1_bytes -= e.rawBytes;
+        else g_l1_bytes = 0;
+        e.residentInGpu = false;
+    }
+    release_backing(e);
+
+    int bpp = bytes_per_pixel(format, type);
+    uint64_t pixelCount = (width > 0 && height > 0) ? ((uint64_t)width * (uint64_t)height) : 0;
+
+    // Pin small sprites, 256x1 palette LUTs, mipmaps, FBO allocations, or exotic formats
+    bool shouldPin = e.pinned || level != 0 || border != 0 || pixels == nullptr ||
+                     bpp == 0 || g_unpack_row_length != 0 ||
+                     width <= 0 || height <= 0 ||
+                     height <= 4 || pixelCount <= 16384ULL;
+
+    if (shouldPin) {
+        e.pinned = true;
+        e.residentInGpu = true;
+        e.rawBytes = 0;
+        real_glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
+        return;
+    }
+
+    uint64_t rowBytes = (uint64_t)width * (uint64_t)bpp;
+    uint64_t align = (uint64_t)g_unpack_alignment;
+    uint64_t stride = ((rowBytes + align - 1ULL) / align) * align;
+    uint64_t totalBytes64 = stride * (uint64_t)height;
+    if (totalBytes64 == 0 || totalBytes64 > (256ULL * 1024ULL * 1024ULL)) {
+        e.pinned = true;
+        e.residentInGpu = true;
+        real_glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
+        return;
+    }
+
+    e.internalFormat = internalformat;
+    e.width = width;
+    e.height = height;
+    e.format = format;
+    e.type = type;
+    e.unpackAlignment = g_unpack_alignment;
+    e.rawBytes = (uint32_t)totalBytes64;
+
+    const uint8_t* raw = static_cast<const uint8_t*>(pixels);
+
+    // 1. Strict all-zero transparent frame check (0 bytes stored, 100% bit-exact)
+    if (is_strictly_all_zero(raw, (size_t)totalBytes64)) {
+        e.tier = BackingTier::ZERO_EMPTY;
+    } else {
+        // 2. Full 100% bit-exact LZ4 compression into L2 RAM
+        int bound = lz4c_compress_bound((int)totalBytes64);
+        bool compressedOk = false;
+        try {
+            std::vector<uint8_t> comp((size_t)bound);
+            int csz = lz4c_compress(raw, comp.data(), (int)totalBytes64, bound);
+            if (csz > 0) {
+                comp.resize((size_t)csz);
+                comp.shrink_to_fit();
+                e.lz4Ram.swap(comp);
+                e.tier = BackingTier::L2_RAM_LZ4;
+                g_l2_bytes += e.lz4Ram.size();
+                l2_touch(e);
+                flush_l2_to_l3_if_needed();
+                compressedOk = true;
+            }
+        } catch (...) {
+            compressedOk = false;
+        }
+        if (!compressedOk) {
+            e.pinned = true;
+            e.residentInGpu = true;
+            real_glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
+            return;
+        }
+    }
+
+    // Small characters fitting within L1 upload immediately with 0 later stall;
+    // Giant 1GB+ characters defer GPU upload until glBindTexture draws each frame.
+    if (g_l1_bytes + e.rawBytes <= g_l1_limit_bytes) {
+        real_glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
+        e.residentInGpu = true;
+        e.lastUsedFrame = g_frame_counter;
+        g_l1_bytes += e.rawBytes;
+        l1_touch(e);
+    } else {
+        real_glTexImage2D(target, 0, GL_RGBA, 0, 0, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        e.residentInGpu = false;
+        e.lastUsedFrame = 0;
+    }
+}
+
+static void proxy_glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
+                                  GLsizei width, GLsizei height, GLenum format, GLenum type, const void* pixels) {
+    resolve_real_gles_once();
+    if (target == GL_TEXTURE_2D && g_enabled.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
+        pin_texture_locked(g_bound_tex[g_active_unit]);
+    }
+    if (real_glTexSubImage2D) {
+        real_glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels);
+    }
+}
+
+static void proxy_glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat,
+                                   GLint x, GLint y, GLsizei width, GLsizei height, GLint border) {
+    resolve_real_gles_once();
+    if (target == GL_TEXTURE_2D && g_enabled.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
+        pin_texture_locked(g_bound_tex[g_active_unit]);
+    }
+    if (real_glCopyTexImage2D) {
+        real_glCopyTexImage2D(target, level, internalformat, x, y, width, height, border);
+    }
+}
+
+static void proxy_glCopyTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
+                                      GLint x, GLint y, GLsizei width, GLsizei height) {
+    resolve_real_gles_once();
+    if (target == GL_TEXTURE_2D && g_enabled.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
+        pin_texture_locked(g_bound_tex[g_active_unit]);
+    }
+    if (real_glCopyTexSubImage2D) {
+        real_glCopyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height);
+    }
+}
+
+static void proxy_glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget,
+                                         GLuint texture, GLint level) {
+    resolve_real_gles_once();
+    if (textarget == GL_TEXTURE_2D && texture != 0 && g_enabled.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
+        pin_texture_locked(texture);
+    }
+    if (real_glFramebufferTexture2D) {
+        real_glFramebufferTexture2D(target, attachment, textarget, texture, level);
+    }
+}
+
+static void proxy_glDeleteTextures(GLsizei n, const GLuint* textures) {
+    resolve_real_gles_once();
+    if (textures && n > 0) {
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
+        for (GLsizei i = 0; i < n; i++) {
+            GLuint id = textures[i];
+            if (id == 0) continue;
+            for (int u = 0; u < kMaxTexUnits; u++) {
+                if (g_bound_tex[u] == id) g_bound_tex[u] = 0;
+            }
+            auto it = g_textures.find(id);
+            if (it != g_textures.end()) {
+                TexEntry& e = it->second;
+                if (e.residentInGpu && !e.pinned) {
+                    l1_remove(e);
+                    if (g_l1_bytes >= e.rawBytes) g_l1_bytes -= e.rawBytes;
+                    else g_l1_bytes = 0;
+                }
+                release_backing(e);
+                g_textures.erase(it);
+            }
+        }
+        maybe_purge_allocator();
+    }
+    if (real_glDeleteTextures) real_glDeleteTextures(n, textures);
+}
+
+static void reset_all_textures_locked() {
+    g_l1_lru.clear();
+    g_l2_lru.clear();
+    g_textures.clear();
+    g_l1_bytes = 0;
+    g_l2_bytes = 0;
+    g_l3_live_count = 0;
+    memset(g_bound_tex, 0, sizeof(g_bound_tex));
+    if (g_swap_fd >= 0) {
+        if (ftruncate(g_swap_fd, 0) == 0) {
+            g_swap_write_cursor = 0;
+        }
+    }
+#ifdef M_PURGE
+    mallopt(M_PURGE, 0);
+#endif
+}
+
+// -----------------------------------------------------------------------------
+// Symbol Interception Table
+// -----------------------------------------------------------------------------
+static void* match_proxy_symbol(const char* name, void* realPtr) {
+    if (!name || !realPtr) return realPtr;
+    if (strcmp(name, "glTexImage2D") == 0) {
+        if (!real_glTexImage2D) real_glTexImage2D = (PFN_glTexImage2D)realPtr;
+        return (void*)proxy_glTexImage2D;
+    }
+    if (strcmp(name, "glBindTexture") == 0) {
+        if (!real_glBindTexture) real_glBindTexture = (PFN_glBindTexture)realPtr;
+        return (void*)proxy_glBindTexture;
+    }
+    if (strcmp(name, "glDeleteTextures") == 0) {
+        if (!real_glDeleteTextures) real_glDeleteTextures = (PFN_glDeleteTextures)realPtr;
+        return (void*)proxy_glDeleteTextures;
+    }
+    if (strcmp(name, "glTexSubImage2D") == 0) {
+        if (!real_glTexSubImage2D) real_glTexSubImage2D = (PFN_glTexSubImage2D)realPtr;
+        return (void*)proxy_glTexSubImage2D;
+    }
+    if (strcmp(name, "glCopyTexImage2D") == 0) {
+        if (!real_glCopyTexImage2D) real_glCopyTexImage2D = (PFN_glCopyTexImage2D)realPtr;
+        return (void*)proxy_glCopyTexImage2D;
+    }
+    if (strcmp(name, "glCopyTexSubImage2D") == 0) {
+        if (!real_glCopyTexSubImage2D) real_glCopyTexSubImage2D = (PFN_glCopyTexSubImage2D)realPtr;
+        return (void*)proxy_glCopyTexSubImage2D;
+    }
+    if (strcmp(name, "glTexParameteri") == 0) {
+        if (!real_glTexParameteri) real_glTexParameteri = (PFN_glTexParameteri)realPtr;
+        return (void*)proxy_glTexParameteri;
+    }
+    if (strcmp(name, "glTexParameterf") == 0) {
+        if (!real_glTexParameterf) real_glTexParameterf = (PFN_glTexParameterf)realPtr;
+        return (void*)proxy_glTexParameterf;
+    }
+    if (strcmp(name, "glFramebufferTexture2D") == 0) {
+        if (!real_glFramebufferTexture2D) real_glFramebufferTexture2D = (PFN_glFramebufferTexture2D)realPtr;
+        return (void*)proxy_glFramebufferTexture2D;
+    }
+    if (strcmp(name, "glActiveTexture") == 0) {
+        if (!real_glActiveTexture) real_glActiveTexture = (PFN_glActiveTexture)realPtr;
+        return (void*)proxy_glActiveTexture;
+    }
+    if (strcmp(name, "glPixelStorei") == 0) {
+        if (!real_glPixelStorei) real_glPixelStorei = (PFN_glPixelStorei)realPtr;
+        return (void*)proxy_glPixelStorei;
+    }
+    return realPtr;
+}
+
+// -----------------------------------------------------------------------------
+// ByteHook PLT Wrappers (C++ BYTEHOOK_CALL_PREV(func, func_type, ...))
+// -----------------------------------------------------------------------------
+static __eglMustCastToProperFunctionPointerType bh_eglGetProcAddress(const char* procname) {
+    BYTEHOOK_STACK_SCOPE();
+    auto realFn = BYTEHOOK_CALL_PREV(bh_eglGetProcAddress, PFN_eglGetProcAddress, procname);
+    if (!realFn) return nullptr;
+    return (__eglMustCastToProperFunctionPointerType)match_proxy_symbol(procname, (void*)realFn);
+}
+
+static void* bh_SDL_GL_GetProcAddress(const char* proc) {
+    BYTEHOOK_STACK_SCOPE();
+    void* realFn = BYTEHOOK_CALL_PREV(bh_SDL_GL_GetProcAddress, PFN_SDL_GL_GetProcAddress, proc);
+    if (!realFn) return nullptr;
+    return match_proxy_symbol(proc, realFn);
+}
+
+static void* bh_dlsym(void* handle, const char* symbol) {
+    BYTEHOOK_STACK_SCOPE();
+    void* realFn = BYTEHOOK_CALL_PREV(bh_dlsym, PFN_dlsym, handle, symbol);
+    if (!realFn || !symbol) return realFn;
+    if (symbol[0] == 'g' && symbol[1] == 'l') {
+        return match_proxy_symbol(symbol, realFn);
+    }
+    return realFn;
+}
+
+static EGLBoolean bh_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
+    BYTEHOOK_STACK_SCOPE();
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
+        g_frame_counter++;
+    }
+    return BYTEHOOK_CALL_PREV(bh_eglSwapBuffers, PFN_eglSwapBuffers, dpy, surface);
+}
+
+static EGLBoolean bh_eglDestroyContext(EGLDisplay dpy, EGLContext ctx) {
+    BYTEHOOK_STACK_SCOPE();
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
+        reset_all_textures_locked();
+    }
+    return BYTEHOOK_CALL_PREV(bh_eglDestroyContext, PFN_eglDestroyContext, dpy, ctx);
+}
+
+static void bh_glTexImage2D(GLenum target, GLint level, GLint internalformat,
+                            GLsizei width, GLsizei height, GLint border,
+                            GLenum format, GLenum type, const void* pixels) {
+    BYTEHOOK_STACK_SCOPE();
+    proxy_glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
+}
+
+static void bh_glBindTexture(GLenum target, GLuint texture) {
+    BYTEHOOK_STACK_SCOPE();
+    proxy_glBindTexture(target, texture);
+}
+
+static void bh_glDeleteTextures(GLsizei n, const GLuint* textures) {
+    BYTEHOOK_STACK_SCOPE();
+    proxy_glDeleteTextures(n, textures);
+}
+
+static void bh_glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
+                               GLsizei width, GLsizei height, GLenum format, GLenum type, const void* pixels) {
+    BYTEHOOK_STACK_SCOPE();
+    proxy_glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels);
+}
+
+static void bh_glTexParameteri(GLenum target, GLenum pname, GLint param) {
+    BYTEHOOK_STACK_SCOPE();
+    proxy_glTexParameteri(target, pname, param);
+}
+
+static void bh_glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget,
+                                      GLuint texture, GLint level) {
+    BYTEHOOK_STACK_SCOPE();
+    proxy_glFramebufferTexture2D(target, attachment, textarget, texture, level);
+}
+
+static void bh_glActiveTexture(GLenum texture) {
+    BYTEHOOK_STACK_SCOPE();
+    proxy_glActiveTexture(texture);
+}
+
+static void bh_glPixelStorei(GLenum pname, GLint param) {
+    BYTEHOOK_STACK_SCOPE();
+    proxy_glPixelStorei(pname, param);
+}
+
+static void install_hooks_once() {
+    bool expected = false;
+    if (!g_hooked.compare_exchange_strong(expected, true)) return;
+
+    resolve_real_gles_once();
+    bytehook_init(BYTEHOOK_MODE_AUTOMATIC, false);
+
+    // Primary dynamic GL loader hooks on official Ikemen GO (libmain.so)
+    bytehook_hook_single("libmain.so", nullptr, "eglGetProcAddress", (void*)bh_eglGetProcAddress, nullptr, nullptr);
+    bytehook_hook_single("libmain.so", nullptr, "SDL_GL_GetProcAddress", (void*)bh_SDL_GL_GetProcAddress, nullptr, nullptr);
+    bytehook_hook_single("libmain.so", nullptr, "dlsym", (void*)bh_dlsym, nullptr, nullptr);
+
+    // Direct PLT fallback hooks (if future upstream builds link GLES directly)
+    bytehook_hook_single("libmain.so", nullptr, "glTexImage2D", (void*)bh_glTexImage2D, nullptr, nullptr);
+    bytehook_hook_single("libmain.so", nullptr, "glBindTexture", (void*)bh_glBindTexture, nullptr, nullptr);
+    bytehook_hook_single("libmain.so", nullptr, "glDeleteTextures", (void*)bh_glDeleteTextures, nullptr, nullptr);
+    bytehook_hook_single("libmain.so", nullptr, "glTexSubImage2D", (void*)bh_glTexSubImage2D, nullptr, nullptr);
+    bytehook_hook_single("libmain.so", nullptr, "glTexParameteri", (void*)bh_glTexParameteri, nullptr, nullptr);
+    bytehook_hook_single("libmain.so", nullptr, "glFramebufferTexture2D", (void*)bh_glFramebufferTexture2D, nullptr, nullptr);
+    bytehook_hook_single("libmain.so", nullptr, "glActiveTexture", (void*)bh_glActiveTexture, nullptr, nullptr);
+    bytehook_hook_single("libmain.so", nullptr, "glPixelStorei", (void*)bh_glPixelStorei, nullptr, nullptr);
+
+    // Frame boundary & context teardown hooks on libSDL2.so
+    bytehook_hook_single("libSDL2.so", nullptr, "eglSwapBuffers", (void*)bh_eglSwapBuffers, nullptr, nullptr);
+    bytehook_hook_single("libSDL2.so", nullptr, "eglDestroyContext", (void*)bh_eglDestroyContext, nullptr, nullptr);
+}
+
+} // namespace
+
+// -----------------------------------------------------------------------------
+// JNI Entry Point (called from SDLActivity after loadLibraries())
+// -----------------------------------------------------------------------------
+extern "C" JNIEXPORT void JNICALL
+Java_org_libsdl_app_SDLActivity_nativeInitVramProxy(JNIEnv* env, jclass /*clazz*/,
+                                                    jboolean is64Bit,
+                                                    jlong totalMemMB,
+                                                    jstring jCacheDir) {
+    std::lock_guard<std::recursive_mutex> lk(g_mutex);
+
+    if (jCacheDir != nullptr) {
+        const char* cstr = env->GetStringUTFChars(jCacheDir, nullptr);
+        if (cstr) {
+            g_cache_dir = cstr;
+            env->ReleaseStringUTFChars(jCacheDir, cstr);
+        }
+    }
+
+    uint64_t l1MB, l2MB;
+    if (!is64Bit) {
+        // 32-bit armeabi-v7a: strict ~96MB total cap to protect 3GB virtual address space
+        l1MB = 64;
+        l2MB = 32;
+    } else if (totalMemMB >= 15360) {
+        l1MB = 256;
+        l2MB = 192;
+    } else if (totalMemMB >= 10240) {
+        l1MB = 224;
+        l2MB = 160;
+    } else if (totalMemMB >= 7168) {
+        l1MB = 160;
+        l2MB = 128;
+    } else {
+        l1MB = 112;
+        l2MB = 80;
+    }
+
+    g_l1_limit_bytes = l1MB * 1024ULL * 1024ULL;
+    g_l2_limit_bytes = l2MB * 1024ULL * 1024ULL;
+
+    install_hooks_once();
+    g_enabled.store(true, std::memory_order_release);
+
+    LOGI("Initialized 3-tier lossless VRAM proxy: 64bit=%d totalMem=%lldMB L1=%lluMB L2=%lluMB cache=%s",
+         (int)is64Bit, (long long)totalMemMB,
+         (unsigned long long)l1MB, (unsigned long long)l2MB,
+         g_cache_dir.c_str());
+}
