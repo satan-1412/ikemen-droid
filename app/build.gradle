@@ -19,6 +19,14 @@ android {
         namespace "org.libsdl.app"
     }
     compileSdkVersion 34
+
+    buildFeatures {
+        prefab true
+    }
+
+    packagingOptions {
+        pickFirst '**/libbytehook.so'
+    }
     
     defaultConfig {
         if (buildAsApplication) {
@@ -53,8 +61,12 @@ android {
         sourceSets.main {
             jniLibs.srcDir 'libs'
         }
-        
-        // （已安全移除 Android.mk 封印解除代码，全面转向 Go）
+
+        externalNativeBuild {
+            cmake {
+                path "jni/CMakeLists.txt"
+            }
+        }
     }
     
     lint {
@@ -84,6 +96,8 @@ dependencies {
     implementation 'com.github.junrar:junrar:7.5.5'
     // 🚀 跨进程无感热重启引擎 (彻底消除切换主程序进游时的闪退，免手动重开)
     implementation 'com.jakewharton:process-phoenix:2.1.2'
+    // 🛡️ OpenGL ES 无损三级虚拟显存代理底层 Hook (支持 32/64 位, minSdk 21+)
+    implementation 'com.bytedance:bytehook:1.0.9'
 }
 
 // =========================================================
