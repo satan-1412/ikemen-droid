@@ -43,6 +43,9 @@
 #ifndef GL_RG
 #define GL_RG 0x8227
 #endif
+#ifndef M_PURGE
+#define M_PURGE -101
+#endif
 
 namespace {
 
@@ -60,11 +63,7 @@ using PFN_glTexParameterf = void (*)(GLenum, GLenum, GLfloat);
 using PFN_glFramebufferTexture2D = void (*)(GLenum, GLenum, GLenum, GLuint, GLint);
 using PFN_glActiveTexture = void (*)(GLenum);
 using PFN_glPixelStorei = void (*)(GLenum, GLint);
-using PFN_eglGetProcAddress = __eglMustCastToProperFunctionPointerType (*)(const char*);
-using PFN_SDL_GL_GetProcAddress = void* (*)(const char*);
-using PFN_dlsym = void* (*)(void*, const char*);
-using PFN_eglSwapBuffers = EGLBoolean (*)(EGLDisplay, EGLSurface);
-using PFN_eglDestroyContext = EGLBoolean (*)(EGLDisplay, EGLContext);
+using PFN_mallopt = int (*)(int, int);
 
 static PFN_glTexImage2D            real_glTexImage2D            = nullptr;
 static PFN_glTexSubImage2D         real_glTexSubImage2D         = nullptr;
@@ -77,6 +76,7 @@ static PFN_glTexParameterf         real_glTexParameterf         = nullptr;
 static PFN_glFramebufferTexture2D  real_glFramebufferTexture2D  = nullptr;
 static PFN_glActiveTexture         real_glActiveTexture         = nullptr;
 static PFN_glPixelStorei           real_glPixelStorei           = nullptr;
+static PFN_mallopt                 real_mallopt                 = nullptr;
 
 static void resolve_real_gles_once() {
     static std::once_flag once;
@@ -98,7 +98,15 @@ static void resolve_real_gles_once() {
         if (!real_glFramebufferTexture2D) real_glFramebufferTexture2D = (PFN_glFramebufferTexture2D)loadGL("glFramebufferTexture2D");
         if (!real_glActiveTexture)        real_glActiveTexture        = (PFN_glActiveTexture)loadGL("glActiveTexture");
         if (!real_glPixelStorei)          real_glPixelStorei          = (PFN_glPixelStorei)loadGL("glPixelStorei");
+        if (!real_mallopt)                real_mallopt                = (PFN_mallopt)dlsym(RTLD_DEFAULT, "mallopt");
     });
+}
+
+static void purge_allocator_now() {
+    resolve_real_gles_once();
+    if (real_mallopt) {
+        real_mallopt(M_PURGE, 0);
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -450,12 +458,10 @@ static void ensure_resident_on_bind(TexEntry& e) {
 }
 
 static void maybe_purge_allocator() {
-#ifdef M_PURGE
     if (g_freed_since_purge >= 16ULL * 1024ULL * 1024ULL) {
         g_freed_since_purge = 0;
-        mallopt(M_PURGE, 0);
+        purge_allocator_now();
     }
-#endif
 }
 
 // -----------------------------------------------------------------------------
@@ -765,9 +771,7 @@ static void reset_all_textures_locked() {
             g_swap_write_cursor = 0;
         }
     }
-#ifdef M_PURGE
-    mallopt(M_PURGE, 0);
-#endif
+    purge_allocator_now();
 }
 
 // -----------------------------------------------------------------------------
@@ -823,25 +827,25 @@ static void* match_proxy_symbol(const char* name, void* realPtr) {
 }
 
 // -----------------------------------------------------------------------------
-// ByteHook PLT Wrappers (C++ BYTEHOOK_CALL_PREV(func, func_type, ...))
+// ByteHook PLT Wrappers (ByteHook 1.0.9 C++ BYTEHOOK_CALL_PREV(func, args...))
 // -----------------------------------------------------------------------------
 static __eglMustCastToProperFunctionPointerType bh_eglGetProcAddress(const char* procname) {
     BYTEHOOK_STACK_SCOPE();
-    auto realFn = BYTEHOOK_CALL_PREV(bh_eglGetProcAddress, PFN_eglGetProcAddress, procname);
+    auto realFn = BYTEHOOK_CALL_PREV(bh_eglGetProcAddress, procname);
     if (!realFn) return nullptr;
     return (__eglMustCastToProperFunctionPointerType)match_proxy_symbol(procname, (void*)realFn);
 }
 
 static void* bh_SDL_GL_GetProcAddress(const char* proc) {
     BYTEHOOK_STACK_SCOPE();
-    void* realFn = BYTEHOOK_CALL_PREV(bh_SDL_GL_GetProcAddress, PFN_SDL_GL_GetProcAddress, proc);
+    void* realFn = BYTEHOOK_CALL_PREV(bh_SDL_GL_GetProcAddress, proc);
     if (!realFn) return nullptr;
     return match_proxy_symbol(proc, realFn);
 }
 
 static void* bh_dlsym(void* handle, const char* symbol) {
     BYTEHOOK_STACK_SCOPE();
-    void* realFn = BYTEHOOK_CALL_PREV(bh_dlsym, PFN_dlsym, handle, symbol);
+    void* realFn = BYTEHOOK_CALL_PREV(bh_dlsym, handle, symbol);
     if (!realFn || !symbol) return realFn;
     if (symbol[0] == 'g' && symbol[1] == 'l') {
         return match_proxy_symbol(symbol, realFn);
@@ -855,7 +859,7 @@ static EGLBoolean bh_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
         std::lock_guard<std::recursive_mutex> lk(g_mutex);
         g_frame_counter++;
     }
-    return BYTEHOOK_CALL_PREV(bh_eglSwapBuffers, PFN_eglSwapBuffers, dpy, surface);
+    return BYTEHOOK_CALL_PREV(bh_eglSwapBuffers, dpy, surface);
 }
 
 static EGLBoolean bh_eglDestroyContext(EGLDisplay dpy, EGLContext ctx) {
@@ -864,7 +868,7 @@ static EGLBoolean bh_eglDestroyContext(EGLDisplay dpy, EGLContext ctx) {
         std::lock_guard<std::recursive_mutex> lk(g_mutex);
         reset_all_textures_locked();
     }
-    return BYTEHOOK_CALL_PREV(bh_eglDestroyContext, PFN_eglDestroyContext, dpy, ctx);
+    return BYTEHOOK_CALL_PREV(bh_eglDestroyContext, dpy, ctx);
 }
 
 static void bh_glTexImage2D(GLenum target, GLint level, GLint internalformat,
