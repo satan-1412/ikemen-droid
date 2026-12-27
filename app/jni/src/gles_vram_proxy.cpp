@@ -1,9 +1,13 @@
 // gles_vram_proxy.cpp
-// 3-Tier 100% Lossless OpenGL ES Texture Virtualization Proxy for Ikemen GO Android
+// 3-Tier 100% Lossless OpenGL ES Texture Virtualization Proxy for Ikemen GO Android (v2)
 // - L1: GPU Resident LRU Pool (configurable by 32/64-bit & device RAM)
 // - L2: RAM LZ4 Lossless Hot Cache (strictly bit-exact; pure-zero transparent frames stored as 0 bytes)
 // - L3: App Cache UFS Disk Swap (unlinked fd -> auto-deleted by kernel on exit/crash)
-// - Zero official Go engine modification; hooks libmain.so via ByteHook + GetProcAddress/dlsym
+// - v2 upgrades:
+//   * Reusable scratch buffers (zero per-texture multi-MB malloc churn / heap fragmentation)
+//   * Tighter pin threshold (<=32x32 + height<=4 palettes only) so medium sprites don't leak GPU VRAM
+//   * Immediate allocator page purge during L2->L3 loading flushes
+//   * Live JNI stats (nativeGetVramStats) for real-time loading & memory HUD
 // - Supports armeabi-v7a (32-bit) & arm64-v8a (64-bit), minSdkVersion 21+
 
 #include <jni.h>
@@ -16,6 +20,7 @@
 #include <unistd.h>
 #include <malloc.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -116,12 +121,21 @@ static std::recursive_mutex g_mutex;
 static std::atomic<bool> g_enabled{false};
 static std::atomic<bool> g_hooked{false};
 
-static uint64_t g_l1_limit_bytes = 160ULL * 1024ULL * 1024ULL; // GPU resident LRU pool
-static uint64_t g_l2_limit_bytes = 128ULL * 1024ULL * 1024ULL; // RAM LZ4 hot cache
+static uint64_t g_l1_limit_bytes = 128ULL * 1024ULL * 1024ULL; // GPU resident LRU pool
+static uint64_t g_l2_limit_bytes = 96ULL  * 1024ULL * 1024ULL; // RAM LZ4 hot cache
 static uint64_t g_l1_bytes = 0;
 static uint64_t g_l2_bytes = 0;
+static uint64_t g_l3_bytes = 0;
+static uint64_t g_pinned_bytes = 0;
+static uint64_t g_zero_frames = 0;
+static uint64_t g_total_uploads = 0;
 static uint64_t g_frame_counter = 1;
 static uint64_t g_freed_since_purge = 0;
+
+// Reusable scratch buffers (protected by g_mutex) to eliminate per-sprite malloc churn
+static std::vector<uint8_t> g_scratch_comp;
+static std::vector<uint8_t> g_scratch_raw;
+static std::vector<uint8_t> g_scratch_disk;
 
 // L3 Disk Swap (unlinked fd in app cache dir)
 static int      g_swap_fd = -1;
@@ -196,7 +210,6 @@ static int bytes_per_pixel(GLenum format, GLenum type) {
 }
 
 // Strict bit-exact all-zero check (only pure 0x00 transparent frames qualify).
-// If even a single byte in the entire texture is non-zero, returns false.
 static bool is_strictly_all_zero(const uint8_t* data, size_t len) {
     size_t i = 0;
     for (; i + 8 <= len; i += 8) {
@@ -210,6 +223,13 @@ static bool is_strictly_all_zero(const uint8_t* data, size_t len) {
     return true;
 }
 
+static void maybe_purge_allocator() {
+    if (g_freed_since_purge >= 16ULL * 1024ULL * 1024ULL) {
+        g_freed_since_purge = 0;
+        purge_allocator_now();
+    }
+}
+
 static bool open_swap_file_if_needed() {
     if (g_swap_fd >= 0) return true;
     if (g_cache_dir.empty()) return false;
@@ -221,6 +241,7 @@ static bool open_swap_file_if_needed() {
     g_swap_fd = fd;
     g_swap_write_cursor = 0;
     g_l3_live_count = 0;
+    g_l3_bytes = 0;
     return true;
 }
 
@@ -287,7 +308,9 @@ static void l2_touch(TexEntry& e) {
 }
 
 static void release_backing(TexEntry& e) {
-    if (e.tier == BackingTier::L2_RAM_LZ4) {
+    if (e.tier == BackingTier::ZERO_EMPTY) {
+        if (g_zero_frames > 0) g_zero_frames--;
+    } else if (e.tier == BackingTier::L2_RAM_LZ4) {
         l2_remove(e);
         if (g_l2_bytes >= e.lz4Ram.size()) g_l2_bytes -= e.lz4Ram.size();
         else g_l2_bytes = 0;
@@ -295,6 +318,8 @@ static void release_backing(TexEntry& e) {
         std::vector<uint8_t>().swap(e.lz4Ram);
     } else if (e.tier == BackingTier::L3_DISK_LZ4) {
         if (g_l3_live_count > 0) g_l3_live_count--;
+        if (g_l3_bytes >= e.diskSize) g_l3_bytes -= e.diskSize;
+        else g_l3_bytes = 0;
         e.diskOffset = 0;
         e.diskSize = 0;
         if (g_l3_live_count == 0 && g_swap_fd >= 0) {
@@ -334,6 +359,7 @@ static void flush_l2_to_l3_if_needed() {
         ve.diskSize = sz;
         ve.tier = BackingTier::L3_DISK_LZ4;
         g_l3_live_count++;
+        g_l3_bytes += sz;
 
         l2_remove(ve);
         if (g_l2_bytes >= sz) g_l2_bytes -= sz;
@@ -341,6 +367,8 @@ static void flush_l2_to_l3_if_needed() {
         g_freed_since_purge += sz;
         std::vector<uint8_t>().swap(ve.lz4Ram);
     }
+    // Immediately return flushed RAM pages to OS during heavy loading
+    maybe_purge_allocator();
 }
 
 static void replay_tex_params(const TexEntry& e) {
@@ -424,13 +452,14 @@ static void ensure_resident_on_bind(TexEntry& e) {
     }
     if (e.tier == BackingTier::NONE || e.rawBytes == 0) return;
 
-    std::vector<uint8_t> rawBuf;
     try {
+        if (g_scratch_raw.size() < e.rawBytes) {
+            g_scratch_raw.resize(e.rawBytes);
+        }
         if (e.tier == BackingTier::ZERO_EMPTY) {
-            rawBuf.assign(e.rawBytes, 0u);
+            memset(g_scratch_raw.data(), 0, e.rawBytes);
         } else if (e.tier == BackingTier::L2_RAM_LZ4) {
-            rawBuf.resize(e.rawBytes);
-            int dec = lz4c_decompress(e.lz4Ram.data(), rawBuf.data(), (int)e.lz4Ram.size(), (int)e.rawBytes);
+            int dec = lz4c_decompress(e.lz4Ram.data(), g_scratch_raw.data(), (int)e.lz4Ram.size(), (int)e.rawBytes);
             if (dec != (int)e.rawBytes) {
                 LOGE("LZ4 RAM decompress mismatch for tex %u (%d != %u)", e.id, dec, e.rawBytes);
                 return;
@@ -438,13 +467,14 @@ static void ensure_resident_on_bind(TexEntry& e) {
             l2_touch(e);
         } else if (e.tier == BackingTier::L3_DISK_LZ4) {
             if (g_swap_fd < 0 || e.diskSize == 0) return;
-            std::vector<uint8_t> comp(e.diskSize);
-            if (!pread_all(g_swap_fd, comp.data(), e.diskSize, e.diskOffset)) {
+            if (g_scratch_disk.size() < e.diskSize) {
+                g_scratch_disk.resize(e.diskSize);
+            }
+            if (!pread_all(g_swap_fd, g_scratch_disk.data(), e.diskSize, e.diskOffset)) {
                 LOGE("L3 swap pread failed for tex %u", e.id);
                 return;
             }
-            rawBuf.resize(e.rawBytes);
-            int dec = lz4c_decompress(comp.data(), rawBuf.data(), (int)e.diskSize, (int)e.rawBytes);
+            int dec = lz4c_decompress(g_scratch_disk.data(), g_scratch_raw.data(), (int)e.diskSize, (int)e.rawBytes);
             if (dec != (int)e.rawBytes) {
                 LOGE("LZ4 L3 decompress mismatch for tex %u (%d != %u)", e.id, dec, e.rawBytes);
                 return;
@@ -454,14 +484,7 @@ static void ensure_resident_on_bind(TexEntry& e) {
         return;
     }
 
-    upload_to_gpu_now(e, rawBuf.data());
-}
-
-static void maybe_purge_allocator() {
-    if (g_freed_since_purge >= 16ULL * 1024ULL * 1024ULL) {
-        g_freed_since_purge = 0;
-        purge_allocator_now();
-    }
+    upload_to_gpu_now(e, g_scratch_raw.data());
 }
 
 // -----------------------------------------------------------------------------
@@ -559,6 +582,7 @@ static void pin_texture_locked(GLuint id) {
         return;
     }
     TexEntry& e = it->second;
+    if (e.pinned) return;
     if (!e.residentInGpu && e.tier != BackingTier::NONE) {
         ensure_resident_on_bind(e);
     }
@@ -567,6 +591,7 @@ static void pin_texture_locked(GLuint id) {
     if (e.residentInGpu && g_l1_bytes >= e.rawBytes) {
         g_l1_bytes -= e.rawBytes;
     }
+    g_pinned_bytes += e.rawBytes;
     release_backing(e);
 }
 
@@ -588,41 +613,42 @@ static void proxy_glTexImage2D(GLenum target, GLint level, GLint internalformat,
         return;
     }
 
+    g_total_uploads++;
     TexEntry& e = g_textures[id];
     e.id = id;
 
-    if (e.residentInGpu && !e.pinned) {
-        l1_remove(e);
-        if (g_l1_bytes >= e.rawBytes) g_l1_bytes -= e.rawBytes;
-        else g_l1_bytes = 0;
+    if (e.residentInGpu) {
+        if (e.pinned) {
+            if (g_pinned_bytes >= e.rawBytes) g_pinned_bytes -= e.rawBytes;
+            else g_pinned_bytes = 0;
+        } else {
+            l1_remove(e);
+            if (g_l1_bytes >= e.rawBytes) g_l1_bytes -= e.rawBytes;
+            else g_l1_bytes = 0;
+        }
         e.residentInGpu = false;
     }
     release_backing(e);
 
     int bpp = bytes_per_pixel(format, type);
     uint64_t pixelCount = (width > 0 && height > 0) ? ((uint64_t)width * (uint64_t)height) : 0;
+    uint64_t rowBytes = (width > 0 && bpp > 0) ? ((uint64_t)width * (uint64_t)bpp) : 0;
+    uint64_t align = (uint64_t)g_unpack_alignment;
+    uint64_t stride = (rowBytes > 0) ? (((rowBytes + align - 1ULL) / align) * align) : 0;
+    uint64_t totalBytes64 = stride * (uint64_t)(height > 0 ? height : 0);
 
-    // Pin small sprites, 256x1 palette LUTs, mipmaps, FBO allocations, or exotic formats
+    // Pin ONLY tiny icons (<=32x32), 256x1 palette LUTs (height<=4), mipmaps, FBO allocations, or exotic formats
     bool shouldPin = e.pinned || level != 0 || border != 0 || pixels == nullptr ||
                      bpp == 0 || g_unpack_row_length != 0 ||
                      width <= 0 || height <= 0 ||
-                     height <= 4 || pixelCount <= 16384ULL;
+                     height <= 4 || pixelCount <= 1024ULL ||
+                     totalBytes64 == 0 || totalBytes64 > (256ULL * 1024ULL * 1024ULL);
 
     if (shouldPin) {
         e.pinned = true;
         e.residentInGpu = true;
-        e.rawBytes = 0;
-        real_glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
-        return;
-    }
-
-    uint64_t rowBytes = (uint64_t)width * (uint64_t)bpp;
-    uint64_t align = (uint64_t)g_unpack_alignment;
-    uint64_t stride = ((rowBytes + align - 1ULL) / align) * align;
-    uint64_t totalBytes64 = stride * (uint64_t)height;
-    if (totalBytes64 == 0 || totalBytes64 > (256ULL * 1024ULL * 1024ULL)) {
-        e.pinned = true;
-        e.residentInGpu = true;
+        e.rawBytes = (uint32_t)(totalBytes64 <= 0xFFFFFFFFULL ? totalBytes64 : 0);
+        g_pinned_bytes += e.rawBytes;
         real_glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
         return;
     }
@@ -640,19 +666,20 @@ static void proxy_glTexImage2D(GLenum target, GLint level, GLint internalformat,
     // 1. Strict all-zero transparent frame check (0 bytes stored, 100% bit-exact)
     if (is_strictly_all_zero(raw, (size_t)totalBytes64)) {
         e.tier = BackingTier::ZERO_EMPTY;
+        g_zero_frames++;
     } else {
-        // 2. Full 100% bit-exact LZ4 compression into L2 RAM
+        // 2. Full 100% bit-exact LZ4 compression using reusable scratch buffer
         int bound = lz4c_compress_bound((int)totalBytes64);
         bool compressedOk = false;
         try {
-            std::vector<uint8_t> comp((size_t)bound);
-            int csz = lz4c_compress(raw, comp.data(), (int)totalBytes64, bound);
+            if (g_scratch_comp.size() < (size_t)bound) {
+                g_scratch_comp.resize((size_t)bound);
+            }
+            int csz = lz4c_compress(raw, g_scratch_comp.data(), (int)totalBytes64, bound);
             if (csz > 0) {
-                comp.resize((size_t)csz);
-                comp.shrink_to_fit();
-                e.lz4Ram.swap(comp);
+                e.lz4Ram.assign(g_scratch_comp.data(), g_scratch_comp.data() + csz);
                 e.tier = BackingTier::L2_RAM_LZ4;
-                g_l2_bytes += e.lz4Ram.size();
+                g_l2_bytes += (uint64_t)csz;
                 l2_touch(e);
                 flush_l2_to_l3_if_needed();
                 compressedOk = true;
@@ -663,6 +690,7 @@ static void proxy_glTexImage2D(GLenum target, GLint level, GLint internalformat,
         if (!compressedOk) {
             e.pinned = true;
             e.residentInGpu = true;
+            g_pinned_bytes += e.rawBytes;
             real_glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
             return;
         }
@@ -744,10 +772,15 @@ static void proxy_glDeleteTextures(GLsizei n, const GLuint* textures) {
             auto it = g_textures.find(id);
             if (it != g_textures.end()) {
                 TexEntry& e = it->second;
-                if (e.residentInGpu && !e.pinned) {
-                    l1_remove(e);
-                    if (g_l1_bytes >= e.rawBytes) g_l1_bytes -= e.rawBytes;
-                    else g_l1_bytes = 0;
+                if (e.residentInGpu) {
+                    if (e.pinned) {
+                        if (g_pinned_bytes >= e.rawBytes) g_pinned_bytes -= e.rawBytes;
+                        else g_pinned_bytes = 0;
+                    } else {
+                        l1_remove(e);
+                        if (g_l1_bytes >= e.rawBytes) g_l1_bytes -= e.rawBytes;
+                        else g_l1_bytes = 0;
+                    }
                 }
                 release_backing(e);
                 g_textures.erase(it);
@@ -764,8 +797,14 @@ static void reset_all_textures_locked() {
     g_textures.clear();
     g_l1_bytes = 0;
     g_l2_bytes = 0;
+    g_l3_bytes = 0;
+    g_pinned_bytes = 0;
+    g_zero_frames = 0;
     g_l3_live_count = 0;
     memset(g_bound_tex, 0, sizeof(g_bound_tex));
+    std::vector<uint8_t>().swap(g_scratch_comp);
+    std::vector<uint8_t>().swap(g_scratch_raw);
+    std::vector<uint8_t>().swap(g_scratch_disk);
     if (g_swap_fd >= 0) {
         if (ftruncate(g_swap_fd, 0) == 0) {
             g_swap_write_cursor = 0;
@@ -937,7 +976,8 @@ static void install_hooks_once() {
     bytehook_hook_single("libmain.so", nullptr, "glActiveTexture", (void*)bh_glActiveTexture, nullptr, nullptr);
     bytehook_hook_single("libmain.so", nullptr, "glPixelStorei", (void*)bh_glPixelStorei, nullptr, nullptr);
 
-    // Frame boundary & context teardown hooks on libSDL2.so
+    // Frame boundary, GL proc & context teardown hooks on libSDL2.so
+    bytehook_hook_single("libSDL2.so", nullptr, "SDL_GL_GetProcAddress", (void*)bh_SDL_GL_GetProcAddress, nullptr, nullptr);
     bytehook_hook_single("libSDL2.so", nullptr, "eglSwapBuffers", (void*)bh_eglSwapBuffers, nullptr, nullptr);
     bytehook_hook_single("libSDL2.so", nullptr, "eglDestroyContext", (void*)bh_eglDestroyContext, nullptr, nullptr);
 }
@@ -945,7 +985,7 @@ static void install_hooks_once() {
 } // namespace
 
 // -----------------------------------------------------------------------------
-// JNI Entry Point (called from SDLActivity after loadLibraries())
+// JNI Entry Points
 // -----------------------------------------------------------------------------
 extern "C" JNIEXPORT void JNICALL
 Java_org_libsdl_app_SDLActivity_nativeInitVramProxy(JNIEnv* env, jclass /*clazz*/,
@@ -964,21 +1004,21 @@ Java_org_libsdl_app_SDLActivity_nativeInitVramProxy(JNIEnv* env, jclass /*clazz*
 
     uint64_t l1MB, l2MB;
     if (!is64Bit) {
-        // 32-bit armeabi-v7a: strict ~96MB total cap to protect 3GB virtual address space
-        l1MB = 64;
+        // 32-bit armeabi-v7a: strict ~80MB total cap to protect 3GB virtual address space
+        l1MB = 48;
         l2MB = 32;
     } else if (totalMemMB >= 15360) {
-        l1MB = 256;
-        l2MB = 192;
-    } else if (totalMemMB >= 10240) {
         l1MB = 224;
-        l2MB = 160;
-    } else if (totalMemMB >= 7168) {
-        l1MB = 160;
         l2MB = 128;
-    } else {
-        l1MB = 112;
+    } else if (totalMemMB >= 10240) {
+        l1MB = 192;
+        l2MB = 96;
+    } else if (totalMemMB >= 7168) {
+        l1MB = 144;
         l2MB = 80;
+    } else {
+        l1MB = 96;
+        l2MB = 64;
     }
 
     g_l1_limit_bytes = l1MB * 1024ULL * 1024ULL;
@@ -987,8 +1027,24 @@ Java_org_libsdl_app_SDLActivity_nativeInitVramProxy(JNIEnv* env, jclass /*clazz*
     install_hooks_once();
     g_enabled.store(true, std::memory_order_release);
 
-    LOGI("Initialized 3-tier lossless VRAM proxy: 64bit=%d totalMem=%lldMB L1=%lluMB L2=%lluMB cache=%s",
+    LOGI("Initialized 3-tier lossless VRAM proxy v2: 64bit=%d totalMem=%lldMB L1=%lluMB L2=%lluMB cache=%s",
          (int)is64Bit, (long long)totalMemMB,
          (unsigned long long)l1MB, (unsigned long long)l2MB,
          g_cache_dir.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_libsdl_app_SDLActivity_nativeGetVramStats(JNIEnv* env, jclass /*clazz*/) {
+    std::lock_guard<std::recursive_mutex> lk(g_mutex);
+    char buf[192];
+    snprintf(buf, sizeof(buf),
+             "TEX:%zu(+%llu) | GPU:%lluM+P%lluM | RAM:%lluM | DISK:%lluM | Z:%llu",
+             g_textures.size(),
+             (unsigned long long)g_total_uploads,
+             (unsigned long long)(g_l1_bytes / (1024ULL * 1024ULL)),
+             (unsigned long long)(g_pinned_bytes / (1024ULL * 1024ULL)),
+             (unsigned long long)(g_l2_bytes / (1024ULL * 1024ULL)),
+             (unsigned long long)(g_l3_bytes / (1024ULL * 1024ULL)),
+             (unsigned long long)g_zero_frames);
+    return env->NewStringUTF(buf);
 }
