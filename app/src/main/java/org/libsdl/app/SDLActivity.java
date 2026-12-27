@@ -235,6 +235,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         } catch (UnsatisfiedLinkError ignored) {}
     }
     public static native void nativeOnSDLReady(String path);
+    public static native void nativeInitVramProxy(boolean is64Bit, long totalMemMB, String cacheDir);
     private static final String TAG = "SDL";
     private static final int SDL_MAJOR_VERSION = 2;
     private static final int SDL_MINOR_VERSION = 32;
@@ -340,6 +341,22 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
     public void loadLibraries() {
        for (String lib : getLibraries()) {
           SDL.loadLibrary(lib, this);
+       }
+       try {
+          System.loadLibrary("gles_vram_proxy");
+          long totalMB = 4096L;
+          try {
+             android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+             if (am != null) {
+                android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
+                am.getMemoryInfo(mi);
+                totalMB = mi.totalMem / (1024L * 1024L);
+             }
+          } catch (Throwable ignored) {}
+          String cachePath = (getCacheDir() != null) ? getCacheDir().getAbsolutePath() : "";
+          nativeInitVramProxy(mIs64BitRuntime, totalMB, cachePath);
+       } catch (Throwable t) {
+          Log.w(TAG, "GLES VRAM proxy skipped: " + t.getMessage());
        }
     }
 
@@ -595,16 +612,16 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
                 long limitMB;
                 if (totalMB >= 15360L) {
                     gogc = 500;
-                    limitMB = (totalMB * 68L) / 100L;
+                    limitMB = (totalMB * 60L) / 100L;
                 } else if (totalMB >= 10240L) {
                     gogc = 400;
-                    limitMB = (totalMB * 65L) / 100L;
+                    limitMB = (totalMB * 55L) / 100L;
                 } else if (totalMB >= 7168L) {
                     gogc = 300;
-                    limitMB = (totalMB * 60L) / 100L;
+                    limitMB = (totalMB * 48L) / 100L;
                 } else {
-                    gogc = 150;
-                    limitMB = Math.max(2048L, (totalMB * 55L) / 100L);
+                    gogc = 200;
+                    limitMB = Math.max(1536L, (totalMB * 45L) / 100L);
                 }
                 android.system.Os.setenv("GODEBUG", "asyncpreemptoff=1,cgocheck=0,madvdontneed=1,updatemaxprocs=0,gctrace=0", true);
                 android.system.Os.setenv("GOMAXPROCS", String.valueOf(cpuCores), true);
@@ -613,7 +630,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
                 System.setProperty("SDL_THREAD_STACK_SIZE", "8388608");
                 Log.i(TAG, "IkemenGO 64-bit Tuned: cores=" + cpuCores + " total=" + totalMB + "MB -> GOMEMLIMIT=" + limitMB + "MiB GOGC=" + gogc);
             } else {
-                long limitMB = Math.min(1536L, Math.max(768L, (totalMB * 60L) / 100L));
+                long limitMB = Math.min(1024L, Math.max(640L, (totalMB * 45L) / 100L));
                 int procs32 = Math.min(cpuCores, 4);
                 android.system.Os.setenv("GODEBUG", "asyncpreemptoff=1,madvdontneed=1,updatemaxprocs=0", true);
                 android.system.Os.setenv("GOMAXPROCS", String.valueOf(procs32), true);
@@ -1203,6 +1220,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
             SharedPreferences gamepadPrefs = getSharedPreferences("IkemenGamepad_Pro_V5", Context.MODE_PRIVATE);
             boolean isIntegrationMode = gamepadPrefs.getBoolean("IntegrationMode", false);
             
+            initDefaultConfigIfMissing(mBasePath);
             // 【完全尊重原版】：只有玩家手动开启兼容模式，才会执行路径嗅探。否则什么都不做。
             if (isIntegrationMode) {
                 Log.i("SDL", L("兼容模式已开启，准备执行配置扫描与路径兜底..."));
@@ -1354,9 +1372,11 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
             sb.append("EnableModelShadow = 0\r\n");
             if (mIs64BitRuntime) {
                 sb.append("LifeBarTextureAtlasSize = 2048\r\n");
-                sb.append("StageTextureAtlasSize = 4096\r\n");
-                sb.append("CharacterTextureAtlasSize = 4096\r\n");
-                sb.append("TextureAtlasSize = 4096\r\n");
+                sb.append("StageTextureAtlasSize = 2048\r\n");
+                sb.append("CharacterTextureAtlasSize = 0\r\n");
+                sb.append("TextureAtlasSize = 2048\r\n");
+            } else {
+                sb.append("CharacterTextureAtlasSize = 0\r\n");
             }
             String[] keys = {"up", "down", "left", "right", "a", "b", "c", "x", "y", "z", "start", "d", "w", "menu"};
             java.util.Map<String, String> p1Map = DynamicGamepadView.getCurrentVirtualKeyMappings();
@@ -1371,6 +1391,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
                     sb.append(k).append(" = Not used\r\n");
                 }
             }
+            sb.append("\r\n[Config]\r\nFirstRun = 0\r\n");
             try (BufferedWriter bw = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(configFile), "UTF-8"))) {
                 bw.write(sb.toString());
             }
