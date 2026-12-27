@@ -93,6 +93,8 @@ import java.util.List;
         public String menuButtonName = L("⚙ 高级设置"); // 【新增】菜单按钮自定义名字
     public static boolean alwaysAskFolder = true; // 【新增】每次启动选择目录开关 (全局生效)
     public static boolean isIntegrationModeEnabled = false; // 【新增】整合包兼容模式开关
+    public boolean isDebugHudEnabled = false; // 【新增】调试性能监控浮层开关
+    public int customBrightnessPercent = 0; // 【新增】自定义屏幕亮度 (0=跟随系统, 1~100=手动%)
     
     // ================= 新增：预设文件夹管理系统变量 =================
     public static class FolderPreset {
@@ -2472,6 +2474,16 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
                     dialog.dismiss();
                 }),
                 createFgCard(L("⏳ 定时休眠"), L("倒计时暂停息屏"), "#EF4444", false, false, d, v -> { showSleepTimerDialog(); dialog.dismiss(); })));
+        tabSystem.addView(createFgRow(d,
+                createFgCard(L("📊 调试性能监控"), isDebugHudEnabled ? L("内存/显存实时显示") : L("默认关闭不遮挡"), "#10B981", isDebugHudEnabled, true, d, v -> {
+                    isDebugHudEnabled = !isDebugHudEnabled;
+                    saveConfig();
+                    if (getContext() instanceof SDLActivity) ((SDLActivity) getContext()).setDebugHudEnabled(isDebugHudEnabled);
+                    dialog.dismiss(); showMainMenu();
+                }),
+                createFgCard(L("☀️ 屏幕亮度调节"), customBrightnessPercent <= 0 ? L("当前: 跟随系统") : (L("当前: ") + customBrightnessPercent + "%"), "#F59E0B", customBrightnessPercent > 0, false, d, v -> {
+                    showBrightnessSettingsDialog(); dialog.dismiss();
+                })));
 
         contentHost.addView(layout);
         contentHost.addView(tabVisual);
@@ -4631,6 +4643,8 @@ editor.putInt("AutoHideSec_" + currentSlot, autoHideSeconds);
             editor.putString("MenuButtonName_" + currentSlot, menuButtonName);
             editor.putBoolean("AlwaysAskFolder", alwaysAskFolder); // 全局保存
             editor.putBoolean("IntegrationMode", isIntegrationModeEnabled); // 全局保存：整合包兼容模式
+            editor.putBoolean("DebugHudEnabled", isDebugHudEnabled); // 全局保存：调试性能监控
+            editor.putInt("CustomBrightnessPercent", customBrightnessPercent); // 全局保存：屏幕亮度
             editor.putBoolean("DynamicScaleEnabled_" + currentSlot, isDynamicScaleEnabled);
 
             
@@ -4806,6 +4820,12 @@ editor.putInt("AutoHideSec_" + currentSlot, autoHideSeconds);
             menuButtonName = prefs.getString("MenuButtonName_" + slot, L("⚙ 高级设置"));
             alwaysAskFolder = prefs.getBoolean("AlwaysAskFolder", true);
             isIntegrationModeEnabled = prefs.getBoolean("IntegrationMode", false); // 读取整合包兼容模式
+            isDebugHudEnabled = prefs.getBoolean("DebugHudEnabled", false);
+            customBrightnessPercent = prefs.getInt("CustomBrightnessPercent", 0);
+            if (getContext() instanceof SDLActivity) {
+                ((SDLActivity) getContext()).setDebugHudEnabled(isDebugHudEnabled);
+                ((SDLActivity) getContext()).applyCustomBrightness(customBrightnessPercent);
+            }
             isDynamicScaleEnabled = prefs.getBoolean("DynamicScaleEnabled_" + slot, false);
 
             
@@ -5626,6 +5646,84 @@ editor.putInt("AutoHideSec_" + currentSlot, autoHideSeconds);
         btnLayout.addView(cancelBtn);
         btnLayout.addView(startBtn);
         layout.addView(btnLayout);
+
+        dialog.setContentView(layout);
+        dialog.show();
+    }
+
+    // ================= 新增：屏幕亮度独立调节弹窗 =================
+    private void showBrightnessSettingsDialog() {
+        final android.app.Dialog dialog = new android.app.Dialog(getContext(), android.R.style.Theme_DeviceDefault_Dialog);
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+
+        LinearLayout layout = new LinearLayout(getContext());
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setPadding(60, 60, 60, 60);
+        layout.setBackground(getCustomDialogBackground());
+
+        layout.addView(createTitle(L("☀️ 游戏屏幕亮度调节")));
+
+        final TextView statusTv = new TextView(getContext());
+        statusTv.setText(customBrightnessPercent <= 0 ? L("当前模式：跟随系统亮度") : (L("当前模式：手动锁定 ") + customBrightnessPercent + "%"));
+        statusTv.setTextColor(Color.parseColor("#FFD54F"));
+        statusTv.setTextSize(dialogTextSize);
+        statusTv.setPadding(0, 10, 0, 20);
+        layout.addView(statusTv);
+
+        final int[] pendingPercent = {customBrightnessPercent <= 0 ? 75 : customBrightnessPercent};
+        final SeekBar brightBar = createColorBar(layout, L("亮度百分比 (1% - 100%，拖动实时生效)"), pendingPercent[0]);
+        brightBar.setMax(100);
+        brightBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+                if (fromUser) {
+                    pendingPercent[0] = Math.max(1, p);
+                    statusTv.setText(L("当前模式：手动锁定 ") + pendingPercent[0] + "%");
+                    if (getContext() instanceof SDLActivity) {
+                        ((SDLActivity) getContext()).applyCustomBrightness(pendingPercent[0]);
+                    }
+                }
+            }
+            public void onStartTrackingTouch(SeekBar s) {}
+            public void onStopTrackingTouch(SeekBar s) {}
+        });
+
+        LinearLayout btnRow = new LinearLayout(getContext());
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setPadding(0, 40, 0, 0);
+
+        Button sysBtn = new Button(getContext());
+        sysBtn.setText(L("🔄 跟随系统"));
+        sysBtn.setTextColor(Color.WHITE);
+        sysBtn.setBackgroundColor(Color.parseColor("#607D8B"));
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp1.setMargins(0, 0, 12, 0);
+        sysBtn.setLayoutParams(lp1);
+        sysBtn.setOnClickListener(v -> {
+            customBrightnessPercent = 0;
+            saveConfig();
+            if (getContext() instanceof SDLActivity) ((SDLActivity) getContext()).applyCustomBrightness(0);
+            Toast.makeText(getContext(), L("已恢复跟随系统亮度"), Toast.LENGTH_SHORT).show();
+            dialog.dismiss();
+        });
+
+        Button saveBtn = new Button(getContext());
+        saveBtn.setText(L("💾 保存亮度"));
+        saveBtn.setTextColor(Color.WHITE);
+        saveBtn.setBackgroundColor(Color.parseColor("#1976D2"));
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp2.setMargins(12, 0, 0, 0);
+        saveBtn.setLayoutParams(lp2);
+        saveBtn.setOnClickListener(v -> {
+            customBrightnessPercent = Math.max(1, Math.min(100, pendingPercent[0]));
+            saveConfig();
+            if (getContext() instanceof SDLActivity) ((SDLActivity) getContext()).applyCustomBrightness(customBrightnessPercent);
+            Toast.makeText(getContext(), L("已锁定亮度: ") + customBrightnessPercent + "%", Toast.LENGTH_SHORT).show();
+            dialog.dismiss();
+        });
+
+        btnRow.addView(sysBtn);
+        btnRow.addView(saveBtn);
+        layout.addView(btnRow);
 
         dialog.setContentView(layout);
         dialog.show();

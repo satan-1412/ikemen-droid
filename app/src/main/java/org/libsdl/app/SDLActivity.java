@@ -236,6 +236,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
     }
     public static native void nativeOnSDLReady(String path);
     public static native void nativeInitVramProxy(boolean is64Bit, long totalMemMB, String cacheDir);
+    public static native String nativeGetVramStats();
     private static final String TAG = "SDL";
     private static final int SDL_MAJOR_VERSION = 2;
     private static final int SDL_MINOR_VERSION = 32;
@@ -612,16 +613,16 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
                 long limitMB;
                 if (totalMB >= 15360L) {
                     gogc = 500;
-                    limitMB = (totalMB * 60L) / 100L;
+                    limitMB = Math.min(4096L, (totalMB * 28L) / 100L);
                 } else if (totalMB >= 10240L) {
                     gogc = 400;
-                    limitMB = (totalMB * 55L) / 100L;
+                    limitMB = Math.min(3072L, (totalMB * 28L) / 100L);
                 } else if (totalMB >= 7168L) {
                     gogc = 300;
-                    limitMB = (totalMB * 48L) / 100L;
+                    limitMB = Math.min(2048L, (totalMB * 26L) / 100L);
                 } else {
                     gogc = 200;
-                    limitMB = Math.max(1536L, (totalMB * 45L) / 100L);
+                    limitMB = Math.min(1408L, Math.max(1024L, (totalMB * 25L) / 100L));
                 }
                 android.system.Os.setenv("GODEBUG", "asyncpreemptoff=1,cgocheck=0,madvdontneed=1,updatemaxprocs=0,gctrace=0", true);
                 android.system.Os.setenv("GOMAXPROCS", String.valueOf(cpuCores), true);
@@ -630,7 +631,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
                 System.setProperty("SDL_THREAD_STACK_SIZE", "8388608");
                 Log.i(TAG, "IkemenGO 64-bit Tuned: cores=" + cpuCores + " total=" + totalMB + "MB -> GOMEMLIMIT=" + limitMB + "MiB GOGC=" + gogc);
             } else {
-                long limitMB = Math.min(1024L, Math.max(640L, (totalMB * 45L) / 100L));
+                long limitMB = Math.min(768L, Math.max(512L, (totalMB * 28L) / 100L));
                 int procs32 = Math.min(cpuCores, 4);
                 android.system.Os.setenv("GODEBUG", "asyncpreemptoff=1,madvdontneed=1,updatemaxprocs=0", true);
                 android.system.Os.setenv("GOMAXPROCS", String.valueOf(procs32), true);
@@ -815,7 +816,29 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT, 
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT);
         mLayout.addView(dynamicGamepad, lp);
-        
+
+        mDebugHudView = new TextView(this);
+        mDebugHudView.setClickable(false);
+        mDebugHudView.setFocusable(false);
+        mDebugHudView.setTextColor(Color.parseColor("#E2F8FF"));
+        mDebugHudView.setTextSize(10.5f);
+        mDebugHudView.setTypeface(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD);
+        mDebugHudView.setPadding(16, 8, 16, 8);
+        android.graphics.drawable.GradientDrawable hudBg = new android.graphics.drawable.GradientDrawable();
+        hudBg.setColor(Color.argb(165, 8, 14, 24));
+        hudBg.setCornerRadius(12f);
+        hudBg.setStroke(2, Color.argb(120, 0, 229, 255));
+        mDebugHudView.setBackground(hudBg);
+        FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hudLp.gravity = Gravity.TOP | Gravity.START;
+        hudLp.leftMargin = 16;
+        hudLp.topMargin = 16;
+        mDebugHudView.setVisibility(View.GONE);
+        rootLayout.addView(mDebugHudView, hudLp);
+        setDebugHudEnabled(dynamicGamepad.isDebugHudEnabled);
+        applyCustomBrightness(dynamicGamepad.customBrightnessPercent);
+
         if (dynamicGamepad.isAutoHideEnabled) {
             mUIHandler.postDelayed(hideRunnable, dynamicGamepad.autoHideSeconds * 1000L);
         }
@@ -876,6 +899,80 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         } else {
             setupContent();
         }
+    }
+
+    private TextView mDebugHudView;
+    private boolean mDebugHudEnabled = false;
+    private final Runnable mDebugHudRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!mDebugHudEnabled || mDebugHudView == null || isFinishing()) return;
+            long rssMB = readProcessRssMB();
+            long availMB = 0L, totalMB = 0L;
+            try {
+                android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+                if (am != null) {
+                    android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
+                    am.getMemoryInfo(mi);
+                    availMB = mi.availMem / (1024L * 1024L);
+                    totalMB = mi.totalMem / (1024L * 1024L);
+                }
+            } catch (Throwable ignored) {}
+            String vramLine;
+            try {
+                vramLine = nativeGetVramStats();
+            } catch (Throwable t) {
+                vramLine = "VRAM: N/A";
+            }
+            String archTag = mIs64BitRuntime ? "64b" : "32b";
+            String line1 = "[" + archTag + " " + Math.round(mTargetRefreshHz) + "Hz] RSS:" + rssMB + "M | FREE:" + availMB + "/" + totalMB + "M";
+            mDebugHudView.setText(line1 + "\n" + vramLine);
+            mUIHandler.postDelayed(this, 500L);
+        }
+    };
+
+    private long readProcessRssMB() {
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream("/proc/self/status"), "UTF-8"))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (line.startsWith("VmRSS:")) {
+                    String num = line.replaceAll("[^0-9]", "");
+                    if (!num.isEmpty()) return Long.parseLong(num) / 1024L;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return 0L;
+    }
+
+    public void setDebugHudEnabled(final boolean enabled) {
+        mDebugHudEnabled = enabled;
+        runOnUiThread(() -> {
+            if (mDebugHudView == null) return;
+            mUIHandler.removeCallbacks(mDebugHudRunnable);
+            if (enabled) {
+                mDebugHudView.setVisibility(View.VISIBLE);
+                mDebugHudView.bringToFront();
+                mUIHandler.post(mDebugHudRunnable);
+            } else {
+                mDebugHudView.setVisibility(View.GONE);
+            }
+        });
+    }
+
+    public void applyCustomBrightness(final int percent) {
+        runOnUiThread(() -> {
+            try {
+                Window w = getWindow();
+                if (w == null) return;
+                WindowManager.LayoutParams lp = w.getAttributes();
+                if (percent <= 0) {
+                    lp.screenBrightness = -1.0f;
+                } else {
+                    lp.screenBrightness = Math.max(0.01f, Math.min(1.0f, percent / 100.0f));
+                }
+                w.setAttributes(lp);
+            } catch (Throwable ignored) {}
+        });
     }
 
     // === 把方法放在这里 ===
