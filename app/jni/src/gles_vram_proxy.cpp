@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <atomic>
 #include <list>
@@ -131,6 +132,15 @@ static uint64_t g_zero_frames = 0;
 static uint64_t g_total_uploads = 0;
 static uint64_t g_frame_counter = 1;
 static uint64_t g_freed_since_purge = 0;
+static uint64_t g_fps_window_frames = 0;
+static uint64_t g_fps_last_ns = 0;
+static uint32_t g_current_fps = 0;
+
+static uint64_t monotonic_now_ns() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
 
 // Reusable scratch buffers (protected by g_mutex) to eliminate per-sprite malloc churn
 static std::vector<uint8_t> g_scratch_comp;
@@ -897,6 +907,18 @@ static EGLBoolean bh_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
     {
         std::lock_guard<std::recursive_mutex> lk(g_mutex);
         g_frame_counter++;
+        g_fps_window_frames++;
+        uint64_t now_ns = monotonic_now_ns();
+        if (g_fps_last_ns == 0) {
+            g_fps_last_ns = now_ns;
+        } else {
+            uint64_t dt = now_ns - g_fps_last_ns;
+            if (dt >= 500000000ULL) {
+                g_current_fps = (uint32_t)((g_fps_window_frames * 1000000000ULL + dt / 2ULL) / dt);
+                g_fps_window_frames = 0;
+                g_fps_last_ns = now_ns;
+            }
+        }
     }
     return BYTEHOOK_CALL_PREV(bh_eglSwapBuffers, dpy, surface);
 }
@@ -1036,9 +1058,18 @@ Java_org_libsdl_app_SDLActivity_nativeInitVramProxy(JNIEnv* env, jclass /*clazz*
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_libsdl_app_SDLActivity_nativeGetVramStats(JNIEnv* env, jclass /*clazz*/) {
     std::lock_guard<std::recursive_mutex> lk(g_mutex);
+    uint32_t display_fps = g_current_fps;
+    if (g_fps_last_ns != 0) {
+        uint64_t now_ns = monotonic_now_ns();
+        uint64_t dt = (now_ns > g_fps_last_ns) ? (now_ns - g_fps_last_ns) : 0;
+        if (dt >= 1500000000ULL) {
+            display_fps = (uint32_t)((g_fps_window_frames * 1000000000ULL) / dt);
+        }
+    }
     char buf[192];
     snprintf(buf, sizeof(buf),
-             "TEX:%zu(+%llu) | GPU:%lluM+P%lluM | RAM:%lluM | DISK:%lluM | Z:%llu",
+             "%u,%zu,%llu,%llu,%llu,%llu,%llu,%llu",
+             display_fps,
              g_textures.size(),
              (unsigned long long)g_total_uploads,
              (unsigned long long)(g_l1_bytes / (1024ULL * 1024ULL)),
