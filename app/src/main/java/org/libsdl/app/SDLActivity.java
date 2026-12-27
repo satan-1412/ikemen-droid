@@ -818,7 +818,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         mLayout.addView(dynamicGamepad, lp);
 
         mDebugHudView = new TextView(this);
-        mDebugHudView.setClickable(false);
+        mDebugHudView.setClickable(true);
         mDebugHudView.setFocusable(false);
         mDebugHudView.setTextColor(Color.parseColor("#E2F8FF"));
         mDebugHudView.setTextSize(10.5f);
@@ -829,6 +829,9 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         hudBg.setCornerRadius(12f);
         hudBg.setStroke(2, Color.argb(120, 0, 229, 255));
         mDebugHudView.setBackground(hudBg);
+        if (android.os.Build.VERSION.SDK_INT >= 21) {
+            mDebugHudView.setElevation(200f);
+        }
         FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         hudLp.gravity = Gravity.TOP | Gravity.START;
@@ -836,6 +839,44 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         hudLp.topMargin = 16;
         mDebugHudView.setVisibility(View.GONE);
         rootLayout.addView(mDebugHudView, hudLp);
+        final float savedHudX = mSharedPrefs.getFloat("DebugHudX", -1f);
+        final float savedHudY = mSharedPrefs.getFloat("DebugHudY", -1f);
+        if (savedHudX >= 0f && savedHudY >= 0f) {
+            mDebugHudView.post(() -> {
+                float maxX = Math.max(0f, rootLayout.getWidth() - mDebugHudView.getWidth());
+                float maxY = Math.max(0f, rootLayout.getHeight() - mDebugHudView.getHeight());
+                mDebugHudView.setX(Math.max(0f, Math.min(savedHudX, maxX)));
+                mDebugHudView.setY(Math.max(0f, Math.min(savedHudY, maxY)));
+            });
+        }
+        mDebugHudView.setOnTouchListener(new View.OnTouchListener() {
+            private float dX, dY;
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        dX = v.getX() - event.getRawX();
+                        dY = v.getY() - event.getRawY();
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        float maxX = Math.max(0f, rootLayout.getWidth() - v.getWidth());
+                        float maxY = Math.max(0f, rootLayout.getHeight() - v.getHeight());
+                        float newX = Math.max(0f, Math.min(event.getRawX() + dX, maxX));
+                        float newY = Math.max(0f, Math.min(event.getRawY() + dY, maxY));
+                        v.setX(newX);
+                        v.setY(newY);
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        mSharedPrefs.edit()
+                                .putFloat("DebugHudX", v.getX())
+                                .putFloat("DebugHudY", v.getY())
+                                .apply();
+                        return true;
+                }
+                return false;
+            }
+        });
         setDebugHudEnabled(dynamicGamepad.isDebugHudEnabled);
         applyCustomBrightness(dynamicGamepad.customBrightnessPercent);
 
@@ -918,14 +959,28 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
                     totalMB = mi.totalMem / (1024L * 1024L);
                 }
             } catch (Throwable ignored) {}
+            String fpsStr = "0";
             String vramLine;
             try {
-                vramLine = nativeGetVramStats();
+                String raw = nativeGetVramStats();
+                String[] p = raw != null ? raw.split(",") : new String[0];
+                if (p.length >= 8) {
+                    fpsStr = p[0];
+                    vramLine = L("贴图") + ":" + p[1] + "(+" + p[2] + ") | "
+                            + L("显存") + ":" + p[3] + "M+" + L("常驻") + p[4] + "M | "
+                            + L("缓存") + ":" + p[5] + "M | "
+                            + L("磁盘") + ":" + p[6] + "M | "
+                            + L("透明空帧") + ":" + p[7];
+                } else {
+                    vramLine = L("显存代理: 未启用");
+                }
             } catch (Throwable t) {
-                vramLine = "VRAM: N/A";
+                vramLine = L("显存代理: 未启用");
             }
-            String archTag = mIs64BitRuntime ? "64b" : "32b";
-            String line1 = "[" + archTag + " " + Math.round(mTargetRefreshHz) + "Hz] RSS:" + rssMB + "M | FREE:" + availMB + "/" + totalMB + "M";
+            String archTag = L(mIs64BitRuntime ? "64位" : "32位");
+            String line1 = "[" + archTag + " " + L("帧率") + ":" + fpsStr + "] "
+                    + L("内存") + ":" + rssMB + "M | "
+                    + L("空闲") + ":" + availMB + "/" + totalMB + "M";
             mDebugHudView.setText(line1 + "\n" + vramLine);
             mUIHandler.postDelayed(this, 500L);
         }
@@ -992,10 +1047,15 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
             if (action == MotionEvent.ACTION_DOWN && mLayout != null) {
                 ViewGroup root = (ViewGroup) mLayout.getParent();
                 if (root != null) {
+                    boolean hudVisible = (mDebugHudView != null && mDebugHudView.getVisibility() == View.VISIBLE);
+                    View expectedTop = hudVisible ? mDebugHudView : mLayout;
                     int lastChildIndex = root.getChildCount() - 1;
-                    if (mLayout.getVisibility() != View.VISIBLE || root.getChildAt(lastChildIndex) != mLayout) {
+                    if (mLayout.getVisibility() != View.VISIBLE || root.getChildAt(lastChildIndex) != expectedTop) {
                         mLayout.setVisibility(View.VISIBLE);
                         mLayout.bringToFront();
+                        if (hudVisible) {
+                            mDebugHudView.bringToFront();
+                        }
                         root.requestLayout();
                     }
                 }
