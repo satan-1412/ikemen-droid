@@ -69,6 +69,8 @@ using PFN_glTexParameterf = void (*)(GLenum, GLenum, GLfloat);
 using PFN_glFramebufferTexture2D = void (*)(GLenum, GLenum, GLenum, GLuint, GLint);
 using PFN_glActiveTexture = void (*)(GLenum);
 using PFN_glPixelStorei = void (*)(GLenum, GLint);
+using PFN_eglSwapBuffers = EGLBoolean (*)(EGLDisplay, EGLSurface);
+using PFN_eglDestroyContext = EGLBoolean (*)(EGLDisplay, EGLContext);
 using PFN_mallopt = int (*)(int, int);
 
 static PFN_glTexImage2D            real_glTexImage2D            = nullptr;
@@ -82,6 +84,8 @@ static PFN_glTexParameterf         real_glTexParameterf         = nullptr;
 static PFN_glFramebufferTexture2D  real_glFramebufferTexture2D  = nullptr;
 static PFN_glActiveTexture         real_glActiveTexture         = nullptr;
 static PFN_glPixelStorei           real_glPixelStorei           = nullptr;
+static PFN_eglSwapBuffers          real_eglSwapBuffers          = nullptr;
+static PFN_eglDestroyContext       real_eglDestroyContext       = nullptr;
 static PFN_mallopt                 real_mallopt                 = nullptr;
 
 static void resolve_real_gles_once() {
@@ -132,14 +136,38 @@ static uint64_t g_zero_frames = 0;
 static uint64_t g_total_uploads = 0;
 static uint64_t g_frame_counter = 1;
 static uint64_t g_freed_since_purge = 0;
-static uint64_t g_fps_window_frames = 0;
-static uint64_t g_fps_last_ns = 0;
-static uint32_t g_current_fps = 0;
+static std::atomic<bool> g_egl_swap_hook_seen{false};
+static constexpr size_t kFpsRingSize = 512;
+static uint64_t g_fps_ring[kFpsRingSize] = {0};
+static size_t   g_fps_ring_head = 0;
+static size_t   g_fps_ring_count = 0;
 
 static uint64_t monotonic_now_ns() {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void on_frame_swapped_locked() {
+    g_frame_counter++;
+    g_fps_ring[g_fps_ring_head] = monotonic_now_ns();
+    g_fps_ring_head = (g_fps_ring_head + 1) % kFpsRingSize;
+    if (g_fps_ring_count < kFpsRingSize) {
+        g_fps_ring_count++;
+    }
+}
+
+static uint32_t compute_realtime_fps_locked() {
+    if (g_fps_ring_count == 0) return 0;
+    uint64_t now_ns = monotonic_now_ns();
+    uint64_t cutoff_ns = (now_ns > 1000000000ULL) ? (now_ns - 1000000000ULL) : 0ULL;
+    uint32_t count = 0;
+    for (size_t i = 0; i < g_fps_ring_count; i++) {
+        if (g_fps_ring[i] >= cutoff_ns) {
+            count++;
+        }
+    }
+    return count;
 }
 
 // Reusable scratch buffers (protected by g_mutex) to eliminate per-sprite malloc churn
@@ -823,6 +851,23 @@ static void reset_all_textures_locked() {
     purge_allocator_now();
 }
 
+static EGLBoolean proxy_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
+    g_egl_swap_hook_seen.store(true, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
+        on_frame_swapped_locked();
+    }
+    return real_eglSwapBuffers ? real_eglSwapBuffers(dpy, surface) : EGL_FALSE;
+}
+
+static EGLBoolean proxy_eglDestroyContext(EGLDisplay dpy, EGLContext ctx) {
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
+        reset_all_textures_locked();
+    }
+    return real_eglDestroyContext ? real_eglDestroyContext(dpy, ctx) : EGL_FALSE;
+}
+
 // -----------------------------------------------------------------------------
 // Symbol Interception Table
 // -----------------------------------------------------------------------------
@@ -872,6 +917,14 @@ static void* match_proxy_symbol(const char* name, void* realPtr) {
         if (!real_glPixelStorei) real_glPixelStorei = (PFN_glPixelStorei)realPtr;
         return (void*)proxy_glPixelStorei;
     }
+    if (strcmp(name, "eglSwapBuffers") == 0) {
+        if (!real_eglSwapBuffers) real_eglSwapBuffers = (PFN_eglSwapBuffers)realPtr;
+        return (void*)proxy_eglSwapBuffers;
+    }
+    if (strcmp(name, "eglDestroyContext") == 0) {
+        if (!real_eglDestroyContext) real_eglDestroyContext = (PFN_eglDestroyContext)realPtr;
+        return (void*)proxy_eglDestroyContext;
+    }
     return realPtr;
 }
 
@@ -896,7 +949,8 @@ static void* bh_dlsym(void* handle, const char* symbol) {
     BYTEHOOK_STACK_SCOPE();
     void* realFn = BYTEHOOK_CALL_PREV(bh_dlsym, handle, symbol);
     if (!realFn || !symbol) return realFn;
-    if (symbol[0] == 'g' && symbol[1] == 'l') {
+    if ((symbol[0] == 'g' && symbol[1] == 'l') ||
+        (symbol[0] == 'e' && symbol[1] == 'g' && symbol[2] == 'l')) {
         return match_proxy_symbol(symbol, realFn);
     }
     return realFn;
@@ -904,23 +958,21 @@ static void* bh_dlsym(void* handle, const char* symbol) {
 
 static EGLBoolean bh_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
     BYTEHOOK_STACK_SCOPE();
+    g_egl_swap_hook_seen.store(true, std::memory_order_relaxed);
     {
         std::lock_guard<std::recursive_mutex> lk(g_mutex);
-        g_frame_counter++;
-        g_fps_window_frames++;
-        uint64_t now_ns = monotonic_now_ns();
-        if (g_fps_last_ns == 0) {
-            g_fps_last_ns = now_ns;
-        } else {
-            uint64_t dt = now_ns - g_fps_last_ns;
-            if (dt >= 500000000ULL) {
-                g_current_fps = (uint32_t)((g_fps_window_frames * 1000000000ULL + dt / 2ULL) / dt);
-                g_fps_window_frames = 0;
-                g_fps_last_ns = now_ns;
-            }
-        }
+        on_frame_swapped_locked();
     }
     return BYTEHOOK_CALL_PREV(bh_eglSwapBuffers, dpy, surface);
+}
+
+static void bh_SDL_GL_SwapWindow(void* window) {
+    BYTEHOOK_STACK_SCOPE();
+    BYTEHOOK_CALL_PREV(bh_SDL_GL_SwapWindow, window);
+    if (!g_egl_swap_hook_seen.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
+        on_frame_swapped_locked();
+    }
 }
 
 static EGLBoolean bh_eglDestroyContext(EGLDisplay dpy, EGLContext ctx) {
@@ -998,7 +1050,9 @@ static void install_hooks_once() {
     bytehook_hook_single("libmain.so", nullptr, "glActiveTexture", (void*)bh_glActiveTexture, nullptr, nullptr);
     bytehook_hook_single("libmain.so", nullptr, "glPixelStorei", (void*)bh_glPixelStorei, nullptr, nullptr);
 
-    // Frame boundary, GL proc & context teardown hooks on libSDL2.so
+    // Frame boundary hooks: SDL_GL_SwapWindow on libmain.so + dynamic dlsym/EGL on libSDL2.so
+    bytehook_hook_single("libmain.so", nullptr, "SDL_GL_SwapWindow", (void*)bh_SDL_GL_SwapWindow, nullptr, nullptr);
+    bytehook_hook_single("libSDL2.so", nullptr, "dlsym", (void*)bh_dlsym, nullptr, nullptr);
     bytehook_hook_single("libSDL2.so", nullptr, "SDL_GL_GetProcAddress", (void*)bh_SDL_GL_GetProcAddress, nullptr, nullptr);
     bytehook_hook_single("libSDL2.so", nullptr, "eglSwapBuffers", (void*)bh_eglSwapBuffers, nullptr, nullptr);
     bytehook_hook_single("libSDL2.so", nullptr, "eglDestroyContext", (void*)bh_eglDestroyContext, nullptr, nullptr);
@@ -1058,14 +1112,7 @@ Java_org_libsdl_app_SDLActivity_nativeInitVramProxy(JNIEnv* env, jclass /*clazz*
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_libsdl_app_SDLActivity_nativeGetVramStats(JNIEnv* env, jclass /*clazz*/) {
     std::lock_guard<std::recursive_mutex> lk(g_mutex);
-    uint32_t display_fps = g_current_fps;
-    if (g_fps_last_ns != 0) {
-        uint64_t now_ns = monotonic_now_ns();
-        uint64_t dt = (now_ns > g_fps_last_ns) ? (now_ns - g_fps_last_ns) : 0;
-        if (dt >= 1500000000ULL) {
-            display_fps = (uint32_t)((g_fps_window_frames * 1000000000ULL) / dt);
-        }
-    }
+    uint32_t display_fps = compute_realtime_fps_locked();
     char buf[192];
     snprintf(buf, sizeof(buf),
              "%u,%zu,%llu,%llu,%llu,%llu,%llu,%llu",
