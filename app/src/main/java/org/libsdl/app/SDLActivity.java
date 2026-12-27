@@ -527,6 +527,8 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
     public static final int FOLDER_PICKER_PRESET_CODE = 46; // 【新增】：预设文件夹专属的选择码
     private SharedPreferences mSharedPrefs;
     private static String mBasePath;
+    private boolean mIs64BitRuntime = false;
+    private float mTargetRefreshHz = 60.0f;
 
     // 【新增】供桌面模式工具读取当前实际加载的游戏根目录
     public static String getCurrentGamePath() {
@@ -572,37 +574,53 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         DynamicGamepadView.loadLanguagePack(this);
         
         try {
-            // Stop Go from using SIGURG (the Android 14 crasher)
-            android.system.Os.setenv("GODEBUG", "asyncpreemptoff=1", true);
-
             boolean is64Bit = (Build.VERSION.SDK_INT >= 23)
                     ? android.os.Process.is64Bit()
                     : (System.getProperty("os.arch") != null && (System.getProperty("os.arch").contains("aarch64") || System.getProperty("os.arch").contains("arm64")));
+            mIs64BitRuntime = is64Bit;
 
-            long totalMB = 4096L, availMB = 2048L, threshMB = 256L;
+            long totalMB = 4096L;
             try {
                 android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
                 if (am != null) {
                     android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
                     am.getMemoryInfo(mi);
                     totalMB = mi.totalMem / (1024L * 1024L);
-                    availMB = mi.availMem / (1024L * 1024L);
-                    threshMB = mi.threshold / (1024L * 1024L);
                 }
             } catch (Throwable ignored) {}
 
+            int cpuCores = Math.max(1, Runtime.getRuntime().availableProcessors());
             if (is64Bit) {
-                long limitMB = Math.max(4096L, (totalMB * 85L) / 100L);
-                System.setProperty("SDL_THREAD_STACK_SIZE", "8388608");
-                android.system.Os.setenv("GOGC", "100", true);
+                int gogc;
+                long limitMB;
+                if (totalMB >= 15360L) {
+                    gogc = 500;
+                    limitMB = (totalMB * 68L) / 100L;
+                } else if (totalMB >= 10240L) {
+                    gogc = 400;
+                    limitMB = (totalMB * 65L) / 100L;
+                } else if (totalMB >= 7168L) {
+                    gogc = 300;
+                    limitMB = (totalMB * 60L) / 100L;
+                } else {
+                    gogc = 150;
+                    limitMB = Math.max(2048L, (totalMB * 55L) / 100L);
+                }
+                android.system.Os.setenv("GODEBUG", "asyncpreemptoff=1,cgocheck=0,madvdontneed=1,updatemaxprocs=0,gctrace=0", true);
+                android.system.Os.setenv("GOMAXPROCS", String.valueOf(cpuCores), true);
+                android.system.Os.setenv("GOGC", String.valueOf(gogc), true);
                 android.system.Os.setenv("GOMEMLIMIT", limitMB + "MiB", true);
-                Log.i(TAG, "IkemenGO 64-bit Full Mem: total=" + totalMB + "MB -> GOMEMLIMIT=" + limitMB + "MiB GOGC=100");
+                System.setProperty("SDL_THREAD_STACK_SIZE", "8388608");
+                Log.i(TAG, "IkemenGO 64-bit Tuned: cores=" + cpuCores + " total=" + totalMB + "MB -> GOMEMLIMIT=" + limitMB + "MiB GOGC=" + gogc);
             } else {
                 long limitMB = Math.min(1536L, Math.max(768L, (totalMB * 60L) / 100L));
-                System.setProperty("SDL_THREAD_STACK_SIZE", "4194304");
+                int procs32 = Math.min(cpuCores, 4);
+                android.system.Os.setenv("GODEBUG", "asyncpreemptoff=1,madvdontneed=1,updatemaxprocs=0", true);
+                android.system.Os.setenv("GOMAXPROCS", String.valueOf(procs32), true);
                 android.system.Os.setenv("GOGC", "60", true);
                 android.system.Os.setenv("GOMEMLIMIT", limitMB + "MiB", true);
-                Log.i(TAG, "IkemenGO 32-bit Full Mem: total=" + totalMB + "MB -> GOMEMLIMIT=" + limitMB + "MiB GOGC=60");
+                System.setProperty("SDL_THREAD_STACK_SIZE", "4194304");
+                Log.i(TAG, "IkemenGO 32-bit Stable: cores=" + procs32 + " total=" + totalMB + "MB -> GOMEMLIMIT=" + limitMB + "MiB GOGC=60");
             }
         } catch (Exception e) {
             Log.e(TAG, "Failed to set Go/SDL environment: " + e.getMessage());
@@ -717,6 +735,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         }
 
         final float finalTargetHz = is64BitDisplay ? targetHz : 60.0f;
+        mTargetRefreshHz = finalTargetHz;
         if (mSurface.getHolder() != null) {
             mSurface.getHolder().setFormat(android.graphics.PixelFormat.RGBA_8888);
             if (Build.VERSION.SDK_INT >= 30) {
@@ -1313,7 +1332,52 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         if (mBasePath.isEmpty()) {
             mBasePath = getExternalFilesDir(null).getAbsolutePath();
         }
+        initDefaultConfigIfMissing(mBasePath);
         SDLActivity.nativeOnSDLReady(mBasePath);
+    }
+
+    private void initDefaultConfigIfMissing(String basePath) {
+        if (basePath == null || basePath.isEmpty()) return;
+        File saveDir = new File(basePath, "save");
+        File configFile = new File(saveDir, "config.ini");
+        if (configFile.exists()) return;
+        try {
+            if (!saveDir.exists()) saveDir.mkdirs();
+            int targetFps = mIs64BitRuntime
+                    ? Math.max(60, Math.min(240, Math.round(mTargetRefreshHz)))
+                    : 60;
+            StringBuilder sb = new StringBuilder();
+            sb.append("[Video]\r\n");
+            sb.append("Framerate = ").append(targetFps).append("\r\n");
+            sb.append("VSync = 0\r\n");
+            sb.append("RGBSpriteSupersample = 0\r\n");
+            sb.append("EnableModelShadow = 0\r\n");
+            if (mIs64BitRuntime) {
+                sb.append("LifeBarTextureAtlasSize = 2048\r\n");
+                sb.append("StageTextureAtlasSize = 4096\r\n");
+                sb.append("CharacterTextureAtlasSize = 4096\r\n");
+                sb.append("TextureAtlasSize = 4096\r\n");
+            }
+            String[] keys = {"up", "down", "left", "right", "a", "b", "c", "x", "y", "z", "start", "d", "w", "menu"};
+            java.util.Map<String, String> p1Map = DynamicGamepadView.getCurrentVirtualKeyMappings();
+            sb.append("\r\n[Keys_P1]\r\nJoystick = -1\r\nGUID = \r\n");
+            for (String k : keys) {
+                String v = p1Map.get(k);
+                sb.append(k).append(" = ").append((v != null && !v.isEmpty()) ? v : "Not used").append("\r\n");
+            }
+            for (int p = 2; p <= 4; p++) {
+                sb.append("\r\n[Keys_P").append(p).append("]\r\nJoystick = -1\r\nGUID = \r\n");
+                for (String k : keys) {
+                    sb.append(k).append(" = Not used\r\n");
+                }
+            }
+            try (BufferedWriter bw = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(configFile), "UTF-8"))) {
+                bw.write(sb.toString());
+            }
+            Log.i(TAG, "Initialized minimal save/config.ini (fps=" + targetFps + ", 64bit=" + mIs64BitRuntime + ")");
+        } catch (Throwable t) {
+            Log.w(TAG, "initDefaultConfigIfMissing failed: " + t.getMessage());
+        }
     }
 
     protected void pauseNativeThread() {
