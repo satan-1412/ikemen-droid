@@ -20,7 +20,12 @@ target_include_directories(gles_vram_proxy PRIVATE
 target_compile_options(gles_vram_proxy PRIVATE
     -O3
     -flto
+    -DNDEBUG
+    -fno-rtti
+    -fomit-frame-pointer
+    -fmerge-all-constants
     -fvisibility=hidden
+    -fvisibility-inlines-hidden
     -fno-strict-aliasing
     -fdata-sections
     -ffunction-sections
@@ -29,11 +34,16 @@ target_compile_options(gles_vram_proxy PRIVATE
 target_link_options(gles_vram_proxy PRIVATE
     -flto
     -Wl,--gc-sections
+    -Wl,--icf=safe
 )
 
 if(ANDROID_ABI STREQUAL "arm64-v8a")
+    target_compile_options(gles_vram_proxy PRIVATE
+        -moutline-atomics
+    )
     target_link_options(gles_vram_proxy PRIVATE
         -Wl,-z,max-page-size=16384
+        -Wl,-z,common-page-size=16384
     )
 endif()
 
