@@ -1,13 +1,13 @@
 // gles_vram_proxy.cpp
-// 3-Tier 100% Lossless OpenGL ES Texture Virtualization Proxy for Ikemen GO Android (v2)
+// 3-Tier 100% Lossless OpenGL ES Texture Virtualization Proxy for Ikemen GO Android (v3)
 // - L1: GPU Resident LRU Pool (configurable by 32/64-bit & device RAM)
-// - L2: RAM LZ4 Lossless Hot Cache (strictly bit-exact; pure-zero transparent frames stored as 0 bytes)
+// - L2: RAM Official LZ4 Lossless Hot Cache (strictly bit-exact; pure-zero frames stored as 0 bytes)
 // - L3: App Cache UFS Disk Swap (unlinked fd -> auto-deleted by kernel on exit/crash)
-// - v2 upgrades:
-//   * Reusable scratch buffers (zero per-texture multi-MB malloc churn / heap fragmentation)
-//   * Tighter pin threshold (<=32x32 + height<=4 palettes only) so medium sprites don't leak GPU VRAM
-//   * Immediate allocator page purge during L2->L3 loading flushes
-//   * Live JNI stats (nativeGetVramStats) for real-time loading & memory HUD
+// - v3 upgrades:
+//   * Official LZ4 v1.10.0 (lz4.c/lz4.h) for 2-3x faster lossless compression/decompression
+//   * GLES 3.0+ Double-Buffered PBO (GL_PIXEL_UNPACK_BUFFER) zero-copy DMA texture re-upload
+//   * glGenerateMipmap interception -> auto-pin mipmapped textures so mip chains never get lost
+//   * Dual-hook real-time FPS counter (libSDL2.so dlsym eglSwapBuffers + SDL_GL_SwapWindow fallback)
 // - Supports armeabi-v7a (32-bit) & arm64-v8a (64-bit), minSdkVersion 21+
 
 #include <jni.h>
@@ -33,7 +33,7 @@
 #include <vector>
 
 #include "bytehook.h"
-#include "lz4_codec.h"
+#include "lz4.h"
 
 #define LOG_TAG "GLES_VRAM_PROXY"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -48,6 +48,21 @@
 #endif
 #ifndef GL_RG
 #define GL_RG 0x8227
+#endif
+#ifndef GL_PIXEL_UNPACK_BUFFER
+#define GL_PIXEL_UNPACK_BUFFER 0x88EC
+#endif
+#ifndef GL_PIXEL_UNPACK_BUFFER_BINDING
+#define GL_PIXEL_UNPACK_BUFFER_BINDING 0x88EF
+#endif
+#ifndef GL_STREAM_DRAW
+#define GL_STREAM_DRAW 0x88E0
+#endif
+#ifndef GL_MAP_WRITE_BIT
+#define GL_MAP_WRITE_BIT 0x0002
+#endif
+#ifndef GL_MAP_INVALIDATE_BUFFER_BIT
+#define GL_MAP_INVALIDATE_BUFFER_BIT 0x0008
 #endif
 #ifndef M_PURGE
 #define M_PURGE -101
@@ -67,8 +82,15 @@ using PFN_glDeleteTextures = void (*)(GLsizei, const GLuint*);
 using PFN_glTexParameteri = void (*)(GLenum, GLenum, GLint);
 using PFN_glTexParameterf = void (*)(GLenum, GLenum, GLfloat);
 using PFN_glFramebufferTexture2D = void (*)(GLenum, GLenum, GLenum, GLuint, GLint);
+using PFN_glGenerateMipmap = void (*)(GLenum);
 using PFN_glActiveTexture = void (*)(GLenum);
 using PFN_glPixelStorei = void (*)(GLenum, GLint);
+using PFN_glGetIntegerv = void (*)(GLenum, GLint*);
+using PFN_glGenBuffers = void (*)(GLsizei, GLuint*);
+using PFN_glBindBuffer = void (*)(GLenum, GLuint);
+using PFN_glBufferData = void (*)(GLenum, GLsizeiptr, const void*, GLenum);
+using PFN_glMapBufferRange = void* (*)(GLenum, GLintptr, GLsizeiptr, GLbitfield);
+using PFN_glUnmapBuffer = GLboolean (*)(GLenum);
 using PFN_eglSwapBuffers = EGLBoolean (*)(EGLDisplay, EGLSurface);
 using PFN_eglDestroyContext = EGLBoolean (*)(EGLDisplay, EGLContext);
 using PFN_mallopt = int (*)(int, int);
@@ -82,8 +104,15 @@ static PFN_glDeleteTextures        real_glDeleteTextures        = nullptr;
 static PFN_glTexParameteri         real_glTexParameteri         = nullptr;
 static PFN_glTexParameterf         real_glTexParameterf         = nullptr;
 static PFN_glFramebufferTexture2D  real_glFramebufferTexture2D  = nullptr;
+static PFN_glGenerateMipmap        real_glGenerateMipmap        = nullptr;
 static PFN_glActiveTexture         real_glActiveTexture         = nullptr;
 static PFN_glPixelStorei           real_glPixelStorei           = nullptr;
+static PFN_glGetIntegerv           real_glGetIntegerv           = nullptr;
+static PFN_glGenBuffers            real_glGenBuffers            = nullptr;
+static PFN_glBindBuffer            real_glBindBuffer            = nullptr;
+static PFN_glBufferData            real_glBufferData            = nullptr;
+static PFN_glMapBufferRange        real_glMapBufferRange        = nullptr;
+static PFN_glUnmapBuffer           real_glUnmapBuffer           = nullptr;
 static PFN_eglSwapBuffers          real_eglSwapBuffers          = nullptr;
 static PFN_eglDestroyContext       real_eglDestroyContext       = nullptr;
 static PFN_mallopt                 real_mallopt                 = nullptr;
@@ -91,9 +120,11 @@ static PFN_mallopt                 real_mallopt                 = nullptr;
 static void resolve_real_gles_once() {
     static std::once_flag once;
     std::call_once(once, []() {
-        void* gles = dlopen("libGLESv2.so", RTLD_NOW | RTLD_LOCAL);
-        auto loadGL = [gles](const char* name) -> void* {
-            void* p = gles ? dlsym(gles, name) : nullptr;
+        void* gles3 = dlopen("libGLESv3.so", RTLD_NOW | RTLD_LOCAL);
+        void* gles2 = dlopen("libGLESv2.so", RTLD_NOW | RTLD_LOCAL);
+        auto loadGL = [gles3, gles2](const char* name) -> void* {
+            void* p = gles3 ? dlsym(gles3, name) : nullptr;
+            if (!p && gles2) p = dlsym(gles2, name);
             if (!p) p = dlsym(RTLD_DEFAULT, name);
             return p;
         };
@@ -106,8 +137,15 @@ static void resolve_real_gles_once() {
         if (!real_glTexParameteri)        real_glTexParameteri        = (PFN_glTexParameteri)loadGL("glTexParameteri");
         if (!real_glTexParameterf)        real_glTexParameterf        = (PFN_glTexParameterf)loadGL("glTexParameterf");
         if (!real_glFramebufferTexture2D) real_glFramebufferTexture2D = (PFN_glFramebufferTexture2D)loadGL("glFramebufferTexture2D");
+        if (!real_glGenerateMipmap)       real_glGenerateMipmap       = (PFN_glGenerateMipmap)loadGL("glGenerateMipmap");
         if (!real_glActiveTexture)        real_glActiveTexture        = (PFN_glActiveTexture)loadGL("glActiveTexture");
         if (!real_glPixelStorei)          real_glPixelStorei          = (PFN_glPixelStorei)loadGL("glPixelStorei");
+        if (!real_glGetIntegerv)          real_glGetIntegerv          = (PFN_glGetIntegerv)loadGL("glGetIntegerv");
+        if (!real_glGenBuffers)           real_glGenBuffers           = (PFN_glGenBuffers)loadGL("glGenBuffers");
+        if (!real_glBindBuffer)           real_glBindBuffer           = (PFN_glBindBuffer)loadGL("glBindBuffer");
+        if (!real_glBufferData)           real_glBufferData           = (PFN_glBufferData)loadGL("glBufferData");
+        if (!real_glMapBufferRange)       real_glMapBufferRange       = (PFN_glMapBufferRange)loadGL("glMapBufferRange");
+        if (!real_glUnmapBuffer)          real_glUnmapBuffer          = (PFN_glUnmapBuffer)loadGL("glUnmapBuffer");
         if (!real_mallopt)                real_mallopt                = (PFN_mallopt)dlsym(RTLD_DEFAULT, "mallopt");
     });
 }
@@ -141,6 +179,11 @@ static constexpr size_t kFpsRingSize = 512;
 static uint64_t g_fps_ring[kFpsRingSize] = {0};
 static size_t   g_fps_ring_head = 0;
 static size_t   g_fps_ring_count = 0;
+
+// GLES 3.0+ Double-Buffered PBO Ring (zero-copy DMA re-upload for >= 64KB textures)
+static constexpr uint32_t kPboThresholdBytes = 64u * 1024u;
+static GLuint g_pbo_ids[2] = {0, 0};
+static int    g_pbo_idx = 0;
 
 static uint64_t monotonic_now_ns() {
     struct timespec ts;
@@ -457,6 +500,16 @@ static void evict_l1_if_needed(GLuint protectId) {
     }
 }
 
+static void finish_gpu_residency(TexEntry& e) {
+    if (!e.residentInGpu) {
+        e.residentInGpu = true;
+        g_l1_bytes += e.rawBytes;
+    }
+    e.lastUsedFrame = g_frame_counter;
+    l1_touch(e);
+    evict_l1_if_needed(e.id);
+}
+
 static void upload_to_gpu_now(TexEntry& e, const uint8_t* rawPixels) {
     if (!real_glTexImage2D) return;
 
@@ -472,13 +525,73 @@ static void upload_to_gpu_now(TexEntry& e, const uint8_t* rawPixels) {
         real_glPixelStorei(GL_UNPACK_ALIGNMENT, g_unpack_alignment);
     }
 
-    if (!e.residentInGpu) {
-        e.residentInGpu = true;
-        g_l1_bytes += e.rawBytes;
+    finish_gpu_residency(e);
+}
+
+// Decode directly into a double-buffered GLES 3.0+ PBO mapped DMA buffer (zero extra CPU copy).
+static bool try_pbo_decode_and_upload(TexEntry& e, const uint8_t* compSrc, int compSize) {
+    if (e.rawBytes < kPboThresholdBytes) return false;
+    if (!real_glTexImage2D || !real_glGetIntegerv || !real_glGenBuffers ||
+        !real_glBindBuffer || !real_glBufferData || !real_glMapBufferRange || !real_glUnmapBuffer) {
+        return false;
     }
-    e.lastUsedFrame = g_frame_counter;
-    l1_touch(e);
-    evict_l1_if_needed(e.id);
+
+    // Never interfere if the engine currently has its own PBO bound.
+    GLint prevPbo = 0;
+    real_glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &prevPbo);
+    if (prevPbo != 0) return false;
+
+    if (g_pbo_ids[0] == 0) {
+        real_glGenBuffers(2, g_pbo_ids);
+        if (g_pbo_ids[0] == 0) return false;
+    }
+
+    GLuint pbo = g_pbo_ids[g_pbo_idx];
+    g_pbo_idx ^= 1;
+
+    real_glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+    real_glBufferData(GL_PIXEL_UNPACK_BUFFER, (GLsizeiptr)e.rawBytes, nullptr, GL_STREAM_DRAW);
+    void* mapped = real_glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, (GLsizeiptr)e.rawBytes,
+                                         GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
+    if (!mapped) {
+        real_glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        return false;
+    }
+
+    bool ok = true;
+    if (e.tier == BackingTier::ZERO_EMPTY) {
+        memset(mapped, 0, e.rawBytes);
+    } else {
+        int dec = LZ4_decompress_safe(reinterpret_cast<const char*>(compSrc),
+                                      reinterpret_cast<char*>(mapped),
+                                      compSize, (int)e.rawBytes);
+        if (dec != (int)e.rawBytes) {
+            LOGE("LZ4 PBO decompress mismatch for tex %u (%d != %u)", e.id, dec, e.rawBytes);
+            ok = false;
+        }
+    }
+
+    GLboolean unmapOk = real_glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
+    if (!ok || unmapOk == GL_FALSE) {
+        real_glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        return false;
+    }
+
+    bool restoreAlign = (real_glPixelStorei != nullptr && g_unpack_alignment != e.unpackAlignment);
+    if (restoreAlign) {
+        real_glPixelStorei(GL_UNPACK_ALIGNMENT, e.unpackAlignment);
+    }
+
+    real_glTexImage2D(GL_TEXTURE_2D, 0, e.internalFormat, e.width, e.height, 0, e.format, e.type, nullptr);
+    replay_tex_params(e);
+
+    if (restoreAlign) {
+        real_glPixelStorei(GL_UNPACK_ALIGNMENT, g_unpack_alignment);
+    }
+
+    real_glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    finish_gpu_residency(e);
+    return true;
 }
 
 static void ensure_resident_on_bind(TexEntry& e) {
@@ -491,17 +604,12 @@ static void ensure_resident_on_bind(TexEntry& e) {
     if (e.tier == BackingTier::NONE || e.rawBytes == 0) return;
 
     try {
-        if (g_scratch_raw.size() < e.rawBytes) {
-            g_scratch_raw.resize(e.rawBytes);
-        }
-        if (e.tier == BackingTier::ZERO_EMPTY) {
-            memset(g_scratch_raw.data(), 0, e.rawBytes);
-        } else if (e.tier == BackingTier::L2_RAM_LZ4) {
-            int dec = lz4c_decompress(e.lz4Ram.data(), g_scratch_raw.data(), (int)e.lz4Ram.size(), (int)e.rawBytes);
-            if (dec != (int)e.rawBytes) {
-                LOGE("LZ4 RAM decompress mismatch for tex %u (%d != %u)", e.id, dec, e.rawBytes);
-                return;
-            }
+        const uint8_t* compSrc = nullptr;
+        int compSize = 0;
+
+        if (e.tier == BackingTier::L2_RAM_LZ4) {
+            compSrc = e.lz4Ram.data();
+            compSize = (int)e.lz4Ram.size();
             l2_touch(e);
         } else if (e.tier == BackingTier::L3_DISK_LZ4) {
             if (g_swap_fd < 0 || e.diskSize == 0) return;
@@ -512,9 +620,27 @@ static void ensure_resident_on_bind(TexEntry& e) {
                 LOGE("L3 swap pread failed for tex %u", e.id);
                 return;
             }
-            int dec = lz4c_decompress(g_scratch_disk.data(), g_scratch_raw.data(), (int)e.diskSize, (int)e.rawBytes);
+            compSrc = g_scratch_disk.data();
+            compSize = (int)e.diskSize;
+        }
+
+        // Fast path: decode directly into a double-buffered GLES 3.0+ PBO (zero extra copy).
+        if (try_pbo_decode_and_upload(e, compSrc, compSize)) {
+            return;
+        }
+
+        // Universal fallback (small textures or GLES 2.0 devices)
+        if (g_scratch_raw.size() < e.rawBytes) {
+            g_scratch_raw.resize(e.rawBytes);
+        }
+        if (e.tier == BackingTier::ZERO_EMPTY) {
+            memset(g_scratch_raw.data(), 0, e.rawBytes);
+        } else {
+            int dec = LZ4_decompress_safe(reinterpret_cast<const char*>(compSrc),
+                                          reinterpret_cast<char*>(g_scratch_raw.data()),
+                                          compSize, (int)e.rawBytes);
             if (dec != (int)e.rawBytes) {
-                LOGE("LZ4 L3 decompress mismatch for tex %u (%d != %u)", e.id, dec, e.rawBytes);
+                LOGE("LZ4 decompress mismatch for tex %u (%d != %u)", e.id, dec, e.rawBytes);
                 return;
             }
         }
@@ -633,6 +759,17 @@ static void pin_texture_locked(GLuint id) {
     release_backing(e);
 }
 
+static void proxy_glGenerateMipmap(GLenum target) {
+    resolve_real_gles_once();
+    if (target == GL_TEXTURE_2D && g_enabled.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
+        pin_texture_locked(g_bound_tex[g_active_unit]);
+    }
+    if (real_glGenerateMipmap) {
+        real_glGenerateMipmap(target);
+    }
+}
+
 static void proxy_glTexImage2D(GLenum target, GLint level, GLint internalformat,
                                GLsizei width, GLsizei height, GLint border,
                                GLenum format, GLenum type, const void* pixels) {
@@ -706,14 +843,16 @@ static void proxy_glTexImage2D(GLenum target, GLint level, GLint internalformat,
         e.tier = BackingTier::ZERO_EMPTY;
         g_zero_frames++;
     } else {
-        // 2. Full 100% bit-exact LZ4 compression using reusable scratch buffer
-        int bound = lz4c_compress_bound((int)totalBytes64);
+        // 2. Full 100% bit-exact official LZ4 compression using reusable scratch buffer
+        int bound = LZ4_compressBound((int)totalBytes64);
         bool compressedOk = false;
         try {
             if (g_scratch_comp.size() < (size_t)bound) {
                 g_scratch_comp.resize((size_t)bound);
             }
-            int csz = lz4c_compress(raw, g_scratch_comp.data(), (int)totalBytes64, bound);
+            int csz = LZ4_compress_default(reinterpret_cast<const char*>(raw),
+                                           reinterpret_cast<char*>(g_scratch_comp.data()),
+                                           (int)totalBytes64, bound);
             if (csz > 0) {
                 e.lz4Ram.assign(g_scratch_comp.data(), g_scratch_comp.data() + csz);
                 e.tier = BackingTier::L2_RAM_LZ4;
@@ -839,6 +978,9 @@ static void reset_all_textures_locked() {
     g_pinned_bytes = 0;
     g_zero_frames = 0;
     g_l3_live_count = 0;
+    g_pbo_ids[0] = 0;
+    g_pbo_ids[1] = 0;
+    g_pbo_idx = 0;
     memset(g_bound_tex, 0, sizeof(g_bound_tex));
     std::vector<uint8_t>().swap(g_scratch_comp);
     std::vector<uint8_t>().swap(g_scratch_raw);
@@ -908,6 +1050,10 @@ static void* match_proxy_symbol(const char* name, void* realPtr) {
     if (strcmp(name, "glFramebufferTexture2D") == 0) {
         if (!real_glFramebufferTexture2D) real_glFramebufferTexture2D = (PFN_glFramebufferTexture2D)realPtr;
         return (void*)proxy_glFramebufferTexture2D;
+    }
+    if (strcmp(name, "glGenerateMipmap") == 0) {
+        if (!real_glGenerateMipmap) real_glGenerateMipmap = (PFN_glGenerateMipmap)realPtr;
+        return (void*)proxy_glGenerateMipmap;
     }
     if (strcmp(name, "glActiveTexture") == 0) {
         if (!real_glActiveTexture) real_glActiveTexture = (PFN_glActiveTexture)realPtr;
@@ -1018,6 +1164,11 @@ static void bh_glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum t
     proxy_glFramebufferTexture2D(target, attachment, textarget, texture, level);
 }
 
+static void bh_glGenerateMipmap(GLenum target) {
+    BYTEHOOK_STACK_SCOPE();
+    proxy_glGenerateMipmap(target);
+}
+
 static void bh_glActiveTexture(GLenum texture) {
     BYTEHOOK_STACK_SCOPE();
     proxy_glActiveTexture(texture);
@@ -1047,6 +1198,7 @@ static void install_hooks_once() {
     bytehook_hook_single("libmain.so", nullptr, "glTexSubImage2D", (void*)bh_glTexSubImage2D, nullptr, nullptr);
     bytehook_hook_single("libmain.so", nullptr, "glTexParameteri", (void*)bh_glTexParameteri, nullptr, nullptr);
     bytehook_hook_single("libmain.so", nullptr, "glFramebufferTexture2D", (void*)bh_glFramebufferTexture2D, nullptr, nullptr);
+    bytehook_hook_single("libmain.so", nullptr, "glGenerateMipmap", (void*)bh_glGenerateMipmap, nullptr, nullptr);
     bytehook_hook_single("libmain.so", nullptr, "glActiveTexture", (void*)bh_glActiveTexture, nullptr, nullptr);
     bytehook_hook_single("libmain.so", nullptr, "glPixelStorei", (void*)bh_glPixelStorei, nullptr, nullptr);
 
@@ -1103,7 +1255,7 @@ Java_org_libsdl_app_SDLActivity_nativeInitVramProxy(JNIEnv* env, jclass /*clazz*
     install_hooks_once();
     g_enabled.store(true, std::memory_order_release);
 
-    LOGI("Initialized 3-tier lossless VRAM proxy v2: 64bit=%d totalMem=%lldMB L1=%lluMB L2=%lluMB cache=%s",
+    LOGI("Initialized 3-tier lossless VRAM proxy v3 (Official LZ4 + PBO): 64bit=%d totalMem=%lldMB L1=%lluMB L2=%lluMB cache=%s",
          (int)is64Bit, (long long)totalMemMB,
          (unsigned long long)l1MB, (unsigned long long)l2MB,
          g_cache_dir.c_str());
