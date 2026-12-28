@@ -15,6 +15,11 @@
 //   * Combat-safe L3->L1 direct decode (never stalls combat frame to flush un-backed L2 entries)
 //   * Dynamic self-breathing L1/L2 budgeting via /proc/meminfo MemAvailable (auto-expands when RAM free, auto-shrinks before LMK)
 //   * Multi-thread Big/Prime core affinity & ADPF hot-thread boost (catches busiest Go battle worker threads too)
+// - v7 Aggressive Performance upgrades (additive, 32/64-bit & Android 5.0+ safe):
+//   * Aggressive 64-bit dynamic L1/L2 budgets (800MB OS safety floor, 85% surplus absorption, instant startup expansion)
+//   * L2 > 75% threshold gate on idle cold-tail pre-write (0MB disk I/O when RAM cache has headroom)
+//   * ADPF 120Hz (8.33ms) performance-governor target to prevent mid-fight CPU/GPU downclocking
+//   * Faster match-switch memory reclamation (8MB background purge trigger + immediate worker wake)
 // - Supports armeabi-v7a (32-bit) & arm64-v8a (64-bit), minSdkVersion 21+
 
 #include <jni.h>
@@ -411,7 +416,7 @@ static size_t   g_fps_ring_head = 0;
 static size_t   g_fps_ring_count = 0;
 
 // Native ADPF closed-loop state (render + hot Go worker thread, Android 12+ API 31+)
-static constexpr int64_t kAdpfTargetDurationNs = 16666667LL; // 60Hz baseline target (16.67ms)
+static constexpr int64_t kAdpfTargetDurationNs = 8333333LL; // 120Hz performance-governor target (8.33ms, keeps Big/Prime cores & GPU boosted)
 static APerformanceHintSession* g_adpf_session = nullptr;
 static bool     g_adpf_init_attempted = false;
 static int32_t  g_adpf_tid = 0;
@@ -690,10 +695,12 @@ static void update_dynamic_budgets_bg() {
     uint64_t availMB = read_mem_available_mb();
     if (availMB == 0) return;
 
-    // Keep solid safety headroom for Android OS / WeChat / screen recorder
-    uint64_t headroomMB = std::max<uint64_t>(1280ULL, (totalMB * 15ULL) / 100ULL);
+    // Aggressive performance headroom: keep 800MB floor for Android OS (or 15% on <=4GB devices)
+    uint64_t headroomMB = std::min<uint64_t>(800ULL, (totalMB * 15ULL) / 100ULL);
+    if (totalMB >= 6144ULL) headroomMB = 800ULL;
     uint64_t curL2MB = g_stat_l2_bytes.load(std::memory_order_relaxed) / (1024ULL * 1024ULL);
     uint64_t curLimitL2MB = g_l2_limit_bytes.load(std::memory_order_relaxed) / (1024ULL * 1024ULL);
+    uint64_t curLimitL1MB = g_l1_limit_bytes.load(std::memory_order_relaxed) / (1024ULL * 1024ULL);
     uint64_t baseL2MB = g_base_l2_bytes / (1024ULL * 1024ULL);
     uint64_t maxL2MB  = g_max_l2_bytes / (1024ULL * 1024ULL);
     uint64_t baseL1MB = g_base_l1_bytes / (1024ULL * 1024ULL);
@@ -702,23 +709,26 @@ static void update_dynamic_budgets_bg() {
     bool trimReq = g_trim_requested.exchange(false, std::memory_order_relaxed);
 
     uint64_t desiredL2MB = curLimitL2MB;
-    uint64_t desiredL1MB = g_l1_limit_bytes.load(std::memory_order_relaxed) / (1024ULL * 1024ULL);
+    uint64_t desiredL1MB = curLimitL1MB;
 
     if (trimReq || availMB < headroomMB) {
         // Memory getting tight -> shrink smoothly toward safe base and purge allocator
         desiredL2MB = std::max<uint64_t>(128ULL, std::min<uint64_t>(baseL2MB, curLimitL2MB / 2ULL + 64ULL));
         desiredL1MB = baseL1MB;
         g_bg_purge_req.store(true, std::memory_order_relaxed);
-    } else if (availMB > headroomMB + 256ULL) {
-        // Plenty of free RAM -> expand L2 to absorb 60% of surplus above headroom
+    } else if (availMB > headroomMB + 128ULL) {
+        // Aggressive mode: absorb 85% of surplus RAM into L2 and scale L1 aggressively up to maxL1MB
         uint64_t surplusMB = availMB - headroomMB;
-        uint64_t candidateL2 = curL2MB + (surplusMB * 60ULL) / 100ULL;
+        uint64_t candidateL2 = curL2MB + (surplusMB * 85ULL) / 100ULL;
         candidateL2 = std::max(baseL2MB, std::min(maxL2MB, candidateL2));
-        // 128MB hysteresis prevents budget oscillation
-        if (candidateL2 > curLimitL2MB + 128ULL || candidateL2 + 128ULL < curLimitL2MB) {
+        if (candidateL2 > curLimitL2MB + 64ULL || candidateL2 + 64ULL < curLimitL2MB) {
             desiredL2MB = candidateL2;
         }
-        desiredL1MB = (surplusMB > 512ULL) ? maxL1MB : baseL1MB;
+        uint64_t candidateL1 = baseL1MB + (surplusMB * 40ULL) / 100ULL;
+        candidateL1 = std::max(baseL1MB, std::min(maxL1MB, candidateL1));
+        if (candidateL1 > curLimitL1MB + 64ULL || candidateL1 + 64ULL < curLimitL1MB) {
+            desiredL1MB = candidateL1;
+        }
     }
 
     if (desiredL2MB != curLimitL2MB) {
@@ -743,7 +753,7 @@ static void bg_io_worker_loop() {
         {
             std::unique_lock<std::mutex> lk(g_io_mutex);
             if (g_io_pending.empty()) {
-                g_io_cv.wait_for(lk, std::chrono::milliseconds(1500));
+                g_io_cv.wait_for(lk, std::chrono::milliseconds(1000));
             }
             if (!g_io_pending.empty()) {
                 job = std::move(g_io_pending.front());
@@ -789,7 +799,7 @@ static void bg_io_worker_loop() {
         }
 
         uint64_t nowNs = monotonic_now_ns();
-        if (nowNs - lastMemCheckNs >= 1500000000ULL) { // Every 1.5s
+        if (nowNs - lastMemCheckNs >= 1000000000ULL) { // Every 1.0s
             lastMemCheckNs = nowNs;
             update_dynamic_budgets_bg();
             if (g_bg_purge_req.exchange(false, std::memory_order_relaxed)) {
@@ -1247,11 +1257,13 @@ static void on_frame_swapped_and_report_adpf() {
     // Reset per-frame GL state mirrors so external shaders/contexts never drift across frames
     reset_per_frame_gl_mirrors();
 
-    // Drain any completed async disk writes and gently pre-write cold L2 tail
+    // Drain any completed async disk writes; ONLY pre-write cold L2 tail when L2 > 75% full
+    // (keeps Disk=0MB and zero background I/O noise for light/medium matches like Camael)
     drain_completed_disk_writes();
-    if (g_l2_bytes > g_l2_limit_bytes.load(std::memory_order_relaxed)) {
+    uint64_t curL2Limit = g_l2_limit_bytes.load(std::memory_order_relaxed);
+    if (g_l2_bytes > curL2Limit) {
         flush_l2_to_l3_async(false);
-    } else if ((g_frame_counter & 7ULL) == 0ULL) {
+    } else if (curL2Limit > 0 && g_l2_bytes > (curL2Limit * 3ULL) / 4ULL && (g_frame_counter & 7ULL) == 0ULL) {
         prewrite_cold_l2_tail_async();
     }
 
@@ -1301,7 +1313,7 @@ static void on_frame_swapped_and_report_adpf() {
     // Every 4 seconds, check if a separate Go battle worker thread is hot -> pin to big cores + add to ADPF
     if (g_last_hot_thread_scan_ns == 0) {
         g_last_hot_thread_scan_ns = now_ns;
-    } else if (now_ns - g_last_hot_thread_scan_ns >= 4000000000ULL) {
+    } else if (now_ns - g_last_hot_thread_scan_ns >= 2500000000ULL) {
         g_last_hot_thread_scan_ns = now_ns;
         int32_t renderTid = (g_adpf_tid != 0) ? g_adpf_tid : get_current_tid();
         int32_t workerTid = find_busiest_worker_tid(renderTid, g_bg_tid.load(std::memory_order_relaxed));
@@ -1743,9 +1755,10 @@ static void proxy_glDeleteTextures(GLsizei n, const GLuint* textures) {
             }
         }
         g_tex_count_local = g_textures.size();
-        if (g_freed_since_purge >= 16ULL * 1024ULL * 1024ULL) {
+        if (g_freed_since_purge >= 8ULL * 1024ULL * 1024ULL) {
             g_freed_since_purge = 0;
             g_bg_purge_req.store(true, std::memory_order_relaxed);
+            g_io_cv.notify_one();
         }
         publish_stats_snapshot(0, false);
     }
@@ -2105,17 +2118,17 @@ Java_org_libsdl_app_SDLActivity_nativeInitVramProxy(JNIEnv* env, jclass /*clazz*
         baseL1MB = 48;  maxL1MB = 48;
         baseL2MB = 32;  maxL2MB = 32;
     } else if (totMB >= 15360) {
-        baseL1MB = 640; maxL1MB = 896;
-        baseL2MB = 768; maxL2MB = std::min<uint64_t>(2560ULL, (totMB * 36ULL) / 100ULL);
+        baseL1MB = 1024; maxL1MB = 2048;
+        baseL2MB = 1536; maxL2MB = std::min<uint64_t>(6144ULL, (totMB * 52ULL) / 100ULL);
     } else if (totMB >= 10240) {
-        baseL1MB = 512; maxL1MB = 704;
-        baseL2MB = 512; maxL2MB = std::min<uint64_t>(1792ULL, (totMB * 36ULL) / 100ULL);
+        baseL1MB = 768;  maxL1MB = 1536;
+        baseL2MB = 1024; maxL2MB = std::min<uint64_t>(4096ULL, (totMB * 50ULL) / 100ULL);
     } else if (totMB >= 7168) {
-        baseL1MB = 256; maxL1MB = 384;
-        baseL2MB = 256; maxL2MB = std::min<uint64_t>(1024ULL, (totMB * 32ULL) / 100ULL);
+        baseL1MB = 512;  maxL1MB = 1024;
+        baseL2MB = 768;  maxL2MB = std::min<uint64_t>(2560ULL, (totMB * 45ULL) / 100ULL);
     } else {
-        baseL1MB = 160; maxL1MB = 224;
-        baseL2MB = 128; maxL2MB = std::min<uint64_t>(512ULL, (totMB * 28ULL) / 100ULL);
+        baseL1MB = 256;  maxL1MB = 512;
+        baseL2MB = 256;  maxL2MB = std::min<uint64_t>(1280ULL, (totMB * 40ULL) / 100ULL);
     }
 
     g_base_l1_bytes = baseL1MB * 1024ULL * 1024ULL;
@@ -2125,12 +2138,14 @@ Java_org_libsdl_app_SDLActivity_nativeInitVramProxy(JNIEnv* env, jclass /*clazz*
 
     g_l1_limit_bytes.store(g_base_l1_bytes, std::memory_order_relaxed);
     g_l2_limit_bytes.store(g_base_l2_bytes, std::memory_order_relaxed);
+    // Immediately evaluate MemAvailable at startup so heavy loads start with full expanded budgets
+    update_dynamic_budgets_bg();
 
     start_bg_worker_once();
     install_hooks_once();
     g_enabled.store(true, std::memory_order_release);
 
-    LOGI("Initialized 3-tier lossless VRAM proxy v6 Extreme (LockFree + FullGLFilter + AsyncIO + DynMem + MultiADPF): 64bit=%d totalMem=%lluMB L1=%llu..%lluMB L2=%llu..%lluMB cache=%s",
+    LOGI("Initialized 3-tier lossless VRAM proxy v7 Aggressive (800MB-Floor + 85pct-DynMem + L2-75pct-Prewrite + 120Hz-ADPF): 64bit=%d totalMem=%lluMB L1=%llu..%lluMB L2=%llu..%lluMB cache=%s",
          (int)is64Bit, (unsigned long long)totMB,
          (unsigned long long)baseL1MB, (unsigned long long)maxL1MB,
          (unsigned long long)baseL2MB, (unsigned long long)maxL2MB,
