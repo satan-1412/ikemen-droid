@@ -236,6 +236,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
     }
     public static native void nativeOnSDLReady(String path);
     public static native void nativeInitVramProxy(boolean is64Bit, long totalMemMB, String cacheDir);
+    public static native void nativeOnTrimMemory(int level);
     public static native String nativeGetVramStats();
     private static final String TAG = "SDL";
     private static final int SDL_MAJOR_VERSION = 2;
@@ -1732,14 +1733,25 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
            return;
         }
 
+        try {
+            SDLActivity.nativeOnTrimMemory(TRIM_MEMORY_COMPLETE);
+        } catch (Throwable ignored) {}
+
         SDLActivity.nativeLowMemory();
     }
 
     @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
-        if (!SDLActivity.mBrokenLibraries && (level == TRIM_MEMORY_RUNNING_CRITICAL || level == TRIM_MEMORY_COMPLETE)) {
-            SDLActivity.nativeLowMemory();
+        if (!SDLActivity.mBrokenLibraries) {
+            if (level >= TRIM_MEMORY_RUNNING_LOW) {
+                try {
+                    SDLActivity.nativeOnTrimMemory(level);
+                } catch (Throwable ignored) {}
+            }
+            if (level == TRIM_MEMORY_RUNNING_CRITICAL || level == TRIM_MEMORY_COMPLETE) {
+                SDLActivity.nativeLowMemory();
+            }
         }
     }
 
