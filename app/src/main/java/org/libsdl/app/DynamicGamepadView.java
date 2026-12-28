@@ -158,6 +158,28 @@ import java.util.List;
     public boolean isJoyLocked = false; // 【新增】摇杆位置锁定状态
 
     private float joyKnobX = 250, joyKnobY = 700;
+    private float lastDrawnJoyKnobX = -9999f, lastDrawnJoyKnobY = -9999f;
+
+    private void invalidateJoystickDirtyRect() {
+        float pad = Math.max(joyRadius, joyHitboxRadius) * 1.45f + 24f;
+        invalidate(
+            (int) Math.floor(joyBaseX - pad),
+            (int) Math.floor(joyBaseY - pad),
+            (int) Math.ceil(joyBaseX + pad),
+            (int) Math.ceil(joyBaseY + pad)
+        );
+    }
+
+    private void invalidateButtonDirtyRect(VirtualButton btn) {
+        if (btn == null) return;
+        float pad = Math.max(btn.radius, btn.hitboxRadius) * 1.35f + 20f;
+        invalidate(
+            (int) Math.floor(btn.cx - pad),
+            (int) Math.floor(btn.cy - pad),
+            (int) Math.ceil(btn.cx + pad),
+            (int) Math.ceil(btn.cy + pad)
+        );
+    }
     private int joyPointerId = -1;
     private boolean isDraggingJoy = false;
     private final Paint dashPaint = new Paint();
@@ -568,7 +590,8 @@ import java.util.List;
         super(context);
         prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         loadLanguagePack(context); // 【新增】初始化时立即加载语言补丁
-        setLayerType(View.LAYER_TYPE_HARDWARE, null); // 启用 GPU 硬件加速，消除低端机软绘掉帧
+        // 不使用全屏 LAYER_TYPE_HARDWARE 离屏缓冲，避免高分屏白占 15~30MB 显存及搓招时全屏 FBO 重绘抢 GPU 带宽
+        setLayerType(View.LAYER_TYPE_NONE, null);
         paintText.setTypeface(Typeface.DEFAULT_BOLD);
         loadConfig(currentSlot);
         // 在构造函数内添加：
@@ -1840,7 +1863,7 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
                     for (int code : btn.macroSteps.get(0)) sendProxyKeyDown(code);
                 }
                 triggerVibrate(btn.useCustomVib ? btn.customVib : vibrationIntensity);
-                invalidate();
+                invalidateButtonDirtyRect(btn);
             } else if (btn.isPressed && !isTouchedNow) {
                 btn.isPressed = false;
                 
@@ -1864,10 +1887,22 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
                         for (int code : codesToRel) sendProxyKeyUp(code);
                     }
                 }
-                invalidate();
+                invalidateButtonDirtyRect(btn);
             }
         }
-        if (joyPointerId != -1 || action != MotionEvent.ACTION_MOVE) invalidate();
+        if (joyPointerId != -1) {
+            float jdx = joyKnobX - lastDrawnJoyKnobX;
+            float jdy = joyKnobY - lastDrawnJoyKnobY;
+            if ((jdx * jdx + jdy * jdy) >= 2.25f) {
+                lastDrawnJoyKnobX = joyKnobX;
+                lastDrawnJoyKnobY = joyKnobY;
+                invalidateJoystickDirtyRect();
+            }
+        } else if (action != MotionEvent.ACTION_MOVE) {
+            lastDrawnJoyKnobX = joyKnobX;
+            lastDrawnJoyKnobY = joyKnobY;
+            invalidateJoystickDirtyRect();
+        }
         return true;
     }
 

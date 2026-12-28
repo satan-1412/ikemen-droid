@@ -546,7 +546,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
     private SharedPreferences mSharedPrefs;
     private static String mBasePath;
     private boolean mIs64BitRuntime = false;
-    private float mTargetRefreshHz = 60.0f;
+    protected float mTargetRefreshHz = 60.0f;
 
     // 【新增】供桌面模式工具读取当前实际加载的游戏根目录
     public static String getCurrentGamePath() {
@@ -640,6 +640,9 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
                 System.setProperty("SDL_THREAD_STACK_SIZE", "4194304");
                 Log.i(TAG, "IkemenGO 32-bit Stable: cores=" + procs32 + " total=" + totalMB + "MB -> GOMEMLIMIT=" + limitMB + "MiB GOGC=60");
             }
+            // 优先启用原生低延迟音频后端（AAudio / OpenSL ES），异常自动回退 Java AudioTrack
+            String audioDrivers = (Build.VERSION.SDK_INT >= 27) ? "aaudio,openslES,android" : "openslES,android";
+            android.system.Os.setenv("SDL_AUDIODRIVER", audioDrivers, true);
         } catch (Exception e) {
             Log.e(TAG, "Failed to set Go/SDL environment: " + e.getMessage());
         }
@@ -2950,9 +2953,32 @@ class SDLMain implements Runnable {
             Log.v("SDL", "modify thread properties failed " + e.toString());
         }
 
+        android.os.PerformanceHintManager.Session adpfSession = null;
+        if (android.os.Build.VERSION.SDK_INT >= 31 && SDLActivity.mSingleton != null) {
+            try {
+                android.os.PerformanceHintManager phm = (android.os.PerformanceHintManager)
+                        SDLActivity.mSingleton.getSystemService(android.content.Context.PERFORMANCE_HINT_SERVICE);
+                if (phm != null) {
+                    long targetNs = (long) (1_000_000_000.0 / Math.max(60.0f, SDLActivity.mSingleton.mTargetRefreshHz));
+                    adpfSession = phm.createHintSession(new int[]{android.os.Process.myTid()}, targetNs);
+                    Log.i("SDL", "ADPF PerformanceHintSession active: targetNs=" + targetNs);
+                }
+            } catch (Throwable t) {
+                Log.v("SDL", "ADPF unavailable: " + t.getMessage());
+            }
+        }
+
         Log.v("SDL", "Running main function " + function + " from library " + library);
 
-        SDLActivity.nativeRunMain(library, function, arguments);
+        try {
+            SDLActivity.nativeRunMain(library, function, arguments);
+        } finally {
+            if (android.os.Build.VERSION.SDK_INT >= 31 && adpfSession != null) {
+                try {
+                    adpfSession.close();
+                } catch (Throwable ignored) {}
+            }
+        }
 
         Log.v("SDL", "Finished main function");
 
