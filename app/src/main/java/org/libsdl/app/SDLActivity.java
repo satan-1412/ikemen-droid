@@ -609,27 +609,29 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
 
             int cpuCores = Math.max(1, Runtime.getRuntime().availableProcessors());
             if (is64Bit) {
-                int gogc;
+                // 限制 Go 调度器 P 数量在 4 个以内，避免 8 核大小核芯片上 GC 标记线程掉到能效小核拖慢 STW 与污染 L3 缓存
+                int procs64 = (cpuCores >= 6) ? 4 : cpuCores;
+                String gogcVal;
                 long limitMB;
                 if (totalMB >= 15360L) {
-                    gogc = 500;
-                    limitMB = Math.min(4096L, (totalMB * 28L) / 100L);
+                    gogcVal = "off";
+                    limitMB = Math.min(4608L, (totalMB * 30L) / 100L);
                 } else if (totalMB >= 10240L) {
-                    gogc = 400;
-                    limitMB = Math.min(3072L, (totalMB * 28L) / 100L);
+                    gogcVal = "off";
+                    limitMB = Math.min(3584L, (totalMB * 30L) / 100L);
                 } else if (totalMB >= 7168L) {
-                    gogc = 300;
-                    limitMB = Math.min(2048L, (totalMB * 26L) / 100L);
+                    gogcVal = "600";
+                    limitMB = Math.min(2304L, (totalMB * 28L) / 100L);
                 } else {
-                    gogc = 200;
+                    gogcVal = "300";
                     limitMB = Math.min(1408L, Math.max(1024L, (totalMB * 25L) / 100L));
                 }
                 android.system.Os.setenv("GODEBUG", "asyncpreemptoff=1,cgocheck=0,madvdontneed=1,updatemaxprocs=0,gctrace=0", true);
-                android.system.Os.setenv("GOMAXPROCS", String.valueOf(cpuCores), true);
-                android.system.Os.setenv("GOGC", String.valueOf(gogc), true);
+                android.system.Os.setenv("GOMAXPROCS", String.valueOf(procs64), true);
+                android.system.Os.setenv("GOGC", gogcVal, true);
                 android.system.Os.setenv("GOMEMLIMIT", limitMB + "MiB", true);
                 System.setProperty("SDL_THREAD_STACK_SIZE", "8388608");
-                Log.i(TAG, "IkemenGO 64-bit Tuned: cores=" + cpuCores + " total=" + totalMB + "MB -> GOMEMLIMIT=" + limitMB + "MiB GOGC=" + gogc);
+                Log.i(TAG, "IkemenGO 64-bit Tuned: cores=" + cpuCores + " procs=" + procs64 + " total=" + totalMB + "MB -> GOMEMLIMIT=" + limitMB + "MiB GOGC=" + gogcVal);
             } else {
                 long limitMB = Math.min(768L, Math.max(512L, (totalMB * 28L) / 100L));
                 int procs32 = Math.min(cpuCores, 4);
@@ -2948,37 +2950,19 @@ class SDLMain implements Runnable {
         String[] arguments = SDLActivity.mSingleton.getArguments();
 
         try {
-            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY);
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY);
         } catch (Exception e) {
-            Log.v("SDL", "modify thread properties failed " + e.toString());
-        }
-
-        android.os.PerformanceHintManager.Session adpfSession = null;
-        if (android.os.Build.VERSION.SDK_INT >= 31 && SDLActivity.mSingleton != null) {
             try {
-                android.os.PerformanceHintManager phm = (android.os.PerformanceHintManager)
-                        SDLActivity.mSingleton.getSystemService(android.content.Context.PERFORMANCE_HINT_SERVICE);
-                if (phm != null) {
-                    long targetNs = (long) (1_000_000_000.0 / Math.max(60.0f, SDLActivity.mSingleton.mTargetRefreshHz));
-                    adpfSession = phm.createHintSession(new int[]{android.os.Process.myTid()}, targetNs);
-                    Log.i("SDL", "ADPF PerformanceHintSession active: targetNs=" + targetNs);
-                }
-            } catch (Throwable t) {
-                Log.v("SDL", "ADPF unavailable: " + t.getMessage());
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY);
+            } catch (Exception e2) {
+                Log.v("SDL", "modify thread properties failed " + e2.toString());
             }
         }
 
+        // ADPF 闭环已统一由 gles_vram_proxy.cpp 在每帧 SwapBuffers 上报真实帧耗时，避免重复创建无上报的空 Session
         Log.v("SDL", "Running main function " + function + " from library " + library);
 
-        try {
-            SDLActivity.nativeRunMain(library, function, arguments);
-        } finally {
-            if (android.os.Build.VERSION.SDK_INT >= 31 && adpfSession != null) {
-                try {
-                    adpfSession.close();
-                } catch (Throwable ignored) {}
-            }
-        }
+        SDLActivity.nativeRunMain(library, function, arguments);
 
         Log.v("SDL", "Finished main function");
 
