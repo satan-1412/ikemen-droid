@@ -227,32 +227,77 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         }
     }
 
+    private File findFirstExistingFile(File... candidates) {
+        for (File f : candidates) {
+            if (f != null && f.exists() && f.isFile()) return f;
+        }
+        return null;
+    }
+
+    private void injectCncDdrawIfNeeded(File rtDir) {
+        if (mGameRoot == null || mGameRoot.isEmpty()) return;
+        File src = new File(rtDir, "ddraw/ddraw.dll");
+        File ini = new File(mGameRoot, "ddraw.ini");
+        File dst = new File(mGameRoot, "ddraw.dll");
+        if (!src.exists() || !ini.exists() || dst.exists()) return;
+        java.io.FileInputStream in = null;
+        FileOutputStream out = null;
+        try {
+            in = new java.io.FileInputStream(src);
+            out = new FileOutputStream(dst);
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            out.flush();
+        } catch (Throwable ignored) {
+        } finally {
+            if (out != null) { try { out.close(); } catch (Throwable ignored) {} }
+            if (in != null) { try { in.close(); } catch (Throwable ignored) {} }
+        }
+    }
+
     private void startMugenContainerProcess() {
         new Thread(new Runnable() {
             @Override
             public void run() {
                 File rtDir = MugenCoreEngine.RuntimeManager.getRuntimeDir(MugenContainerActivity.this);
-                File launcher = new File(rtDir, "bin/launch_mugen.sh");
                 File winePrefix = MugenCoreEngine.RuntimeManager.getWinePrefixDir(MugenContainerActivity.this);
                 if (!winePrefix.exists()) winePrefix.mkdirs();
 
-                List<String> cmd = new ArrayList<>();
-                if (launcher.exists()) {
-                    cmd.add("/system/bin/sh");
-                    cmd.add(launcher.getAbsolutePath());
-                    cmd.add(mExePath);
-                } else {
-                    boolean is64 = MugenCoreEngine.RuntimeManager.isDevice64Bit();
-                    File boxBin = new File(rtDir, is64 ? "bin/box64" : "bin/box86");
-                    File wineBin = new File(rtDir, is64 ? "wine/bin/wine64" : "wine/bin/wine");
-                    if (!boxBin.exists() || !wineBin.exists()) {
-                        showBannerAndToast(MugenCoreEngine.L("运行环境不完整，请重新从仓库拉取或导入 .tar.xz 扩展包"));
-                        return;
-                    }
-                    cmd.add(boxBin.getAbsolutePath());
-                    cmd.add(wineBin.getAbsolutePath());
-                    cmd.add(mExePath);
+                // WinMUGEN / 1.0 自动注入 cnc-ddraw
+                injectCncDdrawIfNeeded(rtDir);
+
+                // 完全对齐 Winlator 11.3：跳过 /system/bin/sh，直接拉起 box64/box86 + wine，避免 Bionic sh 撞 glibc libc.so
+                boolean is64 = MugenCoreEngine.RuntimeManager.isDevice64Bit();
+                File boxBin = is64
+                        ? findFirstExistingFile(new File(rtDir, "usr/local/bin/box64"), new File(rtDir, "bin/box64"))
+                        : findFirstExistingFile(new File(rtDir, "bin/box86"));
+                File wineBin = is64
+                        ? findFirstExistingFile(
+                                new File(rtDir, "opt/wine/bin/wine"),
+                                new File(rtDir, "opt/wine/bin/wine64"),
+                                new File(rtDir, "wine/bin/wine64"),
+                                new File(rtDir, "wine/bin/wine"))
+                        : findFirstExistingFile(new File(rtDir, "wine/bin/wine"));
+
+                if (boxBin == null || wineBin == null) {
+                    final String missingMsg = MugenCoreEngine.L("运行环境不完整（缺少 Box 或 Wine 主程序），请重新拉取或导入 .tar.xz 扩展包\n")
+                            + "box=" + boxBin + "\nwine=" + wineBin;
+                    mUiHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            showExitDiagnosticDialog(127, missingMsg);
+                        }
+                    });
+                    return;
                 }
+                boxBin.setExecutable(true, false);
+                wineBin.setExecutable(true, false);
+
+                List<String> cmd = new ArrayList<>();
+                cmd.add(boxBin.getAbsolutePath());
+                cmd.add(wineBin.getAbsolutePath());
+                cmd.add(mExePath);
 
                 try {
                     ProcessBuilder pb = new ProcessBuilder(cmd);
@@ -427,15 +472,16 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         env.put("GLADIO_NO_ERROR", "1");
         env.put("vblank_mode", "0");
 
+        env.put("MESA_GL_VERSION_OVERRIDE", "3.3");
+        env.put("MESA_GLTHREAD", "true");
+        env.put("LP_NUM_THREADS", String.valueOf(Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors()))));
         if ("vortek_vk".equals(mRendererMode)) {
-            env.put("GALLIUM_DRIVER", "zink");
-            env.put("ZINK_CONTEXT_THREADED", "1");
-            env.put("MESA_GL_VERSION_OVERRIDE", "3.3");
-            env.put("VK_ICD_FILENAMES", rt + "/usr/share/vulkan/icd.d/vortek_icd.json");
+            // OpenGL 1.1 多线程高兼容模式（适配强依赖 OpenGL 缩放/滤镜的 MUGEN 1.1 整合包）
+            env.put("GALLIUM_DRIVER", "llvmpipe");
+            env.put("LIBGL_ALWAYS_SOFTWARE", "1");
         } else {
-            env.put("MESA_GL_VERSION_OVERRIDE", "3.3");
-            env.put("GALLIUM_DRIVER", "virpipe");
-            env.put("VIRGL_NO_READBACK", "true");
+            // X11 极速直出 + 显存三级代理（2D 格斗低延迟默认模式）
+            env.put("LIBGL_ALWAYS_SOFTWARE", "1");
         }
     }
 
@@ -520,9 +566,11 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                     }
                 }
             } catch (Throwable ignored) {}
-            String head = String.format(Locale.US, "MUGEN (%s) | %s",
+            int xFps = (mXRenderer != null) ? mXRenderer.getCurrentFps() : 0;
+            String head = String.format(Locale.US, "MUGEN (%s) | %s | X11:%d FPS",
                     MugenCoreEngine.RuntimeManager.isDevice64Bit() ? "ARM64" : "ARM32",
-                    "vortek_vk".equals(mRendererMode) ? "Vortek" : "Gladio+VRAM");
+                    "vortek_vk".equals(mRendererMode) ? "GL1.1-MT" : "X11+VRAM",
+                    xFps);
             mDebugHudView.setText(head + "\n" + vramLine);
             mUiHandler.postDelayed(this, 1000L);
         }

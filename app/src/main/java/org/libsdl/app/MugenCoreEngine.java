@@ -1189,41 +1189,34 @@ public final class MugenCoreEngine {
             }
         });
 
-        // 本地导入 .tar.xz
+        // 本地导入 .tar.xz（逐级可视化文件浏览器，无需手填路径）
         btnLocalImport.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                final EditText et = new EditText(ctx);
-                et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-                String defPath = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                        RuntimeManager.getExpectedArchiveName()).getAbsolutePath();
-                et.setText(defPath);
-                new AlertDialog.Builder(ctx)
-                        .setTitle(L("📂 本地导入运行环境 (.tar.xz)"))
-                        .setMessage(L("请输入本地 .tar.xz 扩展包完整路径："))
-                        .setView(et)
-                        .setPositiveButton(L("开始导入"), (d, w) -> {
-                            File f = new File(et.getText().toString().trim());
-                            btnUninstall.setEnabled(false);
-                            pbDownload.setVisibility(View.VISIBLE);
-                            pbDownload.setProgress(10);
-                            RuntimeManager.importLocalArchiveAsync(ctx, f, new RuntimeManager.DownloadCallback() {
-                                @Override
-                                public void onProgress(int percent, String statusText) {
-                                    pbDownload.setProgress(percent);
-                                    tvEnvStatus.setText(statusText);
-                                }
-                                @Override
-                                public void onFinished(boolean success, String message) {
-                                    btnUninstall.setEnabled(true);
-                                    pbDownload.setVisibility(View.GONE);
-                                    refreshEnvUi.run();
-                                    Toast.makeText(ctx, message, Toast.LENGTH_LONG).show();
-                                }
-                            });
-                        })
-                        .setNegativeButton(L("取消"), null)
-                        .show();
+                File dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                File startDir = (dlDir != null && dlDir.exists()) ? dlDir : Environment.getExternalStorageDirectory();
+                showStepByStepFilePicker(ctx, startDir, L("📂 选择运行环境压缩包 (.tar.xz)"), ".tar.xz", false, new FilePickedCallback() {
+                    @Override
+                    public void onPicked(File picked) {
+                        btnUninstall.setEnabled(false);
+                        pbDownload.setVisibility(View.VISIBLE);
+                        pbDownload.setProgress(10);
+                        RuntimeManager.importLocalArchiveAsync(ctx, picked, new RuntimeManager.DownloadCallback() {
+                            @Override
+                            public void onProgress(int percent, String statusText) {
+                                pbDownload.setProgress(percent);
+                                tvEnvStatus.setText(statusText);
+                            }
+                            @Override
+                            public void onFinished(boolean success, String message) {
+                                btnUninstall.setEnabled(true);
+                                pbDownload.setVisibility(View.GONE);
+                                refreshEnvUi.run();
+                                Toast.makeText(ctx, message, Toast.LENGTH_LONG).show();
+                            }
+                        });
+                    }
+                });
             }
         });
 
@@ -1350,7 +1343,7 @@ public final class MugenCoreEngine {
 
         TextView tvPath = new TextView(ctx);
         tvPath.setText(pack.exePath + "\n" + L("渲染器：")
-                + ("vortek_vk".equals(pack.rendererMode) ? L("Vortek (Vulkan)") : L("Gladio/VirGL + 显存三级代理"))
+                + ("vortek_vk".equals(pack.rendererMode) ? L("OpenGL 1.1 多线程兼容") : L("X11 极速直出 + 显存三级代理"))
                 + "  ·  " + L("帧率：") + fpsLabel
                 + "  ·  Locale: " + pack.cjkLocale);
         tvPath.setTextColor(0xFF94A3B8);
@@ -1486,50 +1479,249 @@ public final class MugenCoreEngine {
         }
     }
 
-    private static void showAddPackDialog(final Context ctx, final Runnable onAdded) {
-        final EditText et = new EditText(ctx);
-        et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        String cur = SDLActivity.getCurrentGamePath();
-        et.setText((cur != null && !cur.isEmpty()) ? cur : Environment.getExternalStorageDirectory().getAbsolutePath());
+    private interface FilePickedCallback {
+        void onPicked(File picked);
+    }
 
-        new AlertDialog.Builder(ctx)
-                .setTitle(L("➕ 扫描并添加 MUGEN 目录"))
-                .setMessage(L("请输入 MUGEN 整合包根目录（或直接输入 .exe 完整路径）："))
-                .setView(et)
-                .setPositiveButton(L("扫描添加"), (d, w) -> {
-                    String path = et.getText().toString().trim();
-                    File target = new File(path);
-                    if (!target.exists()) {
-                        Toast.makeText(ctx, L("路径不存在: ") + path, Toast.LENGTH_SHORT).show();
-                        return;
-                    }
-                    final List<File> exes = new ArrayList<>();
-                    if (target.isFile() && target.getName().toLowerCase(Locale.US).endsWith(".exe")) {
+    private static void showAddPackDialog(final Context ctx, final Runnable onAdded) {
+        String cur = SDLActivity.getCurrentGamePath();
+        File startDir = (cur != null && !cur.isEmpty() && new File(cur).isDirectory())
+                ? new File(cur)
+                : Environment.getExternalStorageDirectory();
+        showStepByStepFilePicker(ctx, startDir, L("➕ 选择 MUGEN 目录或 .exe 主程序"), ".exe", true, new FilePickedCallback() {
+            @Override
+            public void onPicked(File target) {
+                final List<File> exes = new ArrayList<>();
+                if (target.isFile() && target.getName().toLowerCase(Locale.US).endsWith(".exe")) {
+                    PePatcher.PeInfo pi = PePatcher.inspect(target);
+                    if (pi.arch == PePatcher.Arch.X86_32 || pi.arch == PePatcher.Arch.X86_64) {
                         exes.add(target);
-                    } else if (target.isDirectory()) {
-                        exes.addAll(PePatcher.scanMugenExes(target, 2));
                     }
-                    if (exes.isEmpty()) {
-                        Toast.makeText(ctx, L("未在该目录下找到有效的 Windows PE (.exe) 主程序"), Toast.LENGTH_LONG).show();
-                        return;
+                } else if (target.isDirectory()) {
+                    exes.addAll(PePatcher.scanMugenExes(target, 2));
+                }
+                if (exes.isEmpty()) {
+                    Toast.makeText(ctx, L("未在该目录下找到有效的 Windows PE (.exe) 主程序"), Toast.LENGTH_LONG).show();
+                    return;
+                }
+                if (exes.size() == 1) {
+                    saveScannedExe(ctx, exes.get(0), onAdded);
+                } else {
+                    String[] names = new String[exes.size()];
+                    for (int i = 0; i < exes.size(); i++) {
+                        PePatcher.PeInfo pi = PePatcher.inspect(exes.get(i));
+                        String tag = (pi.arch == PePatcher.Arch.X86_64) ? "[64-bit] " : "[32-bit] ";
+                        names[i] = tag + exes.get(i).getName();
                     }
-                    if (exes.size() == 1) {
-                        saveScannedExe(ctx, exes.get(0), onAdded);
-                    } else {
-                        String[] names = new String[exes.size()];
-                        for (int i = 0; i < exes.size(); i++) {
-                            PePatcher.PeInfo pi = PePatcher.inspect(exes.get(i));
-                            String tag = (pi.arch == PePatcher.Arch.X86_64) ? "[64-bit] " : "[32-bit] ";
-                            names[i] = tag + exes.get(i).getName();
+                    new AlertDialog.Builder(ctx)
+                            .setTitle(L("选择要添加的主程序"))
+                            .setItems(names, (d2, which) -> saveScannedExe(ctx, exes.get(which), onAdded))
+                            .show();
+                }
+            }
+        });
+    }
+
+    /**
+     * 内置逐级可视化文件/文件夹选择器（返回真实绝对路径，兼容 Android 全版本与 Wine）
+     */
+    private static void showStepByStepFilePicker(
+            final Context ctx,
+            final File initialDir,
+            final String title,
+            final String targetExtLower,
+            final boolean allowSelectCurrentDir,
+            final FilePickedCallback callback) {
+        final float density = ctx.getResources().getDisplayMetrics().density;
+        final File storageRoot = Environment.getExternalStorageDirectory();
+        final File[] currentDirHolder = new File[]{
+                (initialDir != null && initialDir.exists() && initialDir.isDirectory()) ? initialDir : storageRoot
+        };
+
+        LinearLayout container = new LinearLayout(ctx);
+        container.setOrientation(LinearLayout.VERTICAL);
+        int pad = (int) (10 * density);
+        container.setPadding(pad, pad, pad, pad);
+        container.setBackgroundColor(0xFF0F172A);
+
+        // 顶部快捷跳转栏（内部存储 / Download / QQ下载）
+        LinearLayout quickRow = new LinearLayout(ctx);
+        quickRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button btnRoot = makeBtn(ctx, L("📱 内部存储"), 0xFF1E293B, 0xFFE2E8F0, density);
+        Button btnDl = makeBtn(ctx, L("⬇️ Download"), 0xFF1E293B, 0xFFE2E8F0, density);
+        Button btnQq = makeBtn(ctx, L("💬 QQ下载"), 0xFF1E293B, 0xFFE2E8F0, density);
+        LinearLayout.LayoutParams qLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        qLp.rightMargin = (int) (4 * density);
+        quickRow.addView(btnRoot, qLp);
+        quickRow.addView(btnDl, qLp);
+        quickRow.addView(btnQq, new LinearLayout.LayoutParams(0, -2, 1f));
+        container.addView(quickRow, new LinearLayout.LayoutParams(-1, -2));
+
+        // 当前路径栏 + 返回上级按钮
+        LinearLayout pathRow = new LinearLayout(ctx);
+        pathRow.setOrientation(LinearLayout.HORIZONTAL);
+        pathRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams prLp = new LinearLayout.LayoutParams(-1, -2);
+        prLp.topMargin = (int) (6 * density);
+
+        final TextView tvCurPath = new TextView(ctx);
+        tvCurPath.setTextColor(0xFF38BDF8);
+        tvCurPath.setTextSize(11.5f);
+        tvCurPath.setSingleLine(true);
+        tvCurPath.setEllipsize(TextUtils.TruncateAt.START);
+        pathRow.addView(tvCurPath, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        final Button btnUp = makeBtn(ctx, L("⬆️ 上一级"), 0xFF334155, 0xFFF8FAFC, density);
+        LinearLayout.LayoutParams upLp = new LinearLayout.LayoutParams(-2, -2);
+        upLp.leftMargin = (int) (6 * density);
+        pathRow.addView(btnUp, upLp);
+        container.addView(pathRow, prLp);
+
+        // 文件/文件夹滚动列表
+        ScrollView sv = new ScrollView(ctx);
+        LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(-1, (int) (260 * density));
+        svLp.topMargin = (int) (8 * density);
+        final LinearLayout listBox = new LinearLayout(ctx);
+        listBox.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(listBox, new ViewGroup.LayoutParams(-1, -2));
+        container.addView(sv, svLp);
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(ctx)
+                .setTitle(title)
+                .setView(container)
+                .setNegativeButton(L("取消"), null);
+        if (allowSelectCurrentDir) {
+            builder.setPositiveButton(L("✅ 扫描当前文件夹"), (d, w) -> {
+                if (callback != null && currentDirHolder[0] != null) {
+                    callback.onPicked(currentDirHolder[0]);
+                }
+            });
+        }
+        final AlertDialog dialog = builder.create();
+
+        final Runnable[] renderRef = new Runnable[1];
+        renderRef[0] = new Runnable() {
+            @Override
+            public void run() {
+                File dir = currentDirHolder[0];
+                if (dir == null || !dir.exists() || !dir.isDirectory()) dir = storageRoot;
+                currentDirHolder[0] = dir;
+                tvCurPath.setText(dir.getAbsolutePath());
+                listBox.removeAllViews();
+
+                File[] children = dir.listFiles();
+                List<File> dirs = new ArrayList<>();
+                List<File> files = new ArrayList<>();
+                if (children != null) {
+                    for (File c : children) {
+                        if (c.getName().startsWith(".")) continue;
+                        if (c.isDirectory()) {
+                            dirs.add(c);
+                        } else if (c.isFile()) {
+                            String low = c.getName().toLowerCase(Locale.US);
+                            if (targetExtLower == null || targetExtLower.isEmpty() || low.endsWith(targetExtLower)) {
+                                files.add(c);
+                            }
                         }
-                        new AlertDialog.Builder(ctx)
-                                .setTitle(L("选择要添加的主程序"))
-                                .setItems(names, (d2, which) -> saveScannedExe(ctx, exes.get(which), onAdded))
-                                .show();
                     }
-                })
-                .setNegativeButton(L("取消"), null)
-                .show();
+                }
+                Comparator<File> byName = new Comparator<File>() {
+                    @Override
+                    public int compare(File a, File b) {
+                        return a.getName().compareToIgnoreCase(b.getName());
+                    }
+                };
+                Collections.sort(dirs, byName);
+                Collections.sort(files, byName);
+
+                if (dirs.isEmpty() && files.isEmpty()) {
+                    TextView empty = new TextView(ctx);
+                    empty.setText(L("（当前目录无匹配文件或子文件夹）"));
+                    empty.setTextColor(0xFF64748B);
+                    empty.setTextSize(12f);
+                    empty.setPadding((int) (8 * density), (int) (16 * density), (int) (8 * density), (int) (16 * density));
+                    listBox.addView(empty);
+                    return;
+                }
+
+                for (final File dItem : dirs) {
+                    Button row = makeBtn(ctx, "📁  " + dItem.getName(), 0xFF1E293B, 0xFFE2E8F0, density);
+                    row.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+                    LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(-1, -2);
+                    rLp.bottomMargin = (int) (4 * density);
+                    row.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            currentDirHolder[0] = dItem;
+                            renderRef[0].run();
+                        }
+                    });
+                    listBox.addView(row, rLp);
+                }
+
+                for (final File fItem : files) {
+                    String icon = ".tar.xz".equals(targetExtLower) ? "📦  " : "🎮  ";
+                    String sizeStr = String.format(Locale.US, " (%.1f MB)", fItem.length() / 1048576f);
+                    Button row = makeBtn(ctx, icon + fItem.getName() + sizeStr, 0xFF0C4A6E, 0xFFE0F2FE, density);
+                    row.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+                    LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(-1, -2);
+                    rLp.bottomMargin = (int) (4 * density);
+                    row.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            dialog.dismiss();
+                            if (callback != null) callback.onPicked(fItem);
+                        }
+                    });
+                    listBox.addView(row, rLp);
+                }
+            }
+        };
+
+        btnUp.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                File p = (currentDirHolder[0] != null) ? currentDirHolder[0].getParentFile() : null;
+                if (p != null && p.exists() && p.canRead()) {
+                    currentDirHolder[0] = p;
+                    renderRef[0].run();
+                } else {
+                    Toast.makeText(ctx, L("已到达最顶层可读目录"), Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+
+        btnRoot.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                currentDirHolder[0] = storageRoot;
+                renderRef[0].run();
+            }
+        });
+
+        btnDl.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                currentDirHolder[0] = (dl != null && dl.exists()) ? dl : storageRoot;
+                renderRef[0].run();
+            }
+        });
+
+        btnQq.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                File qq1 = new File(storageRoot, "Download/QQ");
+                File qq2 = new File(storageRoot, "Android/data/com.tencent.mobileqq/Tencent/QQfile_recv");
+                if (qq1.exists() && qq1.isDirectory()) currentDirHolder[0] = qq1;
+                else if (qq2.exists() && qq2.isDirectory()) currentDirHolder[0] = qq2;
+                else Toast.makeText(ctx, L("未找到 QQ 默认下载目录，已停留在当前目录"), Toast.LENGTH_SHORT).show();
+                renderRef[0].run();
+            }
+        });
+
+        renderRef[0].run();
+        dialog.show();
     }
 
     private static void saveScannedExe(Context ctx, File exeFile, Runnable onAdded) {
