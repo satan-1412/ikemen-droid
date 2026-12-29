@@ -75,7 +75,7 @@ import java.util.Locale;
 /**
     SDL Activity
 */
-public class SDLActivity extends Activity implements View.OnSystemUiVisibilityChangeListener {
+public class SDLActivity extends Activity implements View.OnSystemUiVisibilityChangeListener, MugenCoreEngine.Host {
 
     // --- 自动配置修复机制开始 ---
     private List<String> foundSystemDefs = new ArrayList<>();
@@ -236,6 +236,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
     }
     public static native void nativeOnSDLReady(String path);
     public static native void nativeInitVramProxy(boolean is64Bit, long totalMemMB, String cacheDir);
+    public static native void nativeAttachRendererLib(String libName);
     public static native void nativeOnTrimMemory(int level);
     public static native String nativeGetVramStats();
     private static final String TAG = "SDL";
@@ -2902,6 +2903,29 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
             }
         };
         mDesktopResumeHandler.postDelayed(mPendingResumeRunnable, delayMs);
+    }
+
+    public void launchMugenContainer(final String exePath, final String gameRoot,
+                                     final String rendererMode, final String boxPreset,
+                                     final String cjkLocale) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                SDLActivity.mHasFocus = false;
+                SDLActivity.mIsResumedCalled = false;
+                try { nativeFocusChanged(false); } catch (Throwable ignored) {}
+                SDLActivity.mNextNativeState = NativeState.PAUSED;
+                SDLActivity.handleNativeState();
+                if (ArenaLiveEngineView.instance != null) ArenaLiveEngineView.instance.onHostPause();
+                try {
+                    if (SDLAudioManager.mAudioTrack != null &&
+                        SDLAudioManager.mAudioTrack.getState() == android.media.AudioTrack.STATE_INITIALIZED) {
+                        SDLAudioManager.mAudioTrack.pause();
+                    }
+                } catch (Exception ignored) {}
+                MugenContainerActivity.start(SDLActivity.this, exePath, gameRoot, rendererMode, boxPreset, cjkLocale);
+            }
+        });
     }
 
     public void toggleDesktopMode(final boolean active) {

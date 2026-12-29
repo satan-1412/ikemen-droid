@@ -16081,6 +16081,65 @@ else {
         headerCard.addView(tvSub, subLp);
         root.addView(headerCard, new LinearLayout.LayoutParams(-1, -2));
 
+        // === 双引擎分区切换栏：Ikemen GO（原生） vs MUGEN（模拟运行） ===
+        LinearLayout engineSwitchBar = new LinearLayout(getContext());
+        engineSwitchBar.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams esbLp = new LinearLayout.LayoutParams(-1, -2);
+        esbLp.topMargin = (int) (8 * density);
+        final Button btnEngineIkemen = makePackActionBtn(L("⚡ Ikemen GO（原生引擎）"), 0xFF0284C7, 0xFFFFFFFF);
+        final Button btnEngineMugen = makePackActionBtn(L("🕹️ MUGEN（模拟引擎）"), 0xFF1E293B, 0xFFCBD5E1);
+        LinearLayout.LayoutParams esLp1 = new LinearLayout.LayoutParams(0, -2, 1f);
+        esLp1.rightMargin = (int) (4 * density);
+        LinearLayout.LayoutParams esLp2 = new LinearLayout.LayoutParams(0, -2, 1f);
+        esLp2.leftMargin = (int) (4 * density);
+        engineSwitchBar.addView(btnEngineIkemen, esLp1);
+        engineSwitchBar.addView(btnEngineMugen, esLp2);
+        root.addView(engineSwitchBar, esbLp);
+
+        // === Ikemen GO 原生分区外层容器（隔离横竖屏切换，零侵入原逻辑） ===
+        final LinearLayout ikemenWrapper = new LinearLayout(getContext());
+        ikemenWrapper.setOrientation(LinearLayout.VERTICAL);
+        root.addView(ikemenWrapper, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        // === MUGEN 模拟器专属分区容器（延迟构建） ===
+        final FrameLayout mugenWrapper = new FrameLayout(getContext());
+        mugenWrapper.setVisibility(View.GONE);
+        LinearLayout.LayoutParams mwLp = new LinearLayout.LayoutParams(-1, 0, 1f);
+        mwLp.topMargin = (int) (8 * density);
+        root.addView(mugenWrapper, mwLp);
+
+        btnEngineIkemen.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                ikemenWrapper.setVisibility(View.VISIBLE);
+                mugenWrapper.setVisibility(View.GONE);
+                btnEngineIkemen.setBackground(makePackGlassCard(0xFF0284C7, 0xFF38BDF8, 8f));
+                btnEngineIkemen.setTextColor(0xFFFFFFFF);
+                btnEngineMugen.setBackground(makePackGlassCard(0xFF1E293B, 0xFF334155, 8f));
+                btnEngineMugen.setTextColor(0xFFCBD5E1);
+            }
+        });
+        btnEngineMugen.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                MugenCoreEngine.RuntimeManager.show32BitWarningIfNeeded(getContext(), new Runnable() {
+                    @Override
+                    public void run() {
+                        if (mugenWrapper.getChildCount() == 0) {
+                            mugenWrapper.addView(MugenCoreEngine.buildMugenCenterPanel(getContext(), density),
+                                    new FrameLayout.LayoutParams(-1, -1));
+                        }
+                        ikemenWrapper.setVisibility(View.GONE);
+                        mugenWrapper.setVisibility(View.VISIBLE);
+                        btnEngineMugen.setBackground(makePackGlassCard(0xFF7C3AED, 0xFFA78BFA, 8f));
+                        btnEngineMugen.setTextColor(0xFFFFFFFF);
+                        btnEngineIkemen.setBackground(makePackGlassCard(0xFF1E293B, 0xFF334155, 8f));
+                        btnEngineIkemen.setTextColor(0xFFCBD5E1);
+                    }
+                });
+            }
+        });
+
         // === 竖屏分页导航栏 (横屏自动隐藏，改为双栏仪表盘) ===
         final LinearLayout portraitTabBar = new LinearLayout(getContext());
         portraitTabBar.setOrientation(LinearLayout.HORIZONTAL);
@@ -16094,14 +16153,14 @@ else {
         tbLp2.leftMargin = (int) (4 * density);
         portraitTabBar.addView(btnTabImport, tbLp1);
         portraitTabBar.addView(btnTabList, tbLp2);
-        root.addView(portraitTabBar, ptbLp);
+        ikemenWrapper.addView(portraitTabBar, ptbLp);
 
         // === 主工作区容器 (自适应横屏双栏 / 竖屏单栏切换) ===
         final LinearLayout bodyContainer = new LinearLayout(getContext());
         bodyContainer.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(-1, 0, 1f);
         bodyLp.topMargin = (int) (8 * density);
-        root.addView(bodyContainer, bodyLp);
+        ikemenWrapper.addView(bodyContainer, bodyLp);
 
         // ---------- 左侧面板：傻瓜式一键导入 + 实时流水线控制台 ----------
         final ScrollView leftScroll = new ScrollView(getContext());

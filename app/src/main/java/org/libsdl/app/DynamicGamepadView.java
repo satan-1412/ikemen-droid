@@ -52,11 +52,11 @@ import java.util.List;
         public class DynamicGamepadView extends View {
 
     public static void sendProxyKeyDown(int keyCode) {
-        org.libsdl.app.SDLActivity.onNativeKeyDown(keyCode);
+        MugenCoreEngine.KeyBridge.dispatchKeyDown(keyCode);
     }
     
     public static void sendProxyKeyUp(int keyCode) {
-        org.libsdl.app.SDLActivity.onNativeKeyUp(keyCode);
+        MugenCoreEngine.KeyBridge.dispatchKeyUp(keyCode);
     }
 
     // 【新增】定时休眠控制引擎变量
@@ -1701,7 +1701,7 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
     }
     private boolean isLayoutVisible() { return getVisibility() == View.VISIBLE; }
     private void hideLayoutTemporarily() {
-        if (getContext() instanceof SDLActivity) ((SDLActivity)getContext()).cancelAutoHide();
+        if (getContext() instanceof MugenCoreEngine.Host) ((MugenCoreEngine.Host)getContext()).cancelAutoHide();
         setVisibility(View.INVISIBLE); // 隐藏面板本身
     }
 
@@ -2487,7 +2487,7 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
         final LinearLayout tabSystem = new LinearLayout(getContext());
         tabSystem.setOrientation(LinearLayout.VERTICAL);
         tabSystem.addView(createFgCard(L("💻 进入桌面模式"), L("整合包管理 / 角色模组 / 技能移植工作台"), "#00E5FF", false, false, d, v -> {
-            if (getContext() instanceof SDLActivity) ((SDLActivity) getContext()).toggleDesktopMode(true);
+            if (getContext() instanceof MugenCoreEngine.Host) ((MugenCoreEngine.Host) getContext()).toggleDesktopMode(true);
             dialog.dismiss();
         }));
         tabSystem.addView(createFgCard(L("📺 赛场氛围与直播引擎"), L("氛围灯 / 4D震动 / 弹幕直播间 / 本地TTS / 观战电视"), "#FF2E63", false, false, d, v -> {
@@ -2498,7 +2498,7 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
                 createFgCard(L("🎮 物理手柄专区"), L("映射与外设调校"), "#A855F7", false, false, d, v -> { showGamepadSettingsDialog(); dialog.dismiss(); }),
                 createFgCard(L("⚙️ 全局设置配置"), L("震动/触控参数"), "#38BDF8", false, false, d, v -> { showVibrationSettingsDialog(); dialog.dismiss(); })));
         tabSystem.addView(createFgRow(d,
-                createFgCard(L("📁 重选游戏目录"), L("切换数据路径"), "#F59E0B", false, false, d, v -> { if (getContext() instanceof SDLActivity) ((SDLActivity) getContext()).checkAndPickFolder(); dialog.dismiss(); }),
+                createFgCard(L("📁 重选游戏目录"), L("切换数据路径"), "#F59E0B", false, false, d, v -> { if (getContext() instanceof MugenCoreEngine.Host) ((MugenCoreEngine.Host) getContext()).checkAndPickFolder(); dialog.dismiss(); }),
                 createFgCard(L("📂 启动重选目录"), alwaysAskFolder ? L("每次询问") : L("自动进上次"), "#10B981", alwaysAskFolder, true, d, v -> {
                     alwaysAskFolder = !alwaysAskFolder; saveConfig();
                     Toast.makeText(getContext(), alwaysAskFolder ? L("已开启: 每次启动/更新都会提示选择目录") : L("已关闭: 启动时将直接进入上次的目录"), Toast.LENGTH_SHORT).show();
@@ -2519,7 +2519,7 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
                 createFgCard(L("📊 调试性能监控"), isDebugHudEnabled ? L("内存/显存实时显示") : L("默认关闭不遮挡"), "#10B981", isDebugHudEnabled, true, d, v -> {
                     isDebugHudEnabled = !isDebugHudEnabled;
                     saveConfig();
-                    if (getContext() instanceof SDLActivity) ((SDLActivity) getContext()).setDebugHudEnabled(isDebugHudEnabled);
+                    if (getContext() instanceof MugenCoreEngine.Host) ((MugenCoreEngine.Host) getContext()).setDebugHudEnabled(isDebugHudEnabled);
                     dialog.dismiss(); showMainMenu();
                 }),
                 createFgCard(L("☀️ 屏幕亮度调节"), customBrightnessPercent <= 0 ? L("当前: 跟随系统") : (L("当前: ") + customBrightnessPercent + "%"), "#F59E0B", customBrightnessPercent > 0, false, d, v -> {
@@ -2977,9 +2977,9 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
         addBtn.setBackgroundColor(Color.parseColor("#4CAF50"));
         addBtn.setPadding(0, 40, 0, 40);
         addBtn.setOnClickListener(v -> {
-            if (getContext() instanceof SDLActivity) {
+            if (getContext() instanceof MugenCoreEngine.Host) {
                 dialog.dismiss();
-                ((SDLActivity) getContext()).pickFolderForPreset(); // 调用系统层选取
+                ((MugenCoreEngine.Host) getContext()).pickFolderForPreset(); // 调用系统层选取
             }
         });
         layout.addView(addBtn);
@@ -3026,9 +3026,9 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
                     .setTitle(L("🔄 即将重新加载数据"))
                     .setMessage(L("确定要无缝切换到【") + preset.name + L("】并重新加载游戏吗？\n\n💡 提示：如需全自动解压与兼容第三方 MUGEN/IK 整合包，请前往桌面模式使用【📦 整合包兼容中心】。"))
                     .setPositiveButton(L("立刻加载"), (d, w) -> {
-                        if (getContext() instanceof SDLActivity) {
+                        if (getContext() instanceof MugenCoreEngine.Host) {
                             dialog.dismiss();
-                            ((SDLActivity) getContext()).saveAndRestartWithPresetUri(preset.uri, preset.motifPath);
+                            ((MugenCoreEngine.Host) getContext()).saveAndRestartWithPresetUri(preset.uri, preset.motifPath);
                         }
                     }).setNegativeButton(L("取消"), null).show();
             });
@@ -3696,8 +3696,8 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
             isAutoHideEnabled = !isAutoHideEnabled;
             toggleBtn.setText(isAutoHideEnabled ? L("当前状态：已开启 (点击关闭)") : L("当前状态：已关闭 (面板长亮)"));
             toggleBtn.setBackgroundColor(isAutoHideEnabled ? Color.parseColor("#4CAF50") : Color.parseColor("#F44336"));
-            if (!isAutoHideEnabled && getContext() instanceof SDLActivity) {
-                ((SDLActivity) getContext()).cancelAutoHide();
+            if (!isAutoHideEnabled && getContext() instanceof MugenCoreEngine.Host) {
+                ((MugenCoreEngine.Host) getContext()).cancelAutoHide();
             }
         });
         layout.addView(toggleBtn);
@@ -4865,9 +4865,9 @@ editor.putInt("AutoHideSec_" + currentSlot, autoHideSeconds);
             isIntegrationModeEnabled = prefs.getBoolean("IntegrationMode", false); // 读取整合包兼容模式
             isDebugHudEnabled = prefs.getBoolean("DebugHudEnabled", false);
             customBrightnessPercent = prefs.getInt("CustomBrightnessPercent", 0);
-            if (getContext() instanceof SDLActivity) {
-                ((SDLActivity) getContext()).setDebugHudEnabled(isDebugHudEnabled);
-                ((SDLActivity) getContext()).applyCustomBrightness(customBrightnessPercent);
+            if (getContext() instanceof MugenCoreEngine.Host) {
+                ((MugenCoreEngine.Host) getContext()).setDebugHudEnabled(isDebugHudEnabled);
+                ((MugenCoreEngine.Host) getContext()).applyCustomBrightness(customBrightnessPercent);
             }
             isDynamicScaleEnabled = prefs.getBoolean("DynamicScaleEnabled_" + slot, false);
 
@@ -5612,8 +5612,8 @@ editor.putInt("AutoHideSec_" + currentSlot, autoHideSeconds);
                     @Override
                     public void run() {
                         // 1. 调用底层接口进入桌面模式 (实现游戏自动暂停)
-                        if (getContext() instanceof SDLActivity) {
-                            ((SDLActivity) getContext()).toggleDesktopMode(true);
+                        if (getContext() instanceof MugenCoreEngine.Host) {
+                            ((MugenCoreEngine.Host) getContext()).toggleDesktopMode(true);
                         }
                         
                         // 2. 【终极修复】延迟 300 毫秒，确保桌面模式完全弹出后，智能追踪并盖住最高层级的 Window
@@ -5721,8 +5721,8 @@ editor.putInt("AutoHideSec_" + currentSlot, autoHideSeconds);
                 if (fromUser) {
                     pendingPercent[0] = Math.max(1, p);
                     statusTv.setText(L("当前模式：手动锁定 ") + pendingPercent[0] + "%");
-                    if (getContext() instanceof SDLActivity) {
-                        ((SDLActivity) getContext()).applyCustomBrightness(pendingPercent[0]);
+                    if (getContext() instanceof MugenCoreEngine.Host) {
+                        ((MugenCoreEngine.Host) getContext()).applyCustomBrightness(pendingPercent[0]);
                     }
                 }
             }
@@ -5744,7 +5744,7 @@ editor.putInt("AutoHideSec_" + currentSlot, autoHideSeconds);
         sysBtn.setOnClickListener(v -> {
             customBrightnessPercent = 0;
             saveConfig();
-            if (getContext() instanceof SDLActivity) ((SDLActivity) getContext()).applyCustomBrightness(0);
+            if (getContext() instanceof MugenCoreEngine.Host) ((MugenCoreEngine.Host) getContext()).applyCustomBrightness(0);
             Toast.makeText(getContext(), L("已恢复跟随系统亮度"), Toast.LENGTH_SHORT).show();
             dialog.dismiss();
         });
@@ -5759,7 +5759,7 @@ editor.putInt("AutoHideSec_" + currentSlot, autoHideSeconds);
         saveBtn.setOnClickListener(v -> {
             customBrightnessPercent = Math.max(1, Math.min(100, pendingPercent[0]));
             saveConfig();
-            if (getContext() instanceof SDLActivity) ((SDLActivity) getContext()).applyCustomBrightness(customBrightnessPercent);
+            if (getContext() instanceof MugenCoreEngine.Host) ((MugenCoreEngine.Host) getContext()).applyCustomBrightness(customBrightnessPercent);
             Toast.makeText(getContext(), L("已锁定亮度: ") + customBrightnessPercent + "%", Toast.LENGTH_SHORT).show();
             dialog.dismiss();
         });

@@ -397,8 +397,8 @@ public class ArenaLiveEngineView extends View {
     }
 
     private void updateKeepScreenOnFlag() {
-        if (!(ctx instanceof SDLActivity)) return;
-        SDLActivity act = (SDLActivity) ctx;
+        if (!(ctx instanceof android.app.Activity)) return;
+        android.app.Activity act = (android.app.Activity) ctx;
         act.runOnUiThread(() -> {
             try {
                 Window w = act.getWindow();
@@ -599,7 +599,7 @@ public class ArenaLiveEngineView extends View {
 
     private void requestEdgeColorSample() {
         if (colorSampleInFlight || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
-        SurfaceView sv = SDLActivity.mSurface;
+        SurfaceView sv = MugenCoreEngine.KeyBridge.getActiveSurfaceView();
         if (sv == null || sv.getWidth() <= 0 || sv.getHeight() <= 0) return;
         SurfaceHolder holder = sv.getHolder();
         if (holder == null) return;
@@ -1701,7 +1701,11 @@ public class ArenaLiveEngineView extends View {
     // =========================================================================
 
     private void triggerZeroRestartRandomTest() {
-        String gamePath = SDLActivity.getCurrentGamePath();
+        if (MugenCoreEngine.KeyBridge.isMugenModeActive()) {
+            Toast.makeText(ctx, L("当前为 MUGEN 模拟模式：氛围灯与常亮已开启，零重启 Lua 轮播仅支持 Ikemen GO"), Toast.LENGTH_LONG).show();
+            return;
+        }
+        String gamePath = MugenCoreEngine.KeyBridge.getActiveGamePath();
         if (gamePath == null || gamePath.isEmpty()) {
             Toast.makeText(ctx, L("未检测到游戏目录，无法启动轮播"), Toast.LENGTH_SHORT).show();
             return;
@@ -1731,10 +1735,11 @@ public class ArenaLiveEngineView extends View {
     // =========================================================================
 
     private void ensureProbeIfNeeded() {
-        ensureProbeIfNeeded(SDLActivity.getCurrentGamePath());
+        ensureProbeIfNeeded(MugenCoreEngine.KeyBridge.getActiveGamePath());
     }
 
     private boolean ensureProbeIfNeeded(String gamePath) {
+        if (MugenCoreEngine.KeyBridge.isMugenModeActive()) return false;
         if (!cfg.hasAnyProbeEnabled() || gamePath == null || gamePath.isEmpty()) return false;
         try {
             File modsDir = new File(gamePath, "external/mods");
@@ -2966,7 +2971,7 @@ public class ArenaLiveEngineView extends View {
             worker = new Thread(() -> {
                 while (running) {
                     try {
-                        String gp = SDLActivity.getCurrentGamePath();
+                        String gp = MugenCoreEngine.KeyBridge.getActiveGamePath();
                         if (gp != null && !gp.isEmpty()) {
                             long now = SystemClock.uptimeMillis();
                             if (now - lastProbeWatchAt >= 3000L) {
