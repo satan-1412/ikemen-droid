@@ -629,11 +629,70 @@ public final class MugenCoreEngine {
 
         public static String getRuntimeStatusText(Context ctx) {
             if (isRuntimeInstalled(ctx)) {
-                return isDevice64Bit()
+                String base = isDevice64Bit()
                         ? L("已就绪 (ARM64 · Box64 + Wine WoW64)")
                         : L("已就绪 (ARM32 · Box86 + Wine 32-bit)");
+                long mb = getRuntimeSizeMB(ctx);
+                return mb > 0 ? (base + " · " + mb + " MB") : base;
             }
             return L("未安装 (点击下方在线拉取或本地导入 .tar.xz)");
+        }
+
+        public static long getRuntimeSizeMB(Context ctx) {
+            long bytes = calcDirSizeBytes(getRuntimeDir(ctx))
+                    + calcDirSizeBytes(new File(ctx.getCacheDir(), "mugen_vram_swap"));
+            return bytes > 0 ? Math.max(1L, bytes / (1024L * 1024L)) : 0L;
+        }
+
+        public static void uninstallRuntimeAsync(final Context ctx, final DownloadCallback cb) {
+            final Handler main = new Handler(Looper.getMainLooper());
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    postProgress(main, cb, 25, L("正在清理 MUGEN 运行环境与显存缓存..."));
+                    try {
+                        deleteRecursive(getRuntimeDir(ctx));
+                        deleteRecursive(new File(ctx.getCacheDir(), "mugen_vram_swap"));
+                        File part = new File(ctx.getCacheDir(), getExpectedArchiveName() + ".part");
+                        if (part.exists()) part.delete();
+                        postProgress(main, cb, 100, L("已卸载运行环境"));
+                        postFinish(main, cb, true, L("MUGEN 运行环境已彻底卸载（您的游戏整合包与存档均已保留）"));
+                    } catch (Exception e) {
+                        postFinish(main, cb, false, L("卸载运行环境失败: ") + e.getMessage());
+                    }
+                }
+            }, "MugenRuntimeUninstall").start();
+        }
+
+        private static boolean isSymlink(File f) {
+            try {
+                File canon = (f.getParent() == null) ? f : new File(f.getParentFile().getCanonicalFile(), f.getName());
+                return !canon.getCanonicalFile().equals(canon.getAbsoluteFile());
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        private static long calcDirSizeBytes(File f) {
+            if (f == null || !f.exists() || isSymlink(f)) return 0L;
+            if (f.isFile()) return f.length();
+            long total = 0L;
+            File[] children = f.listFiles();
+            if (children != null) {
+                for (File c : children) total += calcDirSizeBytes(c);
+            }
+            return total;
+        }
+
+        private static void deleteRecursive(File f) {
+            if (f == null || !f.exists()) return;
+            if (!isSymlink(f) && f.isDirectory()) {
+                File[] children = f.listFiles();
+                if (children != null) {
+                    for (File c : children) deleteRecursive(c);
+                }
+            }
+            f.delete();
         }
 
         /**
@@ -1007,6 +1066,12 @@ public final class MugenCoreEngine {
         envBtnRow.addView(btnDownload, half1);
         envBtnRow.addView(btnLocalImport, half2);
         envCard.addView(envBtnRow, ebLp);
+
+        final Button btnUninstall = makeBtn(ctx, L("🗑️ 卸载运行环境"), 0xFF7F1D1D, 0xFFFECACA, density);
+        btnUninstall.setVisibility(RuntimeManager.isRuntimeInstalled(ctx) ? View.VISIBLE : View.GONE);
+        LinearLayout.LayoutParams unLp = new LinearLayout.LayoutParams(-1, -2);
+        unLp.topMargin = (int) (6 * density);
+        envCard.addView(btnUninstall, unLp);
         root.addView(envCard, new LinearLayout.LayoutParams(-1, -2));
 
         // --- 卡片 2：MUGEN 整合包管理与 4GB 补丁工具 ---
@@ -1069,11 +1134,20 @@ public final class MugenCoreEngine {
         };
         refreshList.run();
 
+        final Runnable refreshEnvUi = new Runnable() {
+            @Override
+            public void run() {
+                tvEnvStatus.setText(L("当前状态：") + RuntimeManager.getRuntimeStatusText(ctx));
+                btnUninstall.setVisibility(RuntimeManager.isRuntimeInstalled(ctx) ? View.VISIBLE : View.GONE);
+            }
+        };
+
         // 下载按钮
         btnDownload.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 btnDownload.setEnabled(false);
+                btnUninstall.setEnabled(false);
                 pbDownload.setVisibility(View.VISIBLE);
                 pbDownload.setProgress(0);
                 RuntimeManager.downloadRuntimeAsync(ctx, null, new RuntimeManager.DownloadCallback() {
@@ -1085,8 +1159,9 @@ public final class MugenCoreEngine {
                     @Override
                     public void onFinished(boolean success, String message) {
                         btnDownload.setEnabled(true);
+                        btnUninstall.setEnabled(true);
                         pbDownload.setVisibility(View.GONE);
-                        tvEnvStatus.setText(L("当前状态：") + RuntimeManager.getRuntimeStatusText(ctx));
+                        refreshEnvUi.run();
                         Toast.makeText(ctx, message, Toast.LENGTH_LONG).show();
                     }
                 });
@@ -1108,6 +1183,7 @@ public final class MugenCoreEngine {
                         .setView(et)
                         .setPositiveButton(L("开始导入"), (d, w) -> {
                             File f = new File(et.getText().toString().trim());
+                            btnUninstall.setEnabled(false);
                             pbDownload.setVisibility(View.VISIBLE);
                             pbDownload.setProgress(10);
                             RuntimeManager.importLocalArchiveAsync(ctx, f, new RuntimeManager.DownloadCallback() {
@@ -1118,8 +1194,47 @@ public final class MugenCoreEngine {
                                 }
                                 @Override
                                 public void onFinished(boolean success, String message) {
+                                    btnUninstall.setEnabled(true);
                                     pbDownload.setVisibility(View.GONE);
-                                    tvEnvStatus.setText(L("当前状态：") + RuntimeManager.getRuntimeStatusText(ctx));
+                                    refreshEnvUi.run();
+                                    Toast.makeText(ctx, message, Toast.LENGTH_LONG).show();
+                                }
+                            });
+                        })
+                        .setNegativeButton(L("取消"), null)
+                        .show();
+            }
+        });
+
+        // 卸载运行环境
+        btnUninstall.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                long mb = RuntimeManager.getRuntimeSizeMB(ctx);
+                new AlertDialog.Builder(ctx)
+                        .setTitle(L("🗑️ 卸载 MUGEN 运行环境"))
+                        .setMessage(L("确定要卸载已安装的 MUGEN 运行环境与虚拟显存缓存吗？\n\n• 将释放约 ")
+                                + mb
+                                + L(" MB 内部存储空间。\n• 不会删除您的任何 MUGEN 游戏整合包、人物或存档。\n• 后续随时可重新在线拉取或本地导入。"))
+                        .setPositiveButton(L("确认卸载"), (d, w) -> {
+                            btnDownload.setEnabled(false);
+                            btnLocalImport.setEnabled(false);
+                            btnUninstall.setEnabled(false);
+                            pbDownload.setVisibility(View.VISIBLE);
+                            pbDownload.setProgress(15);
+                            RuntimeManager.uninstallRuntimeAsync(ctx, new RuntimeManager.DownloadCallback() {
+                                @Override
+                                public void onProgress(int percent, String statusText) {
+                                    pbDownload.setProgress(percent);
+                                    tvEnvStatus.setText(statusText);
+                                }
+                                @Override
+                                public void onFinished(boolean success, String message) {
+                                    btnDownload.setEnabled(true);
+                                    btnLocalImport.setEnabled(true);
+                                    btnUninstall.setEnabled(true);
+                                    pbDownload.setVisibility(View.GONE);
+                                    refreshEnvUi.run();
                                     Toast.makeText(ctx, message, Toast.LENGTH_LONG).show();
                                 }
                             });
