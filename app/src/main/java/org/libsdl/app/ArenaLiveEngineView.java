@@ -2,6 +2,8 @@ package org.libsdl.app;
 
 import android.app.AlertDialog;
 import android.app.Dialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -15,6 +17,7 @@ import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.media.AudioAttributes;
 import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Build;
@@ -25,6 +28,7 @@ import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.speech.tts.TextToSpeech;
+import android.speech.tts.Voice;
 import android.text.InputType;
 import android.util.Base64;
 import android.util.Log;
@@ -69,6 +73,8 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
@@ -101,10 +107,15 @@ public class ArenaLiveEngineView extends View {
     private static final String KEY_CONFIG = "arena_cfg_json";
     private static final String KEY_CLOUD_DICT = "arena_cloud_dict_json";
     private static final String KEY_USER_DICT = "arena_user_dict_json";
+    private static final String KEY_EDITED_DICT = "arena_edited_dict_json";
     private static final String KEY_PROBE_OVERRIDE = "arena_probe_lua_override";
     private static final String KEY_ATTRACT_STATS = "arena_attract_stats_json";
     private static final String PROBE_FILE_REL = "external/mods/ikemen_droid_live.lua";
-    private static final String PROBE_VERSION_MARKER = "-- arena_probe_v3";
+    private static final String PROBE_VERSION_MARKER = "-- arena_probe_v4";
+    private static final String[] EVENT_KEYS = {
+            "start", "combo", "big_dmg", "low_hp", "full_power",
+            "super", "ko_fast", "comeback", "perfect", "double_ko", "idle"
+    };
     private static final String TELEMETRY_FILE_REL = "save/arena_live.json";
     private static final String CMD_FILE_REL = "save/arena_cmd.txt";
 
@@ -179,6 +190,11 @@ public class ArenaLiveEngineView extends View {
     private long lastHitAt = 0L;
     private long roundStartAt = 0L;
     private boolean matchFinishedHandled = false;
+    private boolean matchStreakRecorded = false;
+    private String lastRoundWinner = "";
+    private String lastRoundLoser = "";
+    private boolean lastRoundDraw = false;
+    private long lastRoundDurSec = 1L;
     private boolean p1LowTriggered = false, p2LowTriggered = false;
     private boolean p1FullPowTriggered = false, p2FullPowTriggered = false;
     private boolean p1WasLowInRound = false, p2WasLowInRound = false;
@@ -227,6 +243,7 @@ public class ArenaLiveEngineView extends View {
     private String winStreakChar = "";
     private String lastMatchReport = L("等待首场对决...");
     private float tickerOffset = 0f;
+    private float lastTickerWidth = 0f;
     private int cachedBatteryPct = 100;
     private String cachedClockStr = "00:00";
     private long lastStatusCacheAt = 0L;
@@ -565,9 +582,13 @@ public class ArenaLiveEngineView extends View {
         }
 
         // 4. 观战电视滚动条位移 + 电量/时钟缓存刷新（每 15 秒更新一次，零每帧 Binder IPC）
-        if (cfg.attractEnabled && cfg.attractShowTicker) {
+        if ((cfg.attractEnabled && cfg.attractShowTicker) || (isEditMode && selectedEditTarget == EDIT_TICKER)) {
             tickerOffset += 70f * dtSec;
-            if (tickerOffset > 2800f) tickerOffset = 0f;
+            if (lastTickerWidth > 1f) {
+                tickerOffset %= lastTickerWidth;
+            } else if (tickerOffset > 100000f) {
+                tickerOffset = 0f;
+            }
             if (now - lastStatusCacheAt >= 15000L || lastStatusCacheAt == 0L) {
                 lastStatusCacheAt = now;
                 cachedBatteryPct = getBatteryPercent();
@@ -1037,10 +1058,16 @@ public class ArenaLiveEngineView extends View {
         pText.setTextSize(Math.max(16f, box.height() * 0.52f));
         pText.setColor(Color.parseColor("#E2F8FF"));
         float tw = Math.max(1f, pText.measureText(msg));
-        float x = box.left - (tickerOffset % tw);
+        lastTickerWidth = tw;
+        float offset = tickerOffset % tw;
+        if (offset < 0f) offset += tw;
+        float curX = box.left - offset;
         float y = box.centerY() + pText.getTextSize() * 0.35f;
-        canvas.drawText(msg, x, y, pText);
-        canvas.drawText(msg, x + tw, y, pText);
+        int guard = 0;
+        while (curX < box.right + 4f && guard++ < 16) {
+            canvas.drawText(msg, curX, y, pText);
+            curX += tw;
+        }
         canvas.restore();
     }
 
@@ -1220,29 +1247,53 @@ public class ArenaLiveEngineView extends View {
         bar.bringToFront();
     }
 
+    private String getEditTargetLabel(int target) {
+        switch (target) {
+            case EDIT_DANMAKU: return L("弹幕区");
+            case EDIT_HEADER: return L("标题栏");
+            case EDIT_WINBAR: return L("血量条");
+            case EDIT_TICKER: return L("新闻条");
+            default: return L("氛围灯");
+        }
+    }
+
     private void applySnapMode(int mode) {
         int w = getWidth(), h = getHeight();
         if (w <= 0 || h <= 0) return;
         ArenaConfig.LayoutBucket bucket = cfg.getActiveBucket(gameLogicW, gameLogicH);
-        if (mode == 0) {
-            bucket.ambilightRect.set(0f, 0f, 1f, 1f);
-            cfg.ambilightAlignMode = 0;
-            Toast.makeText(ctx, L("已吸附到手机物理全屏边缘"), Toast.LENGTH_SHORT).show();
-        } else {
+        RectF target = getNormRectForTarget(bucket, selectedEditTarget);
+
+        float snapL = 0f, snapT = 0f, snapR = 1f, snapB = 1f;
+        if (mode != 0) {
             float gameAspect = (gameLogicW > 0 && gameLogicH > 0) ? (float) gameLogicW / gameLogicH : (4f / 3f);
             float screenAspect = (float) w / h;
             if (screenAspect > gameAspect) {
                 float fracW = gameAspect / screenAspect;
                 float margin = (1f - fracW) / 2f;
-                bucket.ambilightRect.set(margin, 0f, 1f - margin, 1f);
+                snapL = margin;
+                snapR = 1f - margin;
             } else {
                 float fracH = screenAspect / gameAspect;
                 float margin = (1f - fracH) / 2f;
-                bucket.ambilightRect.set(0f, margin, 1f, 1f - margin);
+                snapT = margin;
+                snapB = 1f - margin;
             }
-            cfg.ambilightAlignMode = 1;
-            Toast.makeText(ctx, L("已精准吸附到主程序画面边缘"), Toast.LENGTH_SHORT).show();
         }
+
+        if (selectedEditTarget == EDIT_AMBILIGHT) {
+            target.set(snapL, snapT, snapR, snapB);
+            cfg.ambilightAlignMode = mode;
+        } else {
+            // 对弹幕区/标题栏/血量条/新闻条：水平宽度精准吸附目标边缘，垂直高度保持不变并限制在画面内
+            float curH = Math.max(0.03f, Math.min(snapB - snapT, target.height()));
+            float newT = Math.max(snapT, Math.min(snapB - curH, target.top));
+            target.set(snapL, newT, snapR, newT + curH);
+        }
+
+        String targetName = getEditTargetLabel(selectedEditTarget);
+        Toast.makeText(ctx,
+                targetName + (mode == 0 ? L("：已吸附到手机物理全屏边缘") : L("：已精准吸附到游戏画面边缘")),
+                Toast.LENGTH_SHORT).show();
         cfg.save(prefs);
         invalidate();
     }
@@ -1386,6 +1437,9 @@ public class ArenaLiveEngineView extends View {
         boolean justStartedRound = (prevRoundState != 2 && roundState == 2);
 
         // 开局重置
+        if (rosterOrMaxChanged || (justStartedRound && roundNo <= 1) || (matchOver == 0 && roundState == 2 && matchStreakRecorded)) {
+            matchStreakRecorded = false;
+        }
         if (justStartedRound) {
             roundStartAt = now;
             matchFinishedHandled = false;
@@ -1426,11 +1480,13 @@ public class ArenaLiveEngineView extends View {
                     }
                 }
 
-                // 4D 震动
-                boolean hitAffectsP1 = dmg1 > 0;
-                if (cfg.vib4dEnabled && cfg.vibHit && (!cfg.vibOnlyP1 || hitAffectsP1) && !(cfg.vibMuteInAttract && cfg.attractEnabled)) {
-                    int maxHp = hitAffectsP1 ? p1LifeMax : p2LifeMax;
-                    float pct = (float) dmg / Math.max(1, maxHp);
+                // 4D 震动（P1 / P2 受击独立开关：都开则双侧触发，单开则仅该侧触发，都关则不震）
+                boolean p1Hit = dmg1 > 0 && cfg.vibP1Hit;
+                boolean p2Hit = dmg2 > 0 && cfg.vibP2Hit;
+                if (cfg.vib4dEnabled && cfg.vibHit && (p1Hit || p2Hit) && !(cfg.vibMuteInAttract && cfg.attractEnabled)) {
+                    int effDmg = (p1Hit && p2Hit) ? Math.max(dmg1, dmg2) : (p1Hit ? dmg1 : dmg2);
+                    int maxHp = p1Hit ? p1LifeMax : p2LifeMax;
+                    float pct = (float) effDmg / Math.max(1, maxHp);
                     feedback.vibrateHit(pct);
                 }
 
@@ -1483,10 +1539,23 @@ public class ArenaLiveEngineView extends View {
             String loser = (p1Alive > 0) ? p2Name : p1Name;
             long durSec = roundStartAt > 0 ? Math.max(1L, (now - roundStartAt) / 1000L) : 1L;
 
-            if (matchOver != 0) {
+            lastRoundWinner = winner;
+            lastRoundLoser = loser;
+            lastRoundDraw = isDraw;
+            lastRoundDurSec = durSec;
+
+            // 每回合 KO 立即刷新底部战报，避免第 1 局或 matchOver 延迟帧导致新闻条停留在初始文案
+            lastMatchReport = isDraw
+                    ? (p1Name + " VS " + p2Name + " " + L("平局") + " (" + durSec + "s)")
+                    : (winner + " " + L("击败") + " " + loser + " (R" + Math.max(1, roundNo) + " · " + durSec + "s)");
+            saveAttractStats();
+
+            if (matchOver != 0 && !matchStreakRecorded) {
+                matchStreakRecorded = true;
                 if (!isDraw && winner.equals(winStreakChar)) winStreakCount++;
                 else if (!isDraw) { winStreakChar = winner; winStreakCount = 1; }
-                lastMatchReport = isDraw ? (p1Name + " VS " + p2Name + " " + L("平局") + " (" + durSec + "s)")
+                lastMatchReport = isDraw
+                        ? (p1Name + " VS " + p2Name + " " + L("平局") + " (" + durSec + "s)")
                         : (winner + " " + L("击败") + " " + loser + " (" + durSec + "s)");
                 saveAttractStats();
             }
@@ -1506,6 +1575,21 @@ public class ArenaLiveEngineView extends View {
             if (cfg.liveShowMvp) {
                 pinnedMvpText = L("本局胜者: ") + winner + "  |  " + L("用时 ") + durSec + "s";
                 pinnedMvpUntil = now + 5000L;
+            }
+        }
+
+        // 兜底：若 matchOver 在 KO 后延迟数帧才变为 1，同样补记连胜王与终局战报
+        if (matchOver != 0 && !matchStreakRecorded) {
+            matchStreakRecorded = true;
+            boolean isDraw = (p1Alive <= 0 && p2Alive <= 0) || lastRoundDraw;
+            String winner = (p1Alive > 0 && p2Alive <= 0) ? p1Name
+                    : ((p2Alive > 0 && p1Alive <= 0) ? p2Name : lastRoundWinner);
+            String loser = winner.equals(p1Name) ? p2Name : (winner.equals(p2Name) ? p1Name : lastRoundLoser);
+            if (!isDraw && winner != null && !winner.isEmpty()) {
+                if (winner.equals(winStreakChar)) winStreakCount++;
+                else { winStreakChar = winner; winStreakCount = 1; }
+                lastMatchReport = winner + " " + L("击败") + " " + loser + " (" + lastRoundDurSec + "s)";
+                saveAttractStats();
             }
         }
     }
@@ -1622,7 +1706,7 @@ public class ArenaLiveEngineView extends View {
             Toast.makeText(ctx, L("未检测到游戏目录，无法启动轮播"), Toast.LENGTH_SHORT).show();
             return;
         }
-        ensureProbeIfNeeded(gamePath);
+        boolean probeUpdated = ensureProbeIfNeeded(gamePath);
         try {
             File cmdFile = new File(gamePath, CMD_FILE_REL);
             File parent = cmdFile.getParentFile();
@@ -1630,22 +1714,28 @@ public class ArenaLiveEngineView extends View {
             try (FileOutputStream fos = new FileOutputStream(cmdFile, false)) {
                 fos.write("start_randomtest".getBytes(StandardCharsets.UTF_8));
             }
-            Toast.makeText(ctx, L("📺 已下发零重启无限轮战指令！在主菜单将自动开打，按 ESC 可随时退回"), Toast.LENGTH_LONG).show();
+            if (probeUpdated) {
+                Toast.makeText(ctx, L("📺 已升级轮播探针 v4 并写入指令！首次升级请重进游戏一次，此后永久零重启自动开打"), Toast.LENGTH_LONG).show();
+            } else if (isInActiveFight(SystemClock.uptimeMillis())) {
+                Toast.makeText(ctx, L("📺 已下发无限轮战指令！按 ESC 返回主菜单后 0.5 秒内自动开打"), Toast.LENGTH_LONG).show();
+            } else {
+                Toast.makeText(ctx, L("📺 已触发零重启无限观战轮播，即将自动开打！按 ESC 可随时退回"), Toast.LENGTH_LONG).show();
+            }
         } catch (Exception e) {
             Toast.makeText(ctx, L("下发轮战指令失败: ") + e.getMessage(), Toast.LENGTH_SHORT).show();
         }
     }
 
     // =========================================================================
-    // 极简装甲 Lua 探针 v3 自动注入与防呆自愈
+    // 极简装甲 Lua 探针 v4 自动注入与防呆自愈
     // =========================================================================
 
     private void ensureProbeIfNeeded() {
         ensureProbeIfNeeded(SDLActivity.getCurrentGamePath());
     }
 
-    private void ensureProbeIfNeeded(String gamePath) {
-        if (!cfg.hasAnyProbeEnabled() || gamePath == null || gamePath.isEmpty()) return;
+    private boolean ensureProbeIfNeeded(String gamePath) {
+        if (!cfg.hasAnyProbeEnabled() || gamePath == null || gamePath.isEmpty()) return false;
         try {
             File modsDir = new File(gamePath, "external/mods");
             if (!modsDir.exists()) modsDir.mkdirs();
@@ -1665,10 +1755,12 @@ public class ArenaLiveEngineView extends View {
                 try (FileOutputStream fos = new FileOutputStream(luaFile, false)) {
                     fos.write(script.getBytes(StandardCharsets.UTF_8));
                 }
+                return true;
             }
         } catch (Exception e) {
             Log.w(TAG, "ensureProbe failed: " + e.getMessage());
         }
+        return false;
     }
 
     private static String buildDefaultProbeLua() {
@@ -1755,18 +1847,38 @@ public class ArenaLiveEngineView extends View {
             + "end\n"
             + "local function _menuTick()\n"
             + "  _mt = _mt + 1\n"
-            + "  if _mt % 15 ~= 0 then return end\n"
+            + "  if _mt ~= 1 and _mt % 15 ~= 0 then return end\n"
             + "  _t = _t + 1\n"
             + "  _writeJson(string.format('{\"t\":%d,\"in_menu\":1,\"rs\":0,\"mo\":0,\"p\":[]}', _t))\n"
-            + "  local cf = io.open('save/arena_cmd.txt', 'r')\n"
-            + "  if cf then\n"
-            + "    local cmd = cf:read('*a') or ''\n"
-            + "    cf:close()\n"
-            + "    os.remove('save/arena_cmd.txt')\n"
-            + "    if cmd:find('start_randomtest') and main and type(main.f_randomtest) == 'function' then\n"
-            + "      if type(setGameMode) == 'function' then pcall(setGameMode, 'randomtest') end\n"
-            + "      pcall(main.f_randomtest)\n"
+            + "  if main and main.menu and main.menu.f == nil then\n"
+            + "    local cf = io.open('save/arena_cmd.txt', 'r')\n"
+            + "    if cf then\n"
+            + "      local cmd = cf:read('*a') or ''\n"
+            + "      cf:close()\n"
+            + "      os.remove('save/arena_cmd.txt')\n"
+            + "      if cmd:find('start_randomtest') then\n"
+            + "        pcall(function()\n"
+            + "          if type(main.f_default) == 'function' then main.f_default() end\n"
+            + "          if main.t_itemname and type(main.t_itemname.randomtest) == 'function' then\n"
+            + "            main.menu.f = main.t_itemname.randomtest()\n"
+            + "          elseif type(main.f_randomtest) == 'function' then\n"
+            + "            if type(setGameMode) == 'function' then setGameMode('randomtest') end\n"
+            + "            main.menu.f = main.f_randomtest\n"
+            + "          end\n"
+            + "          if main.menu.f ~= nil and motif and main.group and motif[main.group] and motif[main.group].fadeout and type(fadeOutInit) == 'function' then\n"
+            + "            fadeOutInit(motif[main.group].fadeout.FadeData)\n"
+            + "          end\n"
+            + "        end)\n"
+            + "      end\n"
             + "    end\n"
+            + "  end\n"
+            + "end\n"
+            + "if main and type(main.f_menuCommonDraw) == 'function' and not main._arenaMenuDrawWrapped then\n"
+            + "  main._arenaMenuDrawWrapped = true\n"
+            + "  local _origMenuDraw = main.f_menuCommonDraw\n"
+            + "  main.f_menuCommonDraw = function(...)\n"
+            + "    pcall(_menuTick)\n"
+            + "    return _origMenuDraw(...)\n"
             + "  end\n"
             + "end\n"
             + "if hook and type(hook.add) == 'function' then\n"
@@ -1775,6 +1887,7 @@ public class ArenaLiveEngineView extends View {
             + "    if _t % 6 == 0 then pcall(_dumpFight) end\n"
             + "  end)\n"
             + "  hook.add('main.menu.loop', 'ikemen_droid_live_menu', function()\n"
+            + "    _mt = 0\n"
             + "    pcall(_menuTick)\n"
             + "  end)\n"
             + "end\n";
@@ -1868,16 +1981,23 @@ public class ArenaLiveEngineView extends View {
         addNumberInput(body, L("灯带不透明度 (10~100)"), cfg.ambilightAlpha, val -> cfg.ambilightAlpha = Math.max(10, Math.min(100, val)));
         addNumberInput(body, L("丝血心跳触发血线 (%)"), cfg.lowHpThresholdPercent, val -> cfg.lowHpThresholdPercent = Math.max(5, Math.min(50, val)));
 
-        // 模块 2：4D 触觉震动
+        // 模块 2：4D 触觉震动（P1 / P2 受击独立开关）
         body.addView(makeSectionLabel(L("2. 📳 4D 触觉震动反馈")));
         addSwitch(body, L("开启 4D 触觉震动"), cfg.vib4dEnabled, b -> cfg.vib4dEnabled = b);
-        addSwitch(body, L("仅 P1 受击触发"), cfg.vibOnlyP1, b -> cfg.vibOnlyP1 = b);
+        addSwitch(body, L("P1 受击震动（开启后 P1 掉血触发震动）"), cfg.vibP1Hit, b -> cfg.vibP1Hit = b);
+        addSwitch(body, L("P2 受击震动（开启后 P2 掉血触发震动）"), cfg.vibP2Hit, b -> cfg.vibP2Hit = b);
         addSwitch(body, L("观战电视时自动静音震动"), cfg.vibMuteInAttract, b -> cfg.vibMuteInAttract = b);
         addSwitch(body, L("命中/受击分级震动"), cfg.vibHit, b -> cfg.vibHit = b);
         addSwitch(body, L("超杀蓄力渐强震"), cfg.vibSuper, b -> cfg.vibSuper = b);
         addSwitch(body, L("KO 终结长震"), cfg.vibKo, b -> cfg.vibKo = b);
         addNumberInput(body, L("震动强度 (0轻柔 / 1标准 / 2街机重拳)"), cfg.vibStrength, val -> cfg.vibStrength = Math.max(0, Math.min(2, val)));
         addNumberInput(body, L("防手麻最小间隔 (ms)"), cfg.vibMinIntervalMs, val -> cfg.vibMinIntervalMs = Math.max(30, val));
+        Button vibTestBtn = makeMiniBtn(L("📳 测试 4D 震动反馈"), "#4527A0");
+        vibTestBtn.setOnClickListener(v -> {
+            boolean ok = feedback.vibrateTest();
+            Toast.makeText(ctx, ok ? L("已发送 4D 测试震动（请确保手机未关闭系统触感反馈）") : L("当前设备不支持震动马达"), Toast.LENGTH_SHORT).show();
+        });
+        body.addView(vibTestBtn, makeMatchWrapMargins(0, 4, 0, 4));
 
         // 模块 3：实时弹幕 & 真实战局壳层（仅战斗内显示）
         body.addView(makeSectionLabel(L("3. 💬 防重叠实时弹幕 & 战局信息栏（仅战斗内显示）")));
@@ -1895,13 +2015,23 @@ public class ArenaLiveEngineView extends View {
         addSwitch(body, L("显示高光喝彩飘条（本地氛围装饰）"), cfg.liveShowGift, b -> cfg.liveShowGift = b);
         addSwitch(body, L("显示本局胜者金色置顶条"), cfg.liveShowMvp, b -> cfg.liveShowMvp = b);
 
-        // 模块 4：本地 TTS 解说
+        // 模块 4：本地 TTS 解说（支持自由切换系统音色与引擎）
         body.addView(makeSectionLabel(L("4. 🔊 本地 Android TTS 实时解说")));
         addSwitch(body, L("开启本地 TTS 语音解说"), cfg.ttsEnabled, b -> cfg.ttsEnabled = b);
         addSwitch(body, L("高光事件抢占打断普通播报 (防排队)"), cfg.ttsPreemptHigh, b -> cfg.ttsPreemptHigh = b);
         addNumberInput(body, L("解说冷却 CD (ms)"), cfg.ttsCooldownMs, val -> cfg.ttsCooldownMs = Math.max(1000, val));
         addNumberInput(body, L("语速百分比 (80~180)"), Math.round(cfg.ttsRate * 100), val -> cfg.ttsRate = Math.max(0.8f, Math.min(1.8f, val / 100f)));
+        addNumberInput(body, L("音调百分比 (50~200)"), Math.round(cfg.ttsPitch * 100), val -> cfg.ttsPitch = Math.max(0.5f, Math.min(2.0f, val / 100f)));
         addNumberInput(body, L("播报密度 (0高光节点 / 1全程高频)"), cfg.ttsDensity, val -> cfg.ttsDensity = Math.max(0, Math.min(1, val)));
+
+        HorizontalScrollView ttsBtnScroll = new HorizontalScrollView(ctx);
+        ttsBtnScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout ttsBtnRow = new LinearLayout(ctx);
+        ttsBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button ttsVoiceBtn = makeMiniBtn(L("🎙️ 切换声音/音色"), "#0277BD");
+        ttsVoiceBtn.setOnClickListener(v -> showTtsVoicePickerDialog());
+        Button ttsEngineBtn = makeMiniBtn(L("⚙️ 切换 TTS 引擎"), "#455A64");
+        ttsEngineBtn.setOnClickListener(v -> showTtsEnginePickerDialog());
         Button ttsTestBtn = makeMiniBtn(L("🔊 试听本地 TTS"), "#00695C");
         ttsTestBtn.setOnClickListener(v -> {
             feedback.speak(L("欢迎来到赛场直播间，双方选手已就绪！"), true);
@@ -1909,20 +2039,38 @@ public class ArenaLiveEngineView extends View {
                 Toast.makeText(ctx, L("提示：请勾选上方「开启本地 TTS 语音解说」并保存，实战才会自动播报"), Toast.LENGTH_LONG).show();
             }
         });
-        body.addView(ttsTestBtn, makeMatchWrapMargins(0, 4, 0, 4));
+        ttsBtnRow.addView(ttsVoiceBtn);
+        ttsBtnRow.addView(ttsEngineBtn);
+        ttsBtnRow.addView(ttsTestBtn);
+        ttsBtnScroll.addView(ttsBtnRow);
+        body.addView(ttsBtnScroll, makeMatchWrapMargins(0, 4, 0, 4));
 
-        // 模块 5：本地 & 云端词库管理 + 安全投稿
-        body.addView(makeSectionLabel(L("5. 📚 400+ 本地词库 & 云端同步（防重复 + DFA 过滤）")));
+        // 模块 5：本地 & 云端词库管理（全量编辑 + 严格只增不减云端对比上传）
+        body.addView(makeSectionLabel(L("5. 📚 本地词库全量编辑 & 云端只增不减同步（DFA 过滤）")));
+        HorizontalScrollView dictScroll = new HorizontalScrollView(ctx);
+        dictScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout dictRow = new LinearLayout(ctx);
         dictRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button editAllBtn = makeMiniBtn(L("✏️ 编辑全部文案"), "#00838F");
+        editAllBtn.setOnClickListener(v -> showFullDictEditorDialog());
+        Button uploadDiffBtn = makeMiniBtn(L("⬆️ 对比云端上传新增"), "#E65100");
+        uploadDiffBtn.setOnClickListener(v -> runAdditiveCloudUploadDiff());
         Button syncBtn = makeMiniBtn(L("☁️ 同步云端词库"), "#1976D2");
         syncBtn.setOnClickListener(v -> syncCloudDict());
-        Button addWordBtn = makeMiniBtn(L("➕ 新增/投稿词条"), "#E65100");
+        Button addWordBtn = makeMiniBtn(L("➕ 快速新增词条"), "#6A1B9A");
         addWordBtn.setOnClickListener(v -> showContributeDictDialog());
-        Button clearWordBtn = makeMiniBtn(L("🧹 清空自定义"), "#455A64");
-        clearWordBtn.setOnClickListener(v -> { dictMgr.clearUserDict(); Toast.makeText(ctx, L("已清空自定义词库"), Toast.LENGTH_SHORT).show(); });
-        dictRow.addView(syncBtn); dictRow.addView(addWordBtn); dictRow.addView(clearWordBtn);
-        body.addView(dictRow);
+        Button clearWordBtn = makeMiniBtn(L("🔄 恢复默认文案"), "#455A64");
+        clearWordBtn.setOnClickListener(v -> {
+            dictMgr.resetAllLocalEdits();
+            Toast.makeText(ctx, L("已恢复默认内置文案库"), Toast.LENGTH_SHORT).show();
+        });
+        dictRow.addView(editAllBtn);
+        dictRow.addView(uploadDiffBtn);
+        dictRow.addView(syncBtn);
+        dictRow.addView(addWordBtn);
+        dictRow.addView(clearWordBtn);
+        dictScroll.addView(dictRow);
+        body.addView(dictScroll);
 
         // 模块 6：零重启无限观战电视
         body.addView(makeSectionLabel(L("6. 📺 观战电视 (零重启无限完整局轮播 · 永不锁按键)")));
@@ -2011,6 +2159,279 @@ public class ArenaLiveEngineView extends View {
         }, "ArenaDictSync").start();
     }
 
+    private static String getEventDisplayName(String key) {
+        switch (key) {
+            case "start": return L("开局登场 (start)");
+            case "combo": return L("连击爆发 (combo)");
+            case "big_dmg": return L("高额重击 (big_dmg)");
+            case "low_hp": return L("丝血危险 (low_hp)");
+            case "full_power": return L("满气爆气 (full_power)");
+            case "super": return L("超杀演出 (super)");
+            case "ko_fast": return L("速杀 / KO 终结 (ko_fast)");
+            case "comeback": return L("丝血翻盘 (comeback)");
+            case "perfect": return L("满血完胜 (perfect)");
+            case "double_ko": return L("同归于尽 (double_ko)");
+            case "idle": return L("冷场闲聊 (idle)");
+            default: return key;
+        }
+    }
+
+    private static String[] getEventDisplayNames() {
+        String[] arr = new String[EVENT_KEYS.length];
+        for (int i = 0; i < EVENT_KEYS.length; i++) {
+            arr[i] = getEventDisplayName(EVENT_KEYS[i]);
+        }
+        return arr;
+    }
+
+    private void showTtsVoicePickerDialog() {
+        feedback.warmupTts();
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
+            Toast.makeText(ctx, L("当前安卓版本不支持切换系统音色"), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final List<Voice> voices = feedback.getAvailableVoices();
+        if (voices.isEmpty()) {
+            Toast.makeText(ctx, L("正在初始化系统 TTS 声音列表，请 1 秒后再试"), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String[] labels = new String[voices.size() + 1];
+        labels[0] = L("🌐 自动跟随当前语言包") + (cfg.ttsVoiceName == null || cfg.ttsVoiceName.isEmpty() ? L(" [当前]") : "");
+        int checked = 0;
+        for (int i = 0; i < voices.size(); i++) {
+            Voice v = voices.get(i);
+            String loc = v.getLocale() != null ? v.getLocale().toLanguageTag() : "?";
+            String netTag = v.isNetworkConnectionRequired() ? L("在线") : L("离线");
+            labels[i + 1] = loc + " · " + v.getName() + " (" + netTag + ")";
+            if (v.getName().equals(cfg.ttsVoiceName)) checked = i + 1;
+        }
+        new AlertDialog.Builder(ctx, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(L("🎙️ 选择本地 TTS 播报声音"))
+            .setSingleChoiceItems(labels, checked, (d, which) -> {
+                if (which == 0) {
+                    cfg.ttsVoiceName = "";
+                } else {
+                    cfg.ttsVoiceName = voices.get(which - 1).getName();
+                }
+                cfg.save(prefs);
+                feedback.applyCurrentVoiceSettings();
+                feedback.speak(L("已切换播报声音，欢迎来到赛场直播间！"), true);
+                d.dismiss();
+            })
+            .setNegativeButton(L("关闭"), null)
+            .show();
+    }
+
+    private void showTtsEnginePickerDialog() {
+        feedback.warmupTts();
+        final List<TextToSpeech.EngineInfo> engines = feedback.getAvailableEngines();
+        if (engines.isEmpty()) {
+            Toast.makeText(ctx, L("未检测到可用的系统 TTS 引擎"), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String[] labels = new String[engines.size() + 1];
+        labels[0] = L("⚙️ 系统默认 TTS 引擎");
+        int checked = 0;
+        for (int i = 0; i < engines.size(); i++) {
+            TextToSpeech.EngineInfo e = engines.get(i);
+            labels[i + 1] = (e.label != null && !e.label.isEmpty() ? e.label : e.name) + " (" + e.name + ")";
+            if (e.name != null && e.name.equals(cfg.ttsEnginePkg)) checked = i + 1;
+        }
+        new AlertDialog.Builder(ctx, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(L("⚙️ 选择系统 TTS 引擎"))
+            .setSingleChoiceItems(labels, checked, (d, which) -> {
+                cfg.ttsEnginePkg = (which == 0) ? "" : engines.get(which - 1).name;
+                cfg.ttsVoiceName = "";
+                cfg.save(prefs);
+                feedback.reinitTtsForEngineChange();
+                Toast.makeText(ctx, L("已切换 TTS 引擎，正在重新加载音色列表..."), Toast.LENGTH_SHORT).show();
+                d.dismiss();
+            })
+            .setNegativeButton(L("关闭"), null)
+            .show();
+    }
+
+    private void showFullDictEditorDialog() {
+        LinearLayout lay = new LinearLayout(ctx);
+        lay.setOrientation(LinearLayout.VERTICAL);
+        int p = (int) dpToPx(12f);
+        lay.setPadding(p, p, p, p);
+
+        TextView tip = new TextView(ctx);
+        tip.setText(L("每行一条文案，支持占位符 {p1} {p2} {combo} {dmg} {extra}。可自由增删改，上传云端时自动只增不减。"));
+        tip.setTextColor(Color.parseColor("#B0BEC5"));
+        tip.setTextSize(11.5f);
+        lay.addView(tip);
+
+        final Spinner evtSpinner = new Spinner(ctx);
+        evtSpinner.setAdapter(new ArrayAdapter<>(ctx, android.R.layout.simple_spinner_dropdown_item, getEventDisplayNames()));
+        lay.addView(evtSpinner, makeMatchWrapMargins(0, 6, 0, 6));
+
+        final TextView countTv = new TextView(ctx);
+        countTv.setTextColor(Color.parseColor("#7DF9FF"));
+        countTv.setTextSize(11.5f);
+        lay.addView(countTv);
+
+        final EditText editor = new EditText(ctx);
+        editor.setMinLines(8);
+        editor.setMaxLines(14);
+        editor.setGravity(Gravity.TOP | Gravity.START);
+        editor.setTextSize(12.5f);
+        editor.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        styleDarkInput(editor);
+        lay.addView(editor, makeMatchWrapMargins(0, 6, 0, 6));
+
+        final int[] currentIdx = {0};
+        final Runnable loadSelectedCategory = () -> {
+            String evt = EVENT_KEYS[currentIdx[0]];
+            List<String> lines = dictMgr.getEffectiveLines(evt);
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < lines.size(); i++) {
+                if (i > 0) sb.append("\n");
+                sb.append(lines.get(i));
+            }
+            editor.setText(sb.toString());
+            countTv.setText(L("当前分类共有文案：") + lines.size() + L(" 条（语言：") + detectActiveLangCode() + "）");
+        };
+        loadSelectedCategory.run();
+
+        evtSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(android.widget.AdapterView<?> parent, View view, int pos, long id) {
+                currentIdx[0] = pos;
+                loadSelectedCategory.run();
+            }
+            @Override
+            public void onNothingSelected(android.widget.AdapterView<?> parent) {}
+        });
+
+        AlertDialog dlg = new AlertDialog.Builder(ctx, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(L("✏️ 编辑全部本地文案"))
+            .setView(lay)
+            .setPositiveButton(L("💾 保存本分类"), null)
+            .setNeutralButton(L("🔄 恢复本分类默认"), null)
+            .setNegativeButton(L("关闭"), null)
+            .create();
+
+        dlg.setOnShowListener(di -> {
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                String evt = EVENT_KEYS[currentIdx[0]];
+                String[] rawLines = editor.getText().toString().split("\\r?\\n");
+                List<String> clean = new ArrayList<>();
+                Set<String> seen = new HashSet<>();
+                int blocked = 0;
+                for (String rl : rawLines) {
+                    String s = rl.trim();
+                    if (s.isEmpty() || !seen.add(s)) continue;
+                    if (dictMgr.checkSensitive(s) != null) {
+                        blocked++;
+                        continue;
+                    }
+                    clean.add(s);
+                }
+                dictMgr.saveEditedCategory(evt, clean);
+                countTv.setText(L("当前分类共有文案：") + clean.size() + L(" 条（语言：") + detectActiveLangCode() + "）");
+                String msg = L("✅ 已保存本分类文案（共 ") + clean.size() + L(" 条）");
+                if (blocked > 0) msg += L("，已自动拦截违规词条 ") + blocked + L(" 条");
+                Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show();
+            });
+            dlg.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+                String evt = EVENT_KEYS[currentIdx[0]];
+                dictMgr.resetEditedCategory(evt);
+                loadSelectedCategory.run();
+                Toast.makeText(ctx, L("已恢复当前分类默认文案"), Toast.LENGTH_SHORT).show();
+            });
+        });
+        dlg.show();
+    }
+
+    private void runAdditiveCloudUploadDiff() {
+        Toast.makeText(ctx, L("正在拉取云端词库并执行只增不减自动对比..."), Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            final DictManager.CloudDiffResult diff =
+                    dictMgr.computeAdditiveCloudDiff(DEFAULT_DICT_RAW_URL, DEFAULT_DICT_MIRROR_URL);
+            mainHandler.post(() -> showAdditiveCloudDiffDialog(diff));
+        }, "ArenaCloudDiff").start();
+    }
+
+    private void showAdditiveCloudDiffDialog(final DictManager.CloudDiffResult diff) {
+        StringBuilder summary = new StringBuilder();
+        if (!diff.cloudFetched) {
+            summary.append(L("⚠️ 云端词库暂不可达（或尚未初始化），已按空云端基线对比。\n\n"));
+        }
+        summary.append(L("对比语言：")).append(diff.langCode).append("\n");
+        summary.append(L("• 新增可上传词条：")).append(diff.newAddedCount).append(L(" 条")).append("\n");
+        summary.append(L("• 云端已存在（自动无视）：")).append(diff.ignoredDuplicates).append(L(" 条")).append("\n");
+        summary.append(L("• 云端独有（完整保留不删减）：")).append(diff.preservedCloudOnlyCount).append(L(" 条")).append("\n");
+        if (diff.blockedSensitive > 0) {
+            summary.append(L("• 敏感/广告词拦截：")).append(diff.blockedSensitive).append(L(" 条")).append("\n");
+        }
+        if (diff.newAddedCount == 0) {
+            summary.append("\n").append(L("本地词条云端均已收录，无需重复上传。"));
+        } else {
+            summary.append("\n").append(L("待新增内容预览：\n"));
+            int shown = 0;
+            for (Map.Entry<String, List<String>> e : diff.additions.entrySet()) {
+                for (String s : e.getValue()) {
+                    if (shown < 20) {
+                        summary.append("[").append(getEventDisplayName(e.getKey())).append("] ").append(s).append("\n");
+                    }
+                    shown++;
+                }
+            }
+            if (shown > 20) {
+                summary.append(L("... 其余 ")).append(shown - 20).append(L(" 条已包含在提交数据中"));
+            }
+        }
+
+        ScrollView sv = new ScrollView(ctx);
+        TextView tv = new TextView(ctx);
+        int p = (int) dpToPx(14f);
+        tv.setPadding(p, p, p, p);
+        tv.setText(summary.toString());
+        tv.setTextColor(Color.WHITE);
+        tv.setTextSize(12.5f);
+        sv.addView(tv);
+
+        AlertDialog.Builder b = new AlertDialog.Builder(ctx, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(L("☁️ 云端只增不减自动对比结果"))
+            .setView(sv)
+            .setNegativeButton(L("关闭"), null);
+
+        if (diff.newAddedCount > 0) {
+            b.setPositiveButton(L("🚀 提交新增到 GitHub"), (d, w) -> {
+                try {
+                    String addJson = diff.buildAdditionsJson();
+                    String title = URLEncoder.encode(L("[词库只增投稿] ") + diff.langCode + " (+" + diff.newAddedCount + ")", "UTF-8");
+                    String bodyText = "Additive-only phrase submission (cloud existing items preserved):\n```json\n" + addJson + "\n```";
+                    if (bodyText.length() > 3800) {
+                        copyTextToClipboard("arena_dict_additions", addJson);
+                        bodyText = "Additions JSON copied to clipboard (" + diff.newAddedCount + " new lines). Please paste below:\n";
+                        Toast.makeText(ctx, L("新增词条较多，已自动复制到剪贴板，请直接粘贴到 Issue 正文"), Toast.LENGTH_LONG).show();
+                    }
+                    String url = DEFAULT_ISSUE_URL_BASE + "?title=" + title + "&body=" + URLEncoder.encode(bodyText, "UTF-8");
+                    ctx.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                } catch (Exception e) {
+                    Toast.makeText(ctx, L("无法打开浏览器投稿"), Toast.LENGTH_SHORT).show();
+                }
+            });
+            b.setNeutralButton(L("📋 复制合并后 JSON"), (d, w) -> {
+                copyTextToClipboard("arena_dict_merged", diff.buildMergedJson());
+                Toast.makeText(ctx, L("✅ 已复制只增不减合并后的完整 JSON"), Toast.LENGTH_SHORT).show();
+            });
+        }
+        b.show();
+    }
+
+    private void copyTextToClipboard(String label, String text) {
+        try {
+            ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText(label, text));
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private void showContributeDictDialog() {
         LinearLayout lay = new LinearLayout(ctx);
         lay.setOrientation(LinearLayout.VERTICAL);
@@ -2018,8 +2439,7 @@ public class ArenaLiveEngineView extends View {
         lay.setPadding(p, p, p, p);
 
         final Spinner evtSpinner = new Spinner(ctx);
-        final String[] evts = {"combo", "big_dmg", "low_hp", "full_power", "super", "ko_fast", "comeback", "perfect", "start", "idle"};
-        evtSpinner.setAdapter(new ArrayAdapter<>(ctx, android.R.layout.simple_spinner_dropdown_item, evts));
+        evtSpinner.setAdapter(new ArrayAdapter<>(ctx, android.R.layout.simple_spinner_dropdown_item, getEventDisplayNames()));
         lay.addView(evtSpinner);
 
         final EditText input = new EditText(ctx);
@@ -2028,7 +2448,7 @@ public class ArenaLiveEngineView extends View {
         lay.addView(input, makeMatchWrapMargins(0, 8, 0, 0));
 
         new AlertDialog.Builder(ctx, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle(L("➕ 添加本地词条 / 安全投稿到 GitHub"))
+            .setTitle(L("➕ 快速新增本地词条"))
             .setView(lay)
             .setPositiveButton(L("加入本地"), (d, w) -> {
                 String txt = input.getText().toString().trim();
@@ -2037,25 +2457,21 @@ public class ArenaLiveEngineView extends View {
                     Toast.makeText(ctx, L("拦截: 含违规或广告内容 (") + bad + ")", Toast.LENGTH_LONG).show();
                     return;
                 }
-                dictMgr.addUserLine(evts[evtSpinner.getSelectedItemPosition()], txt);
+                String evt = EVENT_KEYS[evtSpinner.getSelectedItemPosition()];
+                dictMgr.addUserLine(evt, txt);
                 Toast.makeText(ctx, L("✅ 已加入我的自定义词库"), Toast.LENGTH_SHORT).show();
             })
-            .setNeutralButton(L("投稿到云端"), (d, w) -> {
+            .setNeutralButton(L("对比云端并上传"), (d, w) -> {
                 String txt = input.getText().toString().trim();
-                String evt = evts[evtSpinner.getSelectedItemPosition()];
-                String bad = dictMgr.checkSensitive(txt);
-                if (bad != null) {
-                    Toast.makeText(ctx, L("拦截: 未通过敏感词风控 (") + bad + ")", Toast.LENGTH_LONG).show();
-                    return;
+                if (!txt.isEmpty()) {
+                    String bad = dictMgr.checkSensitive(txt);
+                    if (bad != null) {
+                        Toast.makeText(ctx, L("拦截: 未通过敏感词风控 (") + bad + ")", Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    dictMgr.addUserLine(EVENT_KEYS[evtSpinner.getSelectedItemPosition()], txt);
                 }
-                try {
-                    String title = URLEncoder.encode(L("[词库投稿] ") + evt, "UTF-8");
-                    String body = URLEncoder.encode("{\"event\":\"" + evt + "\",\"text\":\"" + txt.replace("\"", "'") + "\"}", "UTF-8");
-                    String url = DEFAULT_ISSUE_URL_BASE + "?title=" + title + "&body=" + body;
-                    ctx.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
-                } catch (Exception e) {
-                    Toast.makeText(ctx, L("无法打开浏览器投稿"), Toast.LENGTH_SHORT).show();
-                }
+                runAdditiveCloudUploadDiff();
             })
             .setNegativeButton(L("取消"), null)
             .show();
@@ -2289,8 +2705,9 @@ public class ArenaLiveEngineView extends View {
         // 模块 2: 4D 震动
         public boolean vib4dEnabled = false;
         public int vibStrength = 1;
-        public boolean vibOnlyP1 = true;
-        public boolean vibMuteInAttract = true;
+        public boolean vibP1Hit = true;
+        public boolean vibP2Hit = true;
+        public boolean vibMuteInAttract = false;
         public boolean vibHit = true;
         public boolean vibSuper = true;
         public boolean vibKo = true;
@@ -2321,8 +2738,10 @@ public class ArenaLiveEngineView extends View {
         public boolean ttsPreemptHigh = true;
         public int ttsCooldownMs = 3000;
         public float ttsRate = 1.2f;
+        public float ttsPitch = 1.0f;
         public int ttsDensity = 0;
         public String ttsEnginePkg = "";
+        public String ttsVoiceName = "";
 
         // 模块 6: 观战电视（已移除锁屏拦截）
         public boolean attractEnabled = false;
@@ -2420,7 +2839,8 @@ public class ArenaLiveEngineView extends View {
                 o.put("ambKo", ambKoFlash); o.put("ambKoInv", ambKoInvertBlack);
 
                 o.put("vibOn", vib4dEnabled); o.put("vibStr", vibStrength);
-                o.put("vibP1", vibOnlyP1); o.put("vibMuteAt", vibMuteInAttract);
+                o.put("vibP1Hit", vibP1Hit); o.put("vibP2Hit", vibP2Hit);
+                o.put("vibMuteAt", vibMuteInAttract);
                 o.put("vibHit", vibHit); o.put("vibSup", vibSuper); o.put("vibKo", vibKo);
                 o.put("vibInt", vibMinIntervalMs);
 
@@ -2434,7 +2854,9 @@ public class ArenaLiveEngineView extends View {
 
                 o.put("ttsOn", ttsEnabled); o.put("ttsPre", ttsPreemptHigh);
                 o.put("ttsCd", ttsCooldownMs); o.put("ttsRate", ttsRate);
+                o.put("ttsPitch", ttsPitch);
                 o.put("ttsDen", ttsDensity); o.put("ttsPkg", ttsEnginePkg);
+                o.put("ttsVoice", ttsVoiceName);
 
                 o.put("atOn", attractEnabled);
                 o.put("atTkr", attractShowTicker); o.put("atKeep", attractKeepScreenOn);
@@ -2475,8 +2897,14 @@ public class ArenaLiveEngineView extends View {
 
                 vib4dEnabled = o.optBoolean("vibOn", false);
                 vibStrength = o.optInt("vibStr", 1);
-                vibOnlyP1 = o.optBoolean("vibP1", true);
-                vibMuteInAttract = o.optBoolean("vibMuteAt", true);
+                if (o.has("vibP1Hit") || o.has("vibP2Hit")) {
+                    vibP1Hit = o.optBoolean("vibP1Hit", true);
+                    vibP2Hit = o.optBoolean("vibP2Hit", true);
+                } else {
+                    vibP1Hit = true;
+                    vibP2Hit = !o.optBoolean("vibP1", false);
+                }
+                vibMuteInAttract = o.optBoolean("vibMuteAt", false);
                 vibHit = o.optBoolean("vibHit", true);
                 vibSuper = o.optBoolean("vibSup", true);
                 vibKo = o.optBoolean("vibKo", true);
@@ -2500,8 +2928,10 @@ public class ArenaLiveEngineView extends View {
                 ttsPreemptHigh = o.optBoolean("ttsPre", true);
                 ttsCooldownMs = o.optInt("ttsCd", 3000);
                 ttsRate = (float) o.optDouble("ttsRate", 1.2);
+                ttsPitch = (float) o.optDouble("ttsPitch", 1.0);
                 ttsDensity = o.optInt("ttsDen", 0);
                 ttsEnginePkg = o.optString("ttsPkg", "");
+                ttsVoiceName = o.optString("ttsVoice", "");
 
                 attractEnabled = o.optBoolean("atOn", false);
                 attractShowTicker = o.optBoolean("atTkr", true);
@@ -2641,17 +3071,40 @@ public class ArenaLiveEngineView extends View {
             doOneShot(ms, amp);
         }
 
+        private AudioAttributes buildVibAttributes() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                return new AudioAttributes.Builder()
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .setUsage(AudioAttributes.USAGE_GAME)
+                        .build();
+            }
+            return null;
+        }
+
+        boolean vibrateTest() {
+            ensureVib();
+            if (vibrator == null || !vibrator.hasVibrator() || vibHandler == null) return false;
+            doOneShot(85L, 220);
+            return true;
+        }
+
         void vibrateSuper() {
             ensureVib();
             if (vibrator == null || !vibrator.hasVibrator() || vibHandler == null) return;
             vibHandler.post(() -> {
                 try {
+                    long[] timings = new long[]{0, 40, 30, 70, 20, 120};
+                    AudioAttributes attrs = buildVibAttributes();
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        vibrator.vibrate(VibrationEffect.createWaveform(
-                                new long[]{0, 40, 30, 70, 20, 120},
-                                new int[]{0, 90, 0, 170, 0, 255}, -1));
+                        VibrationEffect eff = vibrator.hasAmplitudeControl()
+                                ? VibrationEffect.createWaveform(timings, new int[]{0, 90, 0, 170, 0, 255}, -1)
+                                : VibrationEffect.createWaveform(timings, -1);
+                        if (attrs != null) vibrator.vibrate(eff, attrs);
+                        else vibrator.vibrate(eff);
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && attrs != null) {
+                        vibrator.vibrate(timings, -1, attrs);
                     } else {
-                        vibrator.vibrate(new long[]{0, 40, 30, 70, 20, 120}, -1);
+                        vibrator.vibrate(timings, -1);
                     }
                 } catch (Throwable ignored) {}
             });
@@ -2666,10 +3119,18 @@ public class ArenaLiveEngineView extends View {
             if (vibrator == null || !vibrator.hasVibrator() || vibHandler == null) return;
             vibHandler.post(() -> {
                 try {
+                    AudioAttributes attrs = buildVibAttributes();
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        vibrator.vibrate(VibrationEffect.createOneShot(ms, amp));
+                        int finalAmp = vibrator.hasAmplitudeControl()
+                                ? Math.max(1, Math.min(255, amp))
+                                : VibrationEffect.DEFAULT_AMPLITUDE;
+                        VibrationEffect eff = VibrationEffect.createOneShot(Math.max(10L, ms), finalAmp);
+                        if (attrs != null) vibrator.vibrate(eff, attrs);
+                        else vibrator.vibrate(eff);
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && attrs != null) {
+                        vibrator.vibrate(Math.max(10L, ms), attrs);
                     } else {
-                        vibrator.vibrate(ms);
+                        vibrator.vibrate(Math.max(10L, ms));
                     }
                 } catch (Throwable ignored) {}
             });
@@ -2677,8 +3138,30 @@ public class ArenaLiveEngineView extends View {
 
         private volatile String ttsLangCode = "";
 
-        private boolean applyTtsLocaleLocked(String langCode) {
+        private boolean applyTtsVoiceOrLocaleLocked(String langCode) {
             if (tts == null) return false;
+            try { tts.setPitch(cfg.ttsPitch); } catch (Throwable ignored) {}
+            try { tts.setSpeechRate(cfg.ttsRate); } catch (Throwable ignored) {}
+
+            // 若玩家手动指定了系统音色，优先锁定该音色
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP
+                    && cfg.ttsVoiceName != null && !cfg.ttsVoiceName.isEmpty()) {
+                try {
+                    Set<Voice> all = tts.getVoices();
+                    if (all != null) {
+                        for (Voice v : all) {
+                            if (v != null && cfg.ttsVoiceName.equals(v.getName())) {
+                                int r = tts.setVoice(v);
+                                if (r == TextToSpeech.SUCCESS) {
+                                    ttsLangCode = langCode;
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+
             Locale target = resolveTtsLocale(langCode);
             int res = tts.setLanguage(target);
             boolean ok = (res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED);
@@ -2694,11 +3177,70 @@ public class ArenaLiveEngineView extends View {
             return ok;
         }
 
+        void applyCurrentVoiceSettings() {
+            if (tts != null && ttsReady) {
+                try { applyTtsVoiceOrLocaleLocked(detectActiveLangCode()); } catch (Throwable ignored) {}
+            }
+        }
+
+        List<Voice> getAvailableVoices() {
+            List<Voice> result = new ArrayList<>();
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP || tts == null || !ttsReady) return result;
+            try {
+                Set<Voice> set = tts.getVoices();
+                if (set == null) return result;
+                final String activeLang = detectActiveLangCode();
+                final String langPrefix = activeLang.contains("-") ? activeLang.substring(0, activeLang.indexOf('-')) : activeLang;
+                List<Voice> matched = new ArrayList<>();
+                List<Voice> others = new ArrayList<>();
+                for (Voice v : set) {
+                    if (v == null || v.getName() == null) continue;
+                    String vl = (v.getLocale() != null && v.getLocale().getLanguage() != null)
+                            ? v.getLocale().getLanguage().toLowerCase(Locale.ROOT) : "";
+                    if (vl.equals(langPrefix.toLowerCase(Locale.ROOT))) matched.add(v);
+                    else others.add(v);
+                }
+                Collections.sort(matched, (a, b) -> {
+                    int netCmp = Boolean.compare(a.isNetworkConnectionRequired(), b.isNetworkConnectionRequired());
+                    return netCmp != 0 ? netCmp : a.getName().compareTo(b.getName());
+                });
+                Collections.sort(others, (a, b) -> {
+                    String la = a.getLocale() != null ? a.getLocale().toLanguageTag() : "";
+                    String lb = b.getLocale() != null ? b.getLocale().toLanguageTag() : "";
+                    int lCmp = la.compareTo(lb);
+                    return lCmp != 0 ? lCmp : a.getName().compareTo(b.getName());
+                });
+                result.addAll(matched);
+                result.addAll(others);
+            } catch (Throwable ignored) {}
+            return result;
+        }
+
+        List<TextToSpeech.EngineInfo> getAvailableEngines() {
+            List<TextToSpeech.EngineInfo> list = new ArrayList<>();
+            if (tts == null) return list;
+            try {
+                List<TextToSpeech.EngineInfo> engs = tts.getEngines();
+                if (engs != null) list.addAll(engs);
+            } catch (Throwable ignored) {}
+            return list;
+        }
+
+        void reinitTtsForEngineChange() {
+            pendingSpeech = null;
+            missingLangWarned = false;
+            try {
+                if (tts != null) { tts.stop(); tts.shutdown(); tts = null; }
+            } catch (Throwable ignored) {}
+            ttsReady = false;
+            warmupTts();
+        }
+
         void warmupTts() {
             final String curLang = detectActiveLangCode();
             if (tts != null) {
                 if (ttsReady && !curLang.equals(ttsLangCode)) {
-                    try { applyTtsLocaleLocked(curLang); } catch (Throwable ignored) {}
+                    try { applyTtsVoiceOrLocaleLocked(curLang); } catch (Throwable ignored) {}
                 }
                 return;
             }
@@ -2707,7 +3249,7 @@ public class ArenaLiveEngineView extends View {
                     if (status == TextToSpeech.SUCCESS && tts != null) {
                         try {
                             String activeLang = detectActiveLangCode();
-                            ttsReady = applyTtsLocaleLocked(activeLang);
+                            ttsReady = applyTtsVoiceOrLocaleLocked(activeLang);
                             if (ttsReady) {
                                 String toSpeak = pendingSpeech;
                                 boolean hi = pendingHighPriority;
@@ -2747,7 +3289,7 @@ public class ArenaLiveEngineView extends View {
             if (text == null || text.isEmpty()) return;
             String activeLang = detectActiveLangCode();
             if (ttsReady && tts != null && !activeLang.equals(ttsLangCode)) {
-                try { applyTtsLocaleLocked(activeLang); } catch (Throwable ignored) {}
+                try { applyTtsVoiceOrLocaleLocked(activeLang); } catch (Throwable ignored) {}
             }
             if (!ttsReady || tts == null) {
                 pendingSpeech = text;
@@ -2760,6 +3302,7 @@ public class ArenaLiveEngineView extends View {
             if (!highPriority && now - lastSpeakAt < cfg.ttsCooldownMs) return;
             lastSpeakAt = now;
             try {
+                tts.setPitch(cfg.ttsPitch);
                 tts.setSpeechRate(cfg.ttsRate);
                 int mode = (highPriority && cfg.ttsPreemptHigh) ? TextToSpeech.QUEUE_FLUSH : TextToSpeech.QUEUE_ADD;
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -2800,7 +3343,60 @@ public class ArenaLiveEngineView extends View {
         private final Map<String, List<String>> patchDict = new HashMap<>();
         private final Map<String, List<String>> cloud = new HashMap<>();
         private final Map<String, List<String>> user = new HashMap<>();
+        private final Map<String, Map<String, List<String>>> editedByLang = new HashMap<>();
         private final Map<String, List<String>> recentHistory = new HashMap<>();
+
+        static class CloudDiffResult {
+            boolean cloudFetched = false;
+            String langCode = "zh";
+            int newAddedCount = 0;
+            int ignoredDuplicates = 0;
+            int preservedCloudOnlyCount = 0;
+            int blockedSensitive = 0;
+            final Map<String, List<String>> additions = new LinkedHashMap<>();
+            final Map<String, List<String>> mergedAdditive = new LinkedHashMap<>();
+
+            String buildAdditionsJson() {
+                try {
+                    JSONObject root = new JSONObject();
+                    root.put("lang", langCode);
+                    root.put("mode", "additive_only");
+                    JSONObject evts = new JSONObject();
+                    for (Map.Entry<String, List<String>> e : additions.entrySet()) {
+                        if (e.getValue().isEmpty()) continue;
+                        JSONArray a = new JSONArray();
+                        for (String s : e.getValue()) a.put(s);
+                        evts.put(e.getKey(), a);
+                    }
+                    root.put("additions", evts);
+                    return root.toString(2);
+                } catch (Exception e) {
+                    return "{}";
+                }
+            }
+
+            String buildMergedJson() {
+                try {
+                    JSONObject root = new JSONObject();
+                    JSONObject langObj = new JSONObject();
+                    JSONObject evts = new JSONObject();
+                    for (Map.Entry<String, List<String>> e : mergedAdditive.entrySet()) {
+                        if (e.getValue().isEmpty()) continue;
+                        JSONArray a = new JSONArray();
+                        for (String s : e.getValue()) a.put(s);
+                        evts.put(e.getKey(), a);
+                    }
+                    langObj.put(langCode, evts);
+                    root.put("lang_events", langObj);
+                    if ("zh".equals(langCode)) {
+                        root.put("events", evts);
+                    }
+                    return root.toString(2);
+                } catch (Exception e) {
+                    return "{}";
+                }
+            }
+        }
         private String loadedLangCode = "";
         private final Random rng = new Random();
         private final TrieNode dfaRoot = new TrieNode();
@@ -2825,6 +3421,7 @@ public class ArenaLiveEngineView extends View {
                 ensureLanguageSyncedLocked();
                 loadJsonIntoMap(prefs.getString(KEY_CLOUD_DICT, ""), cloud);
                 loadJsonIntoMap(prefs.getString(KEY_USER_DICT, ""), user);
+                loadEditedByLangFromPrefs();
             }
         }
 
@@ -3575,24 +4172,211 @@ public class ArenaLiveEngineView extends View {
             return sb.toString();
         }
 
-        String pickLine(String evt, String p1, String p2, int combo, int dmg, String extra) {
-            List<String> pool = new ArrayList<>();
-            String raw;
+        private List<String> getEffectiveLinesLocked(String evt) {
+            ensureLanguageSyncedLocked();
+            Map<String, List<String>> langEdited = editedByLang.get(loadedLangCode);
+            if (langEdited != null && langEdited.containsKey(evt)) {
+                List<String> ov = langEdited.get(evt);
+                return ov != null ? new ArrayList<>(ov) : new ArrayList<>();
+            }
+            LinkedHashSet<String> set = new LinkedHashSet<>();
+            List<String> u = user.get(evt);
+            if (u != null) set.addAll(u);
+            List<String> pd = patchDict.get(evt);
+            if (pd != null) set.addAll(pd);
+            List<String> c = cloud.get(evt);
+            if (c != null) set.addAll(c);
+            if (patchDict.isEmpty() || set.isEmpty()) {
+                List<String> b = builtin.get(evt);
+                if (b != null) set.addAll(b);
+            }
+            return new ArrayList<>(set);
+        }
+
+        List<String> getEffectiveLines(String evt) {
+            synchronized (lock) {
+                return getEffectiveLinesLocked(evt);
+            }
+        }
+
+        void saveEditedCategory(String evt, List<String> lines) {
             synchronized (lock) {
                 ensureLanguageSyncedLocked();
-                List<String> u = user.get(evt);
-                if (u != null) pool.addAll(u);
-                List<String> pd = patchDict.get(evt);
-                if (pd != null) pool.addAll(pd);
-                List<String> c = cloud.get(evt);
-                if (c != null) pool.addAll(c);
-                if (patchDict.isEmpty()) {
-                    List<String> b = builtin.get(evt);
-                    if (b != null) pool.addAll(b);
-                } else if (pool.isEmpty()) {
-                    List<String> b = builtin.get(evt);
-                    if (b != null) pool.addAll(b);
+                Map<String, List<String>> langMap = editedByLang.get(loadedLangCode);
+                if (langMap == null) {
+                    langMap = new HashMap<>();
+                    editedByLang.put(loadedLangCode, langMap);
                 }
+                langMap.put(evt, new ArrayList<>(lines));
+                recentHistory.remove(evt);
+                saveEditedByLangToPrefs();
+            }
+        }
+
+        void resetEditedCategory(String evt) {
+            synchronized (lock) {
+                ensureLanguageSyncedLocked();
+                Map<String, List<String>> langMap = editedByLang.get(loadedLangCode);
+                if (langMap != null) {
+                    langMap.remove(evt);
+                    saveEditedByLangToPrefs();
+                }
+                user.remove(evt);
+                saveMapToPrefs(KEY_USER_DICT, user);
+                recentHistory.remove(evt);
+            }
+        }
+
+        void resetAllLocalEdits() {
+            synchronized (lock) {
+                user.clear();
+                editedByLang.clear();
+                recentHistory.clear();
+                prefs.edit().remove(KEY_USER_DICT).remove(KEY_EDITED_DICT).apply();
+            }
+        }
+
+        private void saveEditedByLangToPrefs() {
+            try {
+                JSONObject root = new JSONObject();
+                for (Map.Entry<String, Map<String, List<String>>> le : editedByLang.entrySet()) {
+                    JSONObject langObj = new JSONObject();
+                    for (Map.Entry<String, List<String>> ce : le.getValue().entrySet()) {
+                        JSONArray a = new JSONArray();
+                        for (String s : ce.getValue()) a.put(s);
+                        langObj.put(ce.getKey(), a);
+                    }
+                    root.put(le.getKey(), langObj);
+                }
+                prefs.edit().putString(KEY_EDITED_DICT, root.toString()).apply();
+            } catch (Exception ignored) {}
+        }
+
+        private void loadEditedByLangFromPrefs() {
+            editedByLang.clear();
+            String raw = prefs.getString(KEY_EDITED_DICT, "");
+            if (raw == null || raw.isEmpty()) return;
+            try {
+                JSONObject root = new JSONObject(raw);
+                Iterator<String> langs = root.keys();
+                while (langs.hasNext()) {
+                    String lang = langs.next();
+                    JSONObject langObj = root.optJSONObject(lang);
+                    if (langObj == null) continue;
+                    Map<String, List<String>> catMap = new HashMap<>();
+                    Iterator<String> cats = langObj.keys();
+                    while (cats.hasNext()) {
+                        String cat = cats.next();
+                        JSONArray a = langObj.optJSONArray(cat);
+                        if (a == null) continue;
+                        List<String> list = new ArrayList<>();
+                        for (int i = 0; i < a.length(); i++) {
+                            String s = a.optString(i, "").trim();
+                            if (!s.isEmpty()) list.add(s);
+                        }
+                        catMap.put(cat, list);
+                    }
+                    editedByLang.put(lang, catMap);
+                }
+            } catch (Exception ignored) {}
+        }
+
+        CloudDiffResult computeAdditiveCloudDiff(String primaryUrl, String mirrorUrl) {
+            CloudDiffResult res = new CloudDiffResult();
+            String activeLang = detectActiveLangCode();
+            res.langCode = activeLang;
+
+            Map<String, List<String>> remoteMap = new LinkedHashMap<>();
+            String body = httpGet(primaryUrl);
+            if (body == null || body.isEmpty()) body = httpGet(mirrorUrl);
+            if (body != null && !body.isEmpty()) {
+                try {
+                    JSONObject o = new JSONObject(body);
+                    res.cloudFetched = true;
+                    JSONObject dict = null;
+                    if (o.has("lang_events")) {
+                        JSONObject le = o.optJSONObject("lang_events");
+                        if (le != null) {
+                            dict = le.optJSONObject(activeLang);
+                            if (dict == null && !"zh".equals(activeLang)) dict = le.optJSONObject("en");
+                        }
+                    }
+                    if (dict == null && o.has("events_" + activeLang)) {
+                        dict = o.optJSONObject("events_" + activeLang);
+                    }
+                    if (dict == null && "zh".equals(activeLang)) {
+                        dict = o.has("events") ? o.optJSONObject("events") : o;
+                    }
+                    if (dict != null) {
+                        Iterator<String> keys = dict.keys();
+                        while (keys.hasNext()) {
+                            String k = keys.next();
+                            JSONArray arr = dict.optJSONArray(k);
+                            if (arr == null) continue;
+                            List<String> list = new ArrayList<>();
+                            for (int i = 0; i < arr.length(); i++) {
+                                String s = arr.optString(i, "").trim();
+                                if (!s.isEmpty()) list.add(s);
+                            }
+                            remoteMap.put(k, list);
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+
+            // 严格只增不减对比：云端已有项永远保留；本地新增且不在云端且过审的项加入 additions；重复项自动忽略
+            synchronized (lock) {
+                ensureLanguageSyncedLocked();
+                LinkedHashSet<String> allCats = new LinkedHashSet<>();
+                for (String k : EVENT_KEYS) allCats.add(k);
+                allCats.addAll(remoteMap.keySet());
+
+                for (String cat : allCats) {
+                    List<String> remoteList = remoteMap.get(cat);
+                    LinkedHashSet<String> remoteSet = new LinkedHashSet<>();
+                    if (remoteList != null) remoteSet.addAll(remoteList);
+
+                    List<String> localList = getEffectiveLinesLocked(cat);
+                    Set<String> localSet = new HashSet<>(localList);
+
+                    List<String> merged = new ArrayList<>(remoteSet);
+                    List<String> added = new ArrayList<>();
+
+                    // 统计云端有而本地没有的词条（原样保留，绝不删减）
+                    for (String rs : remoteSet) {
+                        if (!localSet.contains(rs)) {
+                            res.preservedCloudOnlyCount++;
+                        }
+                    }
+
+                    // 检查本地词条：云端没有则新增，云端已有则无视
+                    for (String ls : localList) {
+                        String trimmed = ls.trim();
+                        if (trimmed.isEmpty()) continue;
+                        if (remoteSet.contains(trimmed)) {
+                            res.ignoredDuplicates++;
+                        } else if (checkSensitive(trimmed) != null) {
+                            res.blockedSensitive++;
+                        } else {
+                            remoteSet.add(trimmed);
+                            merged.add(trimmed);
+                            added.add(trimmed);
+                            res.newAddedCount++;
+                        }
+                    }
+
+                    if (!added.isEmpty()) res.additions.put(cat, added);
+                    if (!merged.isEmpty()) res.mergedAdditive.put(cat, merged);
+                }
+            }
+            return res;
+        }
+
+        String pickLine(String evt, String p1, String p2, int combo, int dmg, String extra) {
+            List<String> pool;
+            String raw;
+            synchronized (lock) {
+                pool = getEffectiveLinesLocked(evt);
                 if (pool.isEmpty()) return null;
 
                 List<String> recent = recentHistory.get(evt);
@@ -3623,20 +4407,25 @@ public class ArenaLiveEngineView extends View {
 
         void addUserLine(String evt, String line) {
             synchronized (lock) {
+                ensureLanguageSyncedLocked();
+                Map<String, List<String>> langMap = editedByLang.get(loadedLangCode);
+                if (langMap != null && langMap.containsKey(evt)) {
+                    List<String> ov = langMap.get(evt);
+                    if (ov != null && !ov.contains(line)) {
+                        ov.add(line);
+                        saveEditedByLangToPrefs();
+                    }
+                    return;
+                }
                 List<String> list = user.get(evt);
                 if (list == null) {
                     list = new ArrayList<>();
                     user.put(evt, list);
                 }
-                list.add(line);
-                saveMapToPrefs(KEY_USER_DICT, user);
-            }
-        }
-
-        void clearUserDict() {
-            synchronized (lock) {
-                user.clear();
-                prefs.edit().remove(KEY_USER_DICT).apply();
+                if (!list.contains(line)) {
+                    list.add(line);
+                    saveMapToPrefs(KEY_USER_DICT, user);
+                }
             }
         }
 
