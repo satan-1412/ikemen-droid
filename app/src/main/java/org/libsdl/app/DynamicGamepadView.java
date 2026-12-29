@@ -2488,6 +2488,10 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
             if (getContext() instanceof SDLActivity) ((SDLActivity) getContext()).toggleDesktopMode(true);
             dialog.dismiss();
         }));
+        tabSystem.addView(createFgCard(L("📺 赛场氛围与直播引擎"), L("氛围灯 / 4D震动 / 弹幕直播间 / 本地TTS / 观战电视"), "#FF2E63", false, false, d, v -> {
+            dialog.dismiss();
+            ArenaLiveEngineView.openSettingsFromMenu(getContext());
+        }));
         tabSystem.addView(createFgRow(d,
                 createFgCard(L("🎮 物理手柄专区"), L("映射与外设调校"), "#A855F7", false, false, d, v -> { showGamepadSettingsDialog(); dialog.dismiss(); }),
                 createFgCard(L("⚙️ 全局设置配置"), L("震动/触控参数"), "#38BDF8", false, false, d, v -> { showVibrationSettingsDialog(); dialog.dismiss(); })));

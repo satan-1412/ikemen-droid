@@ -784,9 +784,14 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         mLayout = new RelativeLayout(this);
         mLayout.setClickable(false);
         mLayout.setFocusable(false);
+        ArenaLiveEngineView arenaLiveView = new ArenaLiveEngineView(this);
+        rootLayout.addView(arenaLiveView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ));
         rootLayout.addView(mLayout, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         ));
+        arenaLiveView.attachToRoot(rootLayout, mLayout);
 
         mSDButton = new Button(this);
         mSDButton.setText(R.string.game_folder_str);
@@ -1514,6 +1519,9 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
             mBasePath = getExternalFilesDir(null).getAbsolutePath();
         }
         initDefaultConfigIfMissing(mBasePath);
+        if (ArenaLiveEngineView.instance != null) {
+            ArenaLiveEngineView.instance.onGameReady(mBasePath);
+        }
         SDLActivity.nativeOnSDLReady(mBasePath);
     }
 
@@ -1591,6 +1599,9 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         Log.v(TAG, "onPause()");
         super.onPause();
 
+        if (ArenaLiveEngineView.instance != null) {
+            ArenaLiveEngineView.instance.onHostPause();
+        }
         if (mHIDDeviceManager != null) {
             mHIDDeviceManager.setFrozen(true);
         }
@@ -1603,6 +1614,10 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
     protected void onResume() {
         Log.v(TAG, "onResume()");
         super.onResume();
+
+        if (ArenaLiveEngineView.instance != null && !this.isDesktopModeActive) {
+            ArenaLiveEngineView.instance.onHostResume();
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             if (Environment.isExternalStorageManager()) {
@@ -1788,6 +1803,9 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
             mHIDDeviceManager = null;
         }
 
+        if (ArenaLiveEngineView.instance != null) {
+            ArenaLiveEngineView.instance.onHostDestroy();
+        }
         SDLAudioManager.release(this);
 
         if (SDLActivity.mBrokenLibraries) {
