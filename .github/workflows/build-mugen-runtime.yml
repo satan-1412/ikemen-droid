@@ -8,7 +8,7 @@ on:
         required: true
         default: 'mugen-addon-v1'
       winlator_version:
-        description: '上游 Winlator 版本号（64位渲染层 + Box64 + Wine WoW64）'
+        description: '上游 Winlator 版本号（64位 Box64 + Wine WoW64）'
         required: true
         default: '11.3'
       winlator_tag:
@@ -25,7 +25,7 @@ permissions:
 
 jobs:
   package-mugen-runtime:
-    name: Package & Release MUGEN 64/32-bit Runtime
+    name: Package & Release MUGEN 64/32-bit Runtime (Ultra-Slim)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -38,6 +38,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             curl unzip xz-utils zstd tar cmake ninja-build \
+            binutils-aarch64-linux-gnu \
             gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf
 
       - name: Download Verified Upstream Components (64-bit & 32-bit)
@@ -67,14 +68,14 @@ jobs:
           unzip -q work/dl/cnc-ddraw.zip -d work/ddraw
           tar -xJf work/dl/wine32.tar.xz -C work/wine32 --strip-components=1
 
-      - name: Assemble Performance-Tuned ARM64 Runtime (mugen-runtime-arm64.tar.xz)
+      - name: Assemble Ultra-Slim High-Performance ARM64 Runtime (mugen-runtime-arm64.tar.xz)
         run: |
           set -euo pipefail
           STAGE="work/stage-arm64"
           rm -rf "$STAGE"
           mkdir -p "$STAGE"
 
-          # 1. 先解压 Winlator 11.3 官方 rootfs.tzst + rootfs_patches.tzst（保留 ./lib -> usr/lib 软链接）
+          # 1. 解压 Winlator 11.3 官方 rootfs.tzst + rootfs_patches.tzst（保留软链接结构）
           if [[ -f work/winlator/assets/rootfs.tzst ]]; then
             echo "==> Extracting Winlator 11.3 rootfs.tzst..."
             tar --zstd -xf work/winlator/assets/rootfs.tzst -C "$STAGE"
@@ -87,23 +88,18 @@ jobs:
             tar -xJf work/winlator/assets/imagefs.txz -C "$STAGE"
           else
             echo "::error::Neither assets/rootfs.tzst nor assets/imagefs.txz found in Winlator APK!"
-            ls -la work/winlator/assets/
             exit 1
           fi
 
-          # 2. 按 Winlator 11.3 RootFS 规范补齐目录并复制原生渲染库
+          # 2. 按 Winlator 11.3 RootFS 规范补齐目录（不拷无用的 35 个 Winlator App UI/音频 .so，立省 ~15MB）
           mkdir -p "$STAGE/usr/bin" "$STAGE/usr/lib" "$STAGE/usr/local/bin" \
                    "$STAGE/bin" "$STAGE/lib" "$STAGE/ddraw" \
-                   "$STAGE/home/xuser/.wine" "$STAGE/tmp/shm" "$STAGE/share/vulkan/icd.d"
-          cp -av work/winlator/lib/arm64-v8a/*.so "$STAGE/lib/" 2>/dev/null || true
+                   "$STAGE/home/xuser/.wine" "$STAGE/tmp/shm"
 
-          # 3. 提取官方 GPU 驱动包（Gladio / VirGL / Vortek / Turnip / Zink）
-          for drv in work/winlator/assets/graphics_driver/*.tzst; do
-            if [[ -f "$drv" ]]; then
-              echo "==> Extracting graphics driver: $drv"
-              tar --zstd --keep-directory-symlink -xf "$drv" -C "$STAGE" || true
-            fi
-          done
+          # 3. 仅提取轻量 Gladio 驱动（0.1MB），不塞 60-80MB 冗余 Turnip/Zink/Vortek/VirGL 驱动栈
+          if [[ -f work/winlator/assets/graphics_driver/gladio-1.2.tzst ]]; then
+            tar --zstd --keep-directory-symlink -xf work/winlator/assets/graphics_driver/gladio-1.2.tzst -C "$STAGE" || true
+          fi
 
           # 4. 提取最新官方内置 Box64（与 Winlator 11.3 usr/local/bin/box64 一致）
           BOX64_ARCH=$(find work/winlator/assets -type f -iname "*box64*.tzst" | sort -V | tail -n 1 || true)
@@ -112,117 +108,76 @@ jobs:
             tar --zstd --keep-directory-symlink -xf "$BOX64_ARCH" -C "$STAGE"
           fi
           BOX64_FOUND=$(find "$STAGE" -type f -name "box64" | head -n 1 || true)
-          if [[ -n "$BOX64_FOUND" && ! "$BOX64_FOUND" -ef "$STAGE/bin/box64" ]]; then
-            cp -a "$BOX64_FOUND" "$STAGE/bin/box64"
-          fi
           if [[ -n "$BOX64_FOUND" && ! "$BOX64_FOUND" -ef "$STAGE/usr/local/bin/box64" ]]; then
             cp -a "$BOX64_FOUND" "$STAGE/usr/local/bin/box64"
           fi
+          if [[ -n "$BOX64_FOUND" && ! "$BOX64_FOUND" -ef "$STAGE/bin/box64" ]]; then
+            cp -a "$BOX64_FOUND" "$STAGE/bin/box64"
+          fi
 
-          # 5. 放入 cnc-ddraw（WinMUGEN / MUGEN 1.0 DirectDraw -> OpenGL 硬件加速）
+          # 5. 放入 cnc-ddraw（WinMUGEN / MUGEN 1.0 DirectDraw -> OpenGL 加速）
           cp -a work/ddraw/ddraw.dll "$STAGE/ddraw/ddraw.dll" 2>/dev/null || true
 
-          # 6. 安全极致瘦身：不动任何 Wine DLL / Box64 / GPU 驱动，仅清理文档、头文件、静态库、无用本地化
+          # 6. MUGEN 深度安全瘦身（保留完整 32/64 位游戏核心 DLL，剔除非 MUGEN 重型子系统 + 去调试符号）
+          echo "==> Size before slimming:"
+          du -sh "$STAGE"
+
+          # 6.1 清理文档、头文件、静态库、图标主题、无用本地化
           rm -rf "$STAGE"/usr/share/doc "$STAGE"/usr/share/man "$STAGE"/usr/share/info \
-                 "$STAGE"/usr/include "$STAGE"/var/cache/* 2>/dev/null || true
+                 "$STAGE"/usr/share/gtk-doc "$STAGE"/usr/share/icons "$STAGE"/usr/share/themes \
+                 "$STAGE"/usr/share/backgrounds "$STAGE"/usr/share/sounds \
+                 "$STAGE"/usr/include "$STAGE"/var/cache/* "$STAGE"/var/lib/apt/* 2>/dev/null || true
           find "$STAGE" -type f \( -name "*.pdb" -o -name "*.a" -o -name "*.la" \) -delete 2>/dev/null || true
           if [[ -d "$STAGE/usr/share/locale" ]]; then
             find "$STAGE/usr/share/locale" -mindepth 1 -maxdepth 1 \
               ! -name "en*" ! -name "zh*" ! -name "ja*" -exec rm -rf {} + 2>/dev/null || true
           fi
 
-          # 7. 生成完全对齐 Winlator 11.3 官方协议的 64 位启动脚本 bin/launch_mugen.sh
-          cat > "$STAGE/bin/launch_mugen.sh" << 'EOS'
-          #!/system/bin/sh
-          set -e
-          EXE_PATH="$1"
-          RT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-
-          # 对齐 Winlator 11.3 GuestProgramLauncherComponent & RootFS 官方环境变量
-          export USER="xuser"
-          export HOME="$RT_DIR/home/xuser"
-          export TMPDIR="$RT_DIR/tmp"
-          export DISPLAY="${DISPLAY:-127.0.0.1:0}"
-          export WINEPREFIX="${WINEPREFIX:-$HOME/.wine}"
-          mkdir -p "$HOME" "$WINEPREFIX" "$TMPDIR/shm" 2>/dev/null || true
-
-          export PATH="$RT_DIR/opt/wine/bin:$RT_DIR/usr/local/bin:$RT_DIR/usr/bin:$RT_DIR/bin:$PATH"
-          export LD_LIBRARY_PATH="$RT_DIR/usr/lib:$RT_DIR/lib:$LD_LIBRARY_PATH"
-          export BOX64_LD_LIBRARY_PATH="$RT_DIR/lib/x86_64-linux-gnu"
-
-          # 格斗游戏极致 JIT 与低延迟调优（含 Winlator 11.3 官方关键参数）
-          export BOX64_DYNAREC=1
-          export BOX64_DYNACACHE=0
-          export BOX64_DYNAREC_NOHOSTEXT="lrcpc2"
-          export BOX64_DYNAREC_BIGBLOCK="${BOX64_DYNAREC_BIGBLOCK:-2}"
-          export BOX64_DYNAREC_STRONGMEM="${BOX64_DYNAREC_STRONGMEM:-0}"
-          export BOX64_DYNAREC_FASTNAN=1
-          export BOX64_DYNAREC_FASTROUND=1
-          export BOX64_DYNAREC_SAFEFLAGS=1
-          export BOX64_DYNAREC_CALLRET=1
-          export BOX64_DYNAREC_WAIT=1
-          export BOX64_NOBANNER=1
-
-          # Wine & GPU 渲染调优（保留关键错误输出便于排错，不刷屏）
-          export WINEESYNC=1
-          export WINE_DO_NOT_CREATE_DXGI_DEVICE_MANAGER=1
-          export WINEDEBUG="${WINEDEBUG:--all,err+module,err+x11drv}"
-          export WINEDLLOVERRIDES="mscoree,mshtml="
-          export MESA_DEBUG=silent
-          export MESA_NO_ERROR=1
-          export GLADIO_NO_ERROR=1
-          export MESA_GLTHREAD=true
-          export vblank_mode=0
-
-          # 若为 WinMUGEN / 1.0 且游戏目录无 ddraw.dll，自动注入 cnc-ddraw
-          if [ -n "$MUGEN_GAME_ROOT" ] && [ -f "$RT_DIR/ddraw/ddraw.dll" ] && [ ! -f "$MUGEN_GAME_ROOT/ddraw.dll" ]; then
-            if [ -f "$MUGEN_GAME_ROOT/ddraw.ini" ]; then
-              cp "$RT_DIR/ddraw/ddraw.dll" "$MUGEN_GAME_ROOT/ddraw.dll" 2>/dev/null || true
-            fi
+          # 6.2 剔除 Wine 中 MUGEN 绝对用不到的重型模块（DX10/11/12、浏览器/脚本引擎、办公/打印/扫描/媒体播放）
+          WINE_ROOT="$STAGE/opt/wine"
+          if [[ -d "$WINE_ROOT" ]]; then
+            rm -rf "$WINE_ROOT/share/man" "$WINE_ROOT/include" "$WINE_ROOT/share/applications" 2>/dev/null || true
+            find "$WINE_ROOT" -type f \( \
+              -iname "d3d10*.dll" -o -iname "d3d11*.dll" -o -iname "d3d12*.dll" -o -iname "dxgi*.dll" \
+              -o -iname "d3dcompiler_*.dll" -o -iname "d3dx10*.dll" -o -iname "d3dx11*.dll" \
+              -o -iname "mshtml.*" -o -iname "ieframe.*" -o -iname "jscript.*" -o -iname "vbscript.*" \
+              -o -iname "msxml*.*" -o -iname "wmp*.*" -o -iname "wmplayer.*" -o -iname "quartz.*" \
+              -o -iname "mfplat.*" -o -iname "mfreadwrite.*" -o -iname "mf.dll" -o -iname "evr.dll" \
+              -o -iname "msi.dll" -o -iname "msiexec.exe" -o -iname "wordpad.exe" -o -iname "iexplore.exe" \
+              -o -iname "winedbg.exe" -o -iname "winemine.exe" -o -iname "clock.exe" -o -iname "oleview.exe" \
+              -o -iname "sane.ds" -o -iname "gphoto2.ds" -o -iname "twain_32.dll" \
+            \) -delete 2>/dev/null || true
           fi
 
-          BOX_BIN="$RT_DIR/usr/local/bin/box64"
-          [ -x "$BOX_BIN" ] || BOX_BIN="$RT_DIR/bin/box64"
-          WINE_BIN="$RT_DIR/opt/wine/bin/wine"
-          [ -x "$WINE_BIN" ] || WINE_BIN="$(command -v wine64 || command -v wine || find "$RT_DIR" -type f \( -name "wine" -o -name "wine64" \) | head -n 1)"
+          # 6.3 剥离 ARM64 Linux ELF 共享库调试符号（仅处理 .so，绝不碰 Windows PE .dll/.exe）
+          find "$STAGE" -type f -name "*.so*" -exec aarch64-linux-gnu-strip --strip-unneeded {} + 2>/dev/null || true
+          aarch64-linux-gnu-strip --strip-unneeded "$STAGE/usr/local/bin/box64" "$STAGE/bin/box64" 2>/dev/null || true
 
-          echo "[MUGEN-64] DISPLAY=$DISPLAY"
-          echo "[MUGEN-64] BOX=$BOX_BIN"
-          echo "[MUGEN-64] WINE=$WINE_BIN"
-          echo "[MUGEN-64] EXE=$EXE_PATH"
+          echo "==> Size after slimming:"
+          du -sh "$STAGE"
 
-          if [ ! -x "$BOX_BIN" ] || [ -z "$WINE_BIN" ]; then
-            echo "[MUGEN-64] ERROR: Runtime binary missing!" >&2
-            exit 127
-          fi
-
-          exec "$BOX_BIN" "$WINE_BIN" "$EXE_PATH"
-          EOS
-          chmod +x "$STAGE/bin/launch_mugen.sh" "$STAGE/bin/box64" "$STAGE/usr/local/bin/box64" 2>/dev/null || true
-
-          # 8. 严格完整性自检
-          echo "==> Verifying ARM64 staged binaries..."
+          # 7. 严格完整性自检
           WINE64_CHECK=$(find "$STAGE" -type f \( -name "wine" -o -name "wine64" \) | head -n 1 || true)
           if [[ ! -f "$STAGE/usr/local/bin/box64" || -z "$WINE64_CHECK" ]]; then
             echo "::error::ARM64 runtime incomplete! box64=$STAGE/usr/local/bin/box64 wine=$WINE64_CHECK"
             exit 1
           fi
+          chmod +x "$STAGE/usr/local/bin/box64" "$STAGE/bin/box64" "$WINE64_CHECK" 2>/dev/null || true
           echo "Verified ARM64: box64=$STAGE/usr/local/bin/box64, wine=$WINE64_CHECK"
-          du -sh "$STAGE"
 
           mkdir -p dist
-          echo "==> Compressing mugen-runtime-arm64.tar.xz (xz -9e extreme compression)..."
+          echo "==> Compressing mugen-runtime-arm64.tar.xz (xz -9)..."
           tar -C "$STAGE" -cf - . | xz -9 -T0 > dist/mugen-runtime-arm64.tar.xz
           ls -lh dist/mugen-runtime-arm64.tar.xz
 
-      - name: Build & Assemble Performance-Tuned ARM32 Runtime (mugen-runtime-arm32.tar.xz)
+      - name: Build & Assemble Ultra-Slim High-Performance ARM32 Runtime (mugen-runtime-arm32.tar.xz)
         run: |
           set -euo pipefail
           STAGE32="work/stage-arm32"
           rm -rf "$STAGE32"
           mkdir -p "$STAGE32/bin" "$STAGE32/lib" "$STAGE32/wine" "$STAGE32/ddraw" "$STAGE32/home/xuser/.wine" "$STAGE32/tmp"
 
-          # 1. 交叉编译极致性能版 Box86 (MIT, 开启 ARM32 DynaRec + -O3)
+          # 1. 交叉编译极致性能版 Box86 (MIT, 开启 ARM32 NEON DynaRec + -O3)
           git clone --depth=1 https://github.com/ptitSeb/box86.git work/box86-src
           mkdir -p work/box86-src/build-arm32
           pushd work/box86-src/build-arm32 >/dev/null
@@ -231,67 +186,28 @@ jobs:
             -DCMAKE_C_FLAGS="-O3 -march=armv7-a -mfpu=neon" \
             -DARM_DYNAREC=ON -DCMAKE_BUILD_TYPE=Release
           ninja box86
-          arm-linux-gnueabihf-strip box86 || true
+          arm-linux-gnueabihf-strip --strip-unneeded box86 || true
           cp -a box86 "../../../$STAGE32/bin/box86"
           popd >/dev/null
 
-          # 2. 放入完整 32 位 Wine (Kron4ek x86, LGPL-2.1) 并安全瘦身
+          # 2. 放入 32 位 Wine (Kron4ek x86, LGPL-2.1) 并执行同款 MUGEN 深度安全瘦身
           cp -a work/wine32/. "$STAGE32/wine/"
-          rm -rf "$STAGE32/wine/share/man" "$STAGE32/wine/include" 2>/dev/null || true
-          find "$STAGE32/wine" -type f \( -name "*.pdb" -o -name "*.a" -o -name "*.la" \) -delete 2>/dev/null || true
+          rm -rf "$STAGE32/wine/share/man" "$STAGE32/wine/include" "$STAGE32/wine/share/applications" 2>/dev/null || true
+          find "$STAGE32/wine" -type f \( \
+            -name "*.pdb" -o -name "*.a" -o -name "*.la" \
+            -o -iname "d3d10*.dll" -o -iname "d3d11*.dll" -o -iname "d3d12*.dll" -o -iname "dxgi*.dll" \
+            -o -iname "d3dcompiler_*.dll" -o -iname "d3dx10*.dll" -o -iname "d3dx11*.dll" \
+            -o -iname "mshtml.*" -o -iname "ieframe.*" -o -iname "jscript.*" -o -iname "vbscript.*" \
+            -o -iname "msxml*.*" -o -iname "wmp*.*" -o -iname "wmplayer.*" -o -iname "quartz.*" \
+            -o -iname "mfplat.*" -o -iname "mfreadwrite.*" -o -iname "mf.dll" -o -iname "evr.dll" \
+            -o -iname "msi.dll" -o -iname "msiexec.exe" -o -iname "wordpad.exe" -o -iname "iexplore.exe" \
+            -o -iname "winedbg.exe" -o -iname "winemine.exe" -o -iname "clock.exe" -o -iname "oleview.exe" \
+            -o -iname "sane.ds" -o -iname "gphoto2.ds" -o -iname "twain_32.dll" \
+          \) -delete 2>/dev/null || true
 
-          # 3. 放入 cnc-ddraw 与 32 位极致性能启动脚本
+          # 3. 放入 cnc-ddraw
           cp -a work/ddraw/ddraw.dll "$STAGE32/ddraw/ddraw.dll" 2>/dev/null || true
-          cat > "$STAGE32/bin/launch_mugen.sh" << 'EOS'
-          #!/system/bin/sh
-          set -e
-          EXE_PATH="$1"
-          RT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-          export USER="xuser"
-          export HOME="$RT_DIR/home/xuser"
-          export TMPDIR="$RT_DIR/tmp"
-          export DISPLAY="${DISPLAY:-127.0.0.1:0}"
-          export WINEPREFIX="${WINEPREFIX:-$HOME/.wine}"
-          mkdir -p "$HOME" "$WINEPREFIX" "$TMPDIR" 2>/dev/null || true
-
-          export PATH="$RT_DIR/bin:$RT_DIR/wine/bin:$PATH"
-          export LD_LIBRARY_PATH="$RT_DIR/lib:$RT_DIR/wine/lib:$LD_LIBRARY_PATH"
-
-          # 32 位设备 Box86 格斗游戏极致 DynaRec 调优
-          export BOX86_DYNAREC=1
-          export BOX86_DYNAREC_BIGBLOCK="${BOX86_DYNAREC_BIGBLOCK:-2}"
-          export BOX86_DYNAREC_STRONGMEM="${BOX86_DYNAREC_STRONGMEM:-0}"
-          export BOX86_DYNAREC_FASTNAN=1
-          export BOX86_DYNAREC_FASTROUND=1
-          export BOX86_DYNAREC_SAFEFLAGS=1
-          export BOX86_DYNAREC_CALLRET=1
-          export BOX86_NOBANNER=1
-
-          export WINEESYNC=1
-          export WINEDEBUG="${WINEDEBUG:--all,err+module,err+x11drv}"
-          export WINEDLLOVERRIDES="mscoree,mshtml="
-          export MESA_GLTHREAD=true
-          export vblank_mode=0
-
-          if [ -n "$MUGEN_GAME_ROOT" ] && [ -f "$RT_DIR/ddraw/ddraw.dll" ] && [ ! -f "$MUGEN_GAME_ROOT/ddraw.dll" ]; then
-            if [ -f "$MUGEN_GAME_ROOT/ddraw.ini" ]; then
-              cp "$RT_DIR/ddraw/ddraw.dll" "$MUGEN_GAME_ROOT/ddraw.dll" 2>/dev/null || true
-            fi
-          fi
-
-          WINE_BIN="$RT_DIR/wine/bin/wine"
-          echo "[MUGEN-32] DISPLAY=$DISPLAY"
-          echo "[MUGEN-32] WINE=$WINE_BIN"
-          echo "[MUGEN-32] EXE=$EXE_PATH"
-
-          if [ ! -x "$WINE_BIN" ]; then
-            echo "[MUGEN-32] ERROR: Wine 32-bit binary missing: $WINE_BIN" >&2
-            exit 127
-          fi
-          exec "$RT_DIR/bin/box86" "$WINE_BIN" "$EXE_PATH"
-          EOS
-          chmod +x "$STAGE32/bin/launch_mugen.sh" "$STAGE32/bin/box86"
-          chmod +x "$STAGE32/wine/bin/wine" 2>/dev/null || true
+          chmod +x "$STAGE32/bin/box86" "$STAGE32/wine/bin/wine" 2>/dev/null || true
 
           # 4. 严格完整性自检
           if [[ ! -f "$STAGE32/bin/box86" || ! -f "$STAGE32/wine/bin/wine" ]]; then
@@ -301,7 +217,7 @@ jobs:
           du -sh "$STAGE32"
 
           mkdir -p dist
-          echo "==> Compressing mugen-runtime-arm32.tar.xz (xz -9 extreme compression)..."
+          echo "==> Compressing mugen-runtime-arm32.tar.xz (xz -9)..."
           tar -C "$STAGE32" -cf - . | xz -9 -T0 > dist/mugen-runtime-arm32.tar.xz
           ls -lh dist/mugen-runtime-arm32.tar.xz
 
@@ -317,10 +233,10 @@ jobs:
           tag_name: ${{ github.event.inputs.release_tag || 'mugen-addon-v1' }}
           name: "MUGEN Runtime Add-on (${{ github.event.inputs.release_tag || 'mugen-addon-v1' }})"
           body: |
-            Optional MUGEN compatibility runtime archives for Ikemen-Droid (`MugenCoreEngine`).
+            Ultra-slim high-performance MUGEN compatibility runtime archives for Ikemen-Droid (`MugenCoreEngine`).
             Auto-selected by device ABI:
-            - `mugen-runtime-arm64.tar.xz`: 64-bit ARM64 (Winlator 11.3 official RootFS + Gladio/VirGL/Vortek/Turnip + Box64 DynaRec + Wine WoW64 + cnc-ddraw, slimmed & xz -9)
-            - `mugen-runtime-arm32.tar.xz`: 32-bit ARM32 (Box86 NEON DynaRec + Kron4ek 32-bit Wine + cnc-ddraw, slimmed & xz -9)
+            - `mugen-runtime-arm64.tar.xz`: 64-bit ARM64 (Winlator 11.3 RootFS + Box64 DynaRec + Wine WoW64 + cnc-ddraw, stripped & MUGEN-slimmed)
+            - `mugen-runtime-arm32.tar.xz`: 32-bit ARM32 (Box86 NEON DynaRec + Kron4ek 32-bit Wine + cnc-ddraw, stripped & MUGEN-slimmed)
             - All bundled upstream components are LGPL-2.1 / MIT compliant (see `THIRD_PARTY_NOTICES.txt`).
           files: |
             dist/mugen-runtime-arm64.tar.xz
