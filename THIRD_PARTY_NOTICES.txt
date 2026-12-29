@@ -1,0 +1,64 @@
+================================================================================
+Ikemen-Droid (MUGEN Add-on & Android Port) - Third-Party Open Source Notices
+================================================================================
+
+This repository integrates or downloads optional third-party open-source
+components for the MUGEN compatibility runtime add-on. All components below are
+selected to avoid GPL-3.0 copyleft contamination of the host APK.
+
+1. Winlator / Gladio / VirGL / Vortek / TinyPRoot
+   - Upstream: https://github.com/brunodev85/winlator-app (v11.3)
+               https://github.com/brunodev85/gladio
+               https://github.com/brunodev85/vortek
+   - License:  GNU Lesser General Public License v2.1 (LGPL-2.1)
+   - Notice:   Linked/loaded dynamically as shared libraries (.so) or external
+               runtime processes. Users may replace these libraries with
+               modified LGPL-2.1 compatible versions.
+
+2. Wine (WoW64 / 32-bit Windows Compatibility Layer)
+   - Upstream: https://www.winehq.org/
+   - License:  GNU Lesser General Public License v2.1 (LGPL-2.1)
+
+3. Box64 & Box86 (x86_64 / x86 Userspace Dynamic Recompiler)
+   - Upstream: https://github.com/ptitSeb/box64
+               https://github.com/ptitSeb/box86
+   - License:  MIT License
+
+4. cnc-ddraw (DirectDraw to OpenGL Wrapper for WinMUGEN / MUGEN 1.0)
+   - Upstream: https://github.com/FunkyFr3sh/cnc-ddraw
+   - License:  MIT License
+
+5. ByteHook (Android PLT/GOT Hook Framework for gles_vram_proxy)
+   - Upstream: https://github.com/bytedance/bhook
+   - License:  MIT License
+
+6. SDL2 (Simple DirectMedia Layer)
+   - Upstream: https://www.libsdl.org/
+   - License:  Zlib License
+
+7. Apache Commons Compress & XZ for Java (tukaani)
+   - License:  Apache-2.0 / Public Domain
+
+================================================================================
+Optional MUGEN Runtime Add-on Packaging Guide (GitHub Releases: mugen-addon-v1)
+================================================================================
+
+To keep the main APK lightweight, package the runtime add-on as .tar.xz and
+upload it to GitHub Release tag `mugen-addon-v1`:
+  - 64-bit devices: mugen-runtime-arm64.tar.xz
+  - 32-bit devices: mugen-runtime-arm32.tar.xz
+
+Recommended directory structure inside each .tar.xz archive:
+  bin/
+    launch_mugen.sh       (chmod +x; starts XServer/Gladio/VirGL + Box + Wine)
+    box64                 (or box86 for arm32)
+  wine/
+    bin/wine64            (or wine for arm32)
+    lib/wine/...          (stripped: keep kernel32/user32/gdi32/opengl32/
+                           ddraw/dinput8/dsound/winmm/msvcrt/ucrtbase)
+  lib/
+    libgladiorenderer.so  (optional; or placed in app/src/main/jniLibs/&lt;abi&gt;/)
+    libvirglrenderer.so   (optional)
+    libvortekrenderer.so  (optional, arm64 only)
+  share/
+    vulkan/icd.d/vortek_icd.json (optional)
