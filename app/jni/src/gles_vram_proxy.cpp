@@ -2089,6 +2089,34 @@ static void install_hooks_once() {
     bytehook_hook_single("libSDL2.so", nullptr, "eglDestroyContext", (void*)bh_eglDestroyContext, nullptr, nullptr);
 }
 
+static void hook_external_renderer_module(const char* libName) {
+    if (!libName || !libName[0]) return;
+    resolve_real_gles_once();
+    bytehook_init(BYTEHOOK_MODE_AUTOMATIC, false);
+
+    bytehook_hook_single(libName, nullptr, "eglGetProcAddress", (void*)bh_eglGetProcAddress, nullptr, nullptr);
+    bytehook_hook_single(libName, nullptr, "dlsym", (void*)bh_dlsym, nullptr, nullptr);
+    bytehook_hook_single(libName, nullptr, "glTexImage2D", (void*)bh_glTexImage2D, nullptr, nullptr);
+    bytehook_hook_single(libName, nullptr, "glBindTexture", (void*)bh_glBindTexture, nullptr, nullptr);
+    bytehook_hook_single(libName, nullptr, "glDeleteTextures", (void*)bh_glDeleteTextures, nullptr, nullptr);
+    bytehook_hook_single(libName, nullptr, "glTexSubImage2D", (void*)bh_glTexSubImage2D, nullptr, nullptr);
+    bytehook_hook_single(libName, nullptr, "glTexParameteri", (void*)bh_glTexParameteri, nullptr, nullptr);
+    bytehook_hook_single(libName, nullptr, "glFramebufferTexture2D", (void*)bh_glFramebufferTexture2D, nullptr, nullptr);
+    bytehook_hook_single(libName, nullptr, "glGenerateMipmap", (void*)bh_glGenerateMipmap, nullptr, nullptr);
+    bytehook_hook_single(libName, nullptr, "glActiveTexture", (void*)bh_glActiveTexture, nullptr, nullptr);
+    bytehook_hook_single(libName, nullptr, "glPixelStorei", (void*)bh_glPixelStorei, nullptr, nullptr);
+    bytehook_hook_single(libName, nullptr, "glUseProgram", (void*)bh_glUseProgram, nullptr, nullptr);
+    bytehook_hook_single(libName, nullptr, "glBlendFunc", (void*)bh_glBlendFunc, nullptr, nullptr);
+    bytehook_hook_single(libName, nullptr, "glBlendFuncSeparate", (void*)bh_glBlendFuncSeparate, nullptr, nullptr);
+    bytehook_hook_single(libName, nullptr, "glBlendEquation", (void*)bh_glBlendEquation, nullptr, nullptr);
+    bytehook_hook_single(libName, nullptr, "glBlendEquationSeparate", (void*)bh_glBlendEquationSeparate, nullptr, nullptr);
+    bytehook_hook_single(libName, nullptr, "glEnable", (void*)bh_glEnable, nullptr, nullptr);
+    bytehook_hook_single(libName, nullptr, "glDisable", (void*)bh_glDisable, nullptr, nullptr);
+    bytehook_hook_single(libName, nullptr, "eglSwapBuffers", (void*)bh_eglSwapBuffers, nullptr, nullptr);
+    bytehook_hook_single(libName, nullptr, "eglDestroyContext", (void*)bh_eglDestroyContext, nullptr, nullptr);
+    LOGI("Attached 3-tier VRAM proxy hooks to external renderer: %s", libName);
+}
+
 } // namespace
 
 // -----------------------------------------------------------------------------
@@ -2174,4 +2202,15 @@ Java_org_libsdl_app_SDLActivity_nativeGetVramStats(JNIEnv* env, jclass /*clazz*/
              (unsigned long long)(g_stat_l3_bytes.load(std::memory_order_relaxed) / (1024ULL * 1024ULL)),
              (unsigned long long)g_stat_zero_frames.load(std::memory_order_relaxed));
     return env->NewStringUTF(buf);
+}
+
+// Attach 3-tier VRAM proxy dynamically to MUGEN OpenGL renderers (Gladio / VirGL)
+extern "C" JNIEXPORT void JNICALL
+Java_org_libsdl_app_SDLActivity_nativeAttachRendererLib(JNIEnv* env, jclass /*clazz*/, jstring jLibName) {
+    if (jLibName == nullptr) return;
+    const char* libName = env->GetStringUTFChars(jLibName, nullptr);
+    if (libName != nullptr) {
+        hook_external_renderer_module(libName);
+        env->ReleaseStringUTFChars(jLibName, libName);
+    }
 }
