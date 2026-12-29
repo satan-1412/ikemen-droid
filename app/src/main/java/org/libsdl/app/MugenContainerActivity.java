@@ -1,8 +1,13 @@
 package org.libsdl.app;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.util.DisplayMetrics;
+import android.widget.ScrollView;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -74,6 +79,10 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
     private volatile Process mContainerProcess = null;
     private volatile OutputStream mKeyPipeOut = null;
     private volatile boolean mShuttingDown = false;
+    private int mTargetFps = 60;
+    private MugenXServer mXServer = null;
+    private MugenXRenderer mXRenderer = null;
+    private volatile long mLaunchTimestampMs = 0L;
 
     public static void start(Context ctx, String exePath, String gameRoot,
                              String rendererMode, String boxPreset, String cjkLocale) {
@@ -150,7 +159,39 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         setDebugHudEnabled(mGamepadView.isDebugHudEnabled);
         applyCustomBrightness(mGamepadView.customBrightnessPercent);
 
-        // 注册 MUGEN 活跃会话桥接
+        // 读取玩家在整合包卡片中设置的帧率上限（默认 60 原速，0 为不限帧）
+        mTargetFps = MugenCoreEngine.consumePendingTargetFps();
+
+        // 启动内置 X11 R6 服务端与 EGL14 硬件直出渲染器（解除 VSync 锁帧以压低输入延迟）
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        int screenW = Math.max(dm.widthPixels, dm.heightPixels);
+        int screenH = Math.min(dm.widthPixels, dm.heightPixels);
+        int xW = Math.min(1280, Math.max(640, screenW));
+        int xH = Math.min(720, Math.max(480, screenH));
+
+        mXRenderer = new MugenXRenderer(false);
+        mXServer = new MugenXServer(xW, xH);
+        mXServer.setFrameListener(new MugenXServer.FrameListener() {
+            private boolean firstFrameHiddenBanner = false;
+            @Override
+            public void onFrameUpdated(int[] pixels, int width, int height) {
+                if (mXRenderer != null) mXRenderer.submitFrame(pixels, width, height);
+                if (!firstFrameHiddenBanner) {
+                    firstFrameHiddenBanner = true;
+                    mUiHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (mStatusBanner != null) mStatusBanner.setVisibility(View.GONE);
+                        }
+                    });
+                }
+            }
+        });
+        if (!mXServer.start()) {
+            showBannerAndToast(MugenCoreEngine.L("内置 X11 显示服务启动失败"));
+        }
+
+        // 注册 MUGEN 活跃会话桥接（直接注入 X11 KeyPress/KeyRelease）
         MugenCoreEngine.KeyBridge.registerActiveSession(mSurfaceView, mGameRoot, new MugenCoreEngine.KeyBridge.MugenKeyListener() {
             @Override
             public void onKeyEvent(int androidKeyCode, int x11KeySym, int winScanCode, boolean pressed) {
@@ -162,6 +203,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         attachVramProxyIfNeeded();
 
         // 3. 启动后台 MUGEN 模拟容器进程
+        mLaunchTimestampMs = System.currentTimeMillis();
         startMugenContainerProcess();
     }
 
@@ -240,66 +282,167 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                     logFos.flush();
                     logFos.close();
 
-                    int exitCode = proc.waitFor();
+                    final int exitCode = proc.waitFor();
                     Log.i(TAG, "MUGEN container exited with code " + exitCode);
+                    final long elapsedMs = System.currentTimeMillis() - mLaunchTimestampMs;
+                    final int frames = (mXServer != null) ? mXServer.getTotalFrames() : 0;
                     if (!mShuttingDown) {
-                        mUiHandler.post(new Runnable() {
-                            @Override
-                            public void run() {
-                                finish();
-                            }
-                        });
+                        if (exitCode != 0 || (elapsedMs < 6000L && frames == 0)) {
+                            final String diagText = buildCrashDiagnosticText(exitCode, logFile);
+                            mUiHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    showExitDiagnosticDialog(exitCode, diagText);
+                                }
+                            });
+                        } else {
+                            mUiHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    finish();
+                                }
+                            });
+                        }
                     }
                 } catch (final Exception e) {
                     Log.e(TAG, "Failed to launch MUGEN container", e);
-                    showBannerAndToast(MugenCoreEngine.L("启动 MUGEN 容器失败: ") + e.getMessage());
+                    final String errText = e.getClass().getName() + ": " + e.getMessage();
+                    mUiHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            showExitDiagnosticDialog(-1, errText);
+                        }
+                    });
                 }
             }
         }, "MugenContainerProc").start();
     }
 
+    private String buildCrashDiagnosticText(int exitCode, File logFile) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("ExitCode: ").append(exitCode).append("\n");
+        sb.append("EXE: ").append(mExePath).append("\n");
+        sb.append("Renderer: ").append(mRendererMode).append(" | TargetFPS: ")
+          .append(mTargetFps <= 0 ? "Unlimited" : mTargetFps).append("\n");
+        if (mXServer != null) {
+            sb.append(mXServer.getDiagnosticSummary());
+        }
+        sb.append("--- mugen_runtime.log ---\n");
+        try {
+            if (logFile != null && logFile.exists()) {
+                List<String> lines = new ArrayList<>();
+                BufferedReader r = new BufferedReader(new InputStreamReader(new java.io.FileInputStream(logFile), StandardCharsets.UTF_8));
+                String l;
+                while ((l = r.readLine()) != null) lines.add(l);
+                r.close();
+                int start = Math.max(0, lines.size() - 40);
+                for (int i = start; i < lines.size(); i++) {
+                    sb.append(lines.get(i)).append("\n");
+                }
+                if (lines.isEmpty()) sb.append("(empty log)\n");
+            } else {
+                sb.append("(log file not created)\n");
+            }
+        } catch (Throwable t) {
+            sb.append("(read log failed: ").append(t.getMessage()).append(")\n");
+        }
+        return sb.toString();
+    }
+
+    private void showExitDiagnosticDialog(int exitCode, final String diagText) {
+        if (isFinishing()) return;
+        ScrollView sv = new ScrollView(this);
+        TextView tv = new TextView(this);
+        tv.setText(diagText);
+        tv.setTextColor(0xFFE2E8F0);
+        tv.setTextSize(11f);
+        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setBackgroundColor(0xFF0F172A);
+        tv.setPadding(24, 20, 24, 20);
+        tv.setTextIsSelectable(true);
+        sv.addView(tv);
+
+        new AlertDialog.Builder(this)
+                .setTitle(MugenCoreEngine.L("⚠️ MUGEN 容器异常退出 (code=") + exitCode + ")")
+                .setView(sv)
+                .setCancelable(false)
+                .setNeutralButton(MugenCoreEngine.L("📋 一键复制日志"), (d, w) -> {
+                    try {
+                        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("mugen_log", diagText));
+                        Toast.makeText(this, MugenCoreEngine.L("诊断日志已复制到剪贴板"), Toast.LENGTH_SHORT).show();
+                    } catch (Throwable ignored) {}
+                    finish();
+                })
+                .setPositiveButton(MugenCoreEngine.L("返回桌面"), (d, w) -> finish())
+                .show();
+    }
+
     private void configureContainerEnv(Map<String, String> env, File rtDir, File winePrefix) {
         String rt = rtDir.getAbsolutePath();
-        env.put("HOME", rt);
-        env.put("TMPDIR", getCacheDir().getAbsolutePath());
-        env.put("WINEPREFIX", winePrefix.getAbsolutePath());
+        File homeDir = new File(rtDir, "home/xuser");
+        File tmpDir = new File(rtDir, "tmp");
+        File winlatorPrefix = new File(homeDir, ".wine");
+        homeDir.mkdirs();
+        tmpDir.mkdirs();
+        winlatorPrefix.mkdirs();
+
+        // 100% 对齐 Winlator 11.3 官方 GuestProgramLauncherComponent & RootFS 环境变量
+        env.put("USER", "xuser");
+        env.put("HOME", homeDir.getAbsolutePath());
+        env.put("TMPDIR", tmpDir.getAbsolutePath());
+        env.put("DISPLAY", mXServer != null ? mXServer.getDisplayEnvValue() : "127.0.0.1:0");
+        env.put("WINEPREFIX", winlatorPrefix.getAbsolutePath());
         env.put("WINEESYNC", "1");
-        env.put("WINEDEBUG", "-all");
+        env.put("WINE_DO_NOT_CREATE_DXGI_DEVICE_MANAGER", "1");
+        env.put("WINEDEBUG", "-all,err+module,err+x11drv");
+        env.put("WINEDLLOVERRIDES", "mscoree,mshtml=");
         env.put("LC_ALL", mCjkLocale != null ? mCjkLocale : "zh_CN.UTF-8");
         env.put("LANG", mCjkLocale != null ? mCjkLocale : "zh_CN.UTF-8");
-        env.put("LD_LIBRARY_PATH", rt + "/lib:" + getApplicationInfo().nativeLibraryDir);
-        env.put("PATH", rt + "/bin:" + rt + "/wine/bin:/system/bin");
+        env.put("LD_LIBRARY_PATH", rt + "/usr/lib:" + rt + "/lib:" + getApplicationInfo().nativeLibraryDir);
+        env.put("BOX64_LD_LIBRARY_PATH", rt + "/lib/x86_64-linux-gnu");
+        env.put("PATH", rt + "/opt/wine/bin:" + rt + "/usr/local/bin:" + rt + "/usr/bin:" + rt + "/bin:" + rt + "/wine/bin:/system/bin");
         env.put("MUGEN_RENDERER", mRendererMode != null ? mRendererMode : "gladio_vram");
         env.put("MUGEN_GAME_ROOT", mGameRoot != null ? mGameRoot : "");
 
-        // Box64 / Box86 格斗游戏 60FPS 低延迟专属调优
+        // Box64 / Box86 格斗游戏低延迟极致调优
         boolean perf = !"compatibility".equals(mBoxPreset);
         env.put("BOX64_DYNAREC", "1");
+        env.put("BOX64_DYNACACHE", "0");
+        env.put("BOX64_DYNAREC_NOHOSTEXT", "lrcpc2");
         env.put("BOX64_DYNAREC_BIGBLOCK", perf ? "2" : "1");
         env.put("BOX64_DYNAREC_STRONGMEM", perf ? "0" : "1");
         env.put("BOX64_DYNAREC_FASTNAN", "1");
         env.put("BOX64_DYNAREC_FASTROUND", "1");
         env.put("BOX64_DYNAREC_SAFEFLAGS", "1");
+        env.put("BOX64_DYNAREC_CALLRET", "1");
+        env.put("BOX64_DYNAREC_WAIT", "1");
+        env.put("BOX64_NOBANNER", "1");
         env.put("BOX86_DYNAREC", "1");
         env.put("BOX86_DYNAREC_FASTNAN", "1");
         env.put("BOX86_DYNAREC_FASTROUND", "1");
 
+        env.put("MESA_DEBUG", "silent");
+        env.put("MESA_NO_ERROR", "1");
+        env.put("GLADIO_NO_ERROR", "1");
+        env.put("vblank_mode", "0");
+
         if ("vortek_vk".equals(mRendererMode)) {
-            env.put("VK_ICD_FILENAMES", rt + "/share/vulkan/icd.d/vortek_icd.json");
+            env.put("GALLIUM_DRIVER", "zink");
+            env.put("ZINK_CONTEXT_THREADED", "1");
+            env.put("MESA_GL_VERSION_OVERRIDE", "3.3");
+            env.put("VK_ICD_FILENAMES", rt + "/usr/share/vulkan/icd.d/vortek_icd.json");
         } else {
             env.put("MESA_GL_VERSION_OVERRIDE", "3.3");
             env.put("GALLIUM_DRIVER", "virpipe");
+            env.put("VIRGL_NO_READBACK", "true");
         }
     }
 
     private void forwardKeyToContainer(int androidKeyCode, int x11KeySym, int winScanCode, boolean pressed) {
-        OutputStream out = mKeyPipeOut;
-        if (out == null || x11KeySym == 0) return;
-        try {
-            String pkt = (pressed ? "KD " : "KU ") + x11KeySym + " " + winScanCode + "\n";
-            out.write(pkt.getBytes(StandardCharsets.US_ASCII));
-            out.flush();
-        } catch (Throwable ignored) {}
+        if (mXServer != null && x11KeySym != 0) {
+            mXServer.injectKeyEvent(x11KeySym, winScanCode, pressed);
+        }
     }
 
     @Override
@@ -458,13 +601,20 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
         applyImmersiveFullscreen();
+        if (mXRenderer != null && holder != null && holder.getSurface() != null) {
+            mXRenderer.onSurfaceAvailable(holder.getSurface(), mSurfaceView.getWidth(), mSurfaceView.getHeight());
+        }
     }
 
     @Override
-    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
+    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        if (mXRenderer != null) mXRenderer.onSurfaceSizeChanged(width, height);
+    }
 
     @Override
-    public void surfaceDestroyed(SurfaceHolder holder) {}
+    public void surfaceDestroyed(SurfaceHolder holder) {
+        if (mXRenderer != null) mXRenderer.onSurfaceDestroyed();
+    }
 
     @Override
     protected void onResume() {
@@ -493,6 +643,14 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         if (mContainerProcess != null) {
             try { mContainerProcess.destroy(); } catch (Throwable ignored) {}
             mContainerProcess = null;
+        }
+        if (mXServer != null) {
+            mXServer.stop();
+            mXServer = null;
+        }
+        if (mXRenderer != null) {
+            mXRenderer.shutdown();
+            mXRenderer = null;
         }
         mKeyPipeOut = null;
         super.onDestroy();

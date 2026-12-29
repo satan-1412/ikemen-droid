@@ -68,6 +68,16 @@ public final class MugenCoreEngine {
         return DynamicGamepadView.L(text);
     }
 
+    private static volatile int sPendingTargetFps = 60;
+
+    public static void setPendingTargetFps(int fps) {
+        sPendingTargetFps = fps;
+    }
+
+    public static int consumePendingTargetFps() {
+        return sPendingTargetFps;
+    }
+
     // =========================================================================
     // 1. 宿主解耦接口 (SDLActivity 与 MugenContainerActivity 共同实现)
     // =========================================================================
@@ -518,9 +528,15 @@ public final class MugenCoreEngine {
     public static final class ConfigOptimizer {
 
         public static String optimizePackConfig(File gameRoot, File exeFile, boolean is64BitDevice, long totalRamMB) {
+            return optimizePackConfig(gameRoot, exeFile, is64BitDevice, totalRamMB, 60);
+        }
+
+        public static String optimizePackConfig(File gameRoot, File exeFile, boolean is64BitDevice, long totalRamMB, int targetFps) {
             if (gameRoot == null || !gameRoot.exists()) return L("游戏目录不存在");
             File cfg = new File(gameRoot, "data/mugen.cfg");
             StringBuilder report = new StringBuilder();
+            int gameSpeed = (targetFps <= 0) ? 180 : Math.max(60, targetFps);
+            int ddrawMaxFps = (targetFps <= 0) ? 0 : Math.max(60, targetFps);
 
             if (cfg.exists() && cfg.isFile()) {
                 try {
@@ -547,6 +563,10 @@ public final class MugenCoreEngine {
                             setBuf = true;
                         } else if (trimmed.startsWith("FullScreen")) {
                             out.append("FullScreen = 1");
+                        } else if (trimmed.startsWith("VRetrace")) {
+                            out.append("VRetrace = 0");
+                        } else if (trimmed.startsWith("GameSpeed")) {
+                            out.append("GameSpeed = ").append(gameSpeed);
                         } else {
                             out.append(line);
                         }
@@ -561,14 +581,12 @@ public final class MugenCoreEngine {
                         report.append(L("已检测为 WinMUGEN / 1.0 配置，已启用全屏优化"));
                     }
                     if (!setRender && !isMugen11) {
-                        // WinMUGEN / 1.0 使用 DirectDraw，写入 cnc-ddraw OpenGL 桥接配置
+                        // WinMUGEN / 1.0 使用 DirectDraw，写入 cnc-ddraw OpenGL 桥接配置（解除 VSync）
                         File ddrawIni = new File(gameRoot, "ddraw.ini");
-                        if (!ddrawIni.exists()) {
-                            String ini = "[ddraw]\r\nrenderer=opengl\r\nfullscreen=true\r\nwindowed=false\r\n"
-                                    + "maintas=true\r\nvsync=false\r\nmaxfps=60\r\nvhack=false\r\n";
-                            writeTextFile(ddrawIni, ini);
-                            report.append(" · ").append(L("已生成 cnc-ddraw OpenGL 桥接配置"));
-                        }
+                        String ini = "[ddraw]\r\nrenderer=opengl\r\nfullscreen=true\r\nwindowed=false\r\n"
+                                + "maintas=true\r\nvsync=false\r\nmaxfps=" + ddrawMaxFps + "\r\nvhack=false\r\n";
+                        writeTextFile(ddrawIni, ini);
+                        report.append(" · ").append(L("已生成 cnc-ddraw OpenGL 桥接配置"));
                     }
                 } catch (Exception e) {
                     return L("优化 mugen.cfg 失败: ") + e.getMessage();
@@ -929,6 +947,7 @@ public final class MugenCoreEngine {
         public String cjkLocale;    // "zh_CN.UTF-8" | "ja_JP.UTF-8" | "en_US.UTF-8"
         public boolean auto4gbPatch = true;
         public boolean autoOptimizeCfg = true;
+        public int targetFps = 60; // 60(原速) | 90 | 120 | 0(不限帧)
 
         public JSONObject toJson() {
             JSONObject o = new JSONObject();
@@ -942,6 +961,7 @@ public final class MugenCoreEngine {
                 o.put("cjkLocale", cjkLocale);
                 o.put("auto4gbPatch", auto4gbPatch);
                 o.put("autoOptimizeCfg", autoOptimizeCfg);
+                o.put("targetFps", targetFps);
             } catch (Exception ignored) {}
             return o;
         }
@@ -957,6 +977,7 @@ public final class MugenCoreEngine {
             p.cjkLocale = o.optString("cjkLocale", "zh_CN.UTF-8");
             p.auto4gbPatch = o.optBoolean("auto4gbPatch", true);
             p.autoOptimizeCfg = o.optBoolean("autoOptimizeCfg", true);
+            p.targetFps = o.optInt("targetFps", 60);
             return p;
         }
     }
@@ -1324,9 +1345,13 @@ public final class MugenCoreEngine {
         topRow.addView(laaBadge, bLp);
         card.addView(topRow);
 
+        String fpsLabel = (pack.targetFps <= 0) ? L("不限帧")
+                : (pack.targetFps == 60 ? L("60 原速") : (pack.targetFps + " FPS"));
+
         TextView tvPath = new TextView(ctx);
         tvPath.setText(pack.exePath + "\n" + L("渲染器：")
                 + ("vortek_vk".equals(pack.rendererMode) ? L("Vortek (Vulkan)") : L("Gladio/VirGL + 显存三级代理"))
+                + "  ·  " + L("帧率：") + fpsLabel
                 + "  ·  Locale: " + pack.cjkLocale);
         tvPath.setTextColor(0xFF94A3B8);
         tvPath.setTextSize(11f);
@@ -1342,22 +1367,41 @@ public final class MugenCoreEngine {
 
         Button btnLaunch = makeBtn(ctx, L("🚀 启动 MUGEN"), 0xFF0EA5E9, 0xFF082F49, density);
         Button btnToggleRen = makeBtn(ctx, L("🎨 切换渲染器"), 0xFF1E293B, 0xFFCBD5E1, density);
+        Button btnToggleFps = makeBtn(ctx, L("⚡ ") + fpsLabel, 0xFF1E293B, 0xFF38BDF8, density);
         Button btnPatchOrBak = makeBtn(ctx, info.hasBackup ? L("↩️ 还原 .bak") : L("🔧 4GB 补丁"), 0xFF334155, 0xFFE2E8F0, density);
         Button btnDel = makeBtn(ctx, L("🗑️"), 0xFF7F1D1D, 0xFFFECACA, density);
 
-        LinearLayout.LayoutParams l1 = new LinearLayout.LayoutParams(0, -2, 1.4f);
+        LinearLayout.LayoutParams l1 = new LinearLayout.LayoutParams(0, -2, 1.35f);
         l1.rightMargin = (int) (4 * density);
-        LinearLayout.LayoutParams l2 = new LinearLayout.LayoutParams(0, -2, 1.1f);
+        LinearLayout.LayoutParams l2 = new LinearLayout.LayoutParams(0, -2, 1.0f);
         l2.rightMargin = (int) (4 * density);
-        LinearLayout.LayoutParams l3 = new LinearLayout.LayoutParams(0, -2, 1.0f);
+        LinearLayout.LayoutParams lFps = new LinearLayout.LayoutParams(0, -2, 0.95f);
+        lFps.rightMargin = (int) (4 * density);
+        LinearLayout.LayoutParams l3 = new LinearLayout.LayoutParams(0, -2, 0.95f);
         l3.rightMargin = (int) (4 * density);
-        LinearLayout.LayoutParams l4 = new LinearLayout.LayoutParams((int) (42 * density), -2);
+        LinearLayout.LayoutParams l4 = new LinearLayout.LayoutParams((int) (40 * density), -2);
 
         actionRow.addView(btnLaunch, l1);
         actionRow.addView(btnToggleRen, l2);
+        actionRow.addView(btnToggleFps, lFps);
         actionRow.addView(btnPatchOrBak, l3);
         actionRow.addView(btnDel, l4);
         card.addView(actionRow, aLp);
+
+        btnToggleFps.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (pack.targetFps == 60) pack.targetFps = 90;
+                else if (pack.targetFps == 90) pack.targetFps = 120;
+                else if (pack.targetFps == 120) pack.targetFps = 0;
+                else pack.targetFps = 60;
+                PackStore.upsert(ctx, pack);
+                if (pack.targetFps != 60) {
+                    Toast.makeText(ctx, L("已解锁帧率上限（注意：MUGEN 引擎逻辑与帧率绑定，超过 60 会同步加快战斗速度）"), Toast.LENGTH_SHORT).show();
+                }
+                onChanged.run();
+            }
+        });
 
         btnLaunch.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -1427,10 +1471,11 @@ public final class MugenCoreEngine {
             if (onRefresh != null) onRefresh.run();
         }
 
-        // 启动前自动优化 mugen.cfg / cnc-ddraw
+        // 启动前自动优化 mugen.cfg / cnc-ddraw（解除 VSync 并应用玩家设定的帧率上限）
+        setPendingTargetFps(pack.targetFps);
         if (pack.autoOptimizeCfg) {
             long totalMB = getTotalMemoryMB(ctx);
-            ConfigOptimizer.optimizePackConfig(new File(pack.gameRoot), exeFile, RuntimeManager.isDevice64Bit(), totalMB);
+            ConfigOptimizer.optimizePackConfig(new File(pack.gameRoot), exeFile, RuntimeManager.isDevice64Bit(), totalMB, pack.targetFps);
         }
 
         // 交由 SDLActivity 挂起原生引擎并拉起 MugenContainerActivity
