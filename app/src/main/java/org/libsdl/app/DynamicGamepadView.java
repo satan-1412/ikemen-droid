@@ -2144,7 +2144,9 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
         layout.addView(textColorSpinner);
 
         final Spinner shapeSpinner = new Spinner(getContext());
-        ArrayAdapter<String> shapeAdapter = new ArrayAdapter<>(getContext(), android.R.layout.simple_spinner_dropdown_item, SHAPE_NAMES);
+        String[] localizedShapes = new String[SHAPE_NAMES.length];
+        for (int i = 0; i < SHAPE_NAMES.length; i++) localizedShapes[i] = L(SHAPE_NAMES[i]);
+        ArrayAdapter<String> shapeAdapter = new ArrayAdapter<>(getContext(), android.R.layout.simple_spinner_dropdown_item, localizedShapes);
         shapeSpinner.setAdapter(shapeAdapter); shapeSpinner.setSelection(menuShape); layout.addView(shapeSpinner);
 
         layout.addView(createTitle(L("3. 菜单背景颜色 (纯色引擎):")));
@@ -4047,7 +4049,9 @@ String localUriStr = saveImageToLocal(raw, "skin_" + System.currentTimeMillis() 
         layout.addView(textColorSpinner);
 
         final Spinner shapeSpinner = new Spinner(getContext());
-        ArrayAdapter<String> shapeAdapter = new ArrayAdapter<>(getContext(), android.R.layout.simple_spinner_dropdown_item, SHAPE_NAMES);
+        String[] localizedShapes = new String[SHAPE_NAMES.length];
+        for (int i = 0; i < SHAPE_NAMES.length; i++) localizedShapes[i] = L(SHAPE_NAMES[i]);
+        ArrayAdapter<String> shapeAdapter = new ArrayAdapter<>(getContext(), android.R.layout.simple_spinner_dropdown_item, localizedShapes);
         shapeSpinner.setAdapter(shapeAdapter); shapeSpinner.setSelection(btn.shape); layout.addView(shapeSpinner);
 
         layout.addView(createTitle(L("3. 按键颜色 (代码与滑块双向同步):")));
