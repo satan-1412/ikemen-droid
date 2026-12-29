@@ -2,8 +2,6 @@ package org.libsdl.app;
 
 import android.app.AlertDialog;
 import android.app.Dialog;
-import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -13,7 +11,6 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
-import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
@@ -29,26 +26,26 @@ import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.speech.tts.TextToSpeech;
 import android.text.InputType;
-import android.text.TextUtils;
 import android.util.Base64;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.PixelCopy;
+import android.view.Surface;
+import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
-import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
-import android.widget.SeekBar;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -81,18 +78,21 @@ import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
- * ArenaLiveEngineView — 单文件赛场氛围与直播引擎
- * 放置位置: 与 DynamicGamepadView.java / SDLActivity.java 同目录 (org.libsdl.app)
+ * ArenaLiveEngineView — 单文件赛场氛围与直播引擎 (v2 全量加固版)
+ * 放置位置: app/src/main/java/org/libsdl/app/ArenaLiveEngineView.java
+ * (与 DynamicGamepadView.java / SDLActivity.java 同目录)
  *
- * 包含模块（全部支持独立开关、横屏专用、自定义渲染帧率）:
- * 1. 物理边缘氛围灯 (支持 Lua 状态联动 + 零脚本画面边缘实时取色双轨)
+ * 兼容性: Android 5.0 (API 21) ~ 最新安卓，32位/64位全兼容，横屏专用
+ *
+ * 包含模块（全部支持独立开关、自定义渲染帧率、可视化拖框对齐）:
+ * 1. 物理边缘氛围灯 (支持零脚本画面边缘实时取色 + Lua 状态联动双轨，API < 26 自动回退状态联动)
  * 2. 4D 分级触觉震动 (兼容 Android 5~7 时长分级 & Android 8+ 振幅波形)
  * 3. 实时弹幕 & 直播间壳层 (顶部悬浮 / 黑边竖版聊天室 / 人气 / 胜率条 / 打赏 / 金色置顶)
- * 4. 本地 Android TTS 实时解说 (零 AI / 零 API / 预热 / 高光抢占 / 引擎切换)
- * 5. 本地 & GitHub 云端词库 + DFA 前缀树敏感词过滤 + 安全 Issue 投稿
- * 6. 挂机观战电视 Attract Mode (标准 CLI 参数轮播，不依赖菜单 Lua 内部 API)
+ * 4. 本地 Android TTS 实时解说 (零 AI / 零 API / 异步预热自动续播 / 高光抢占)
+ * 5. 本地 & GitHub 云端词库 + DFA 前缀树敏感词过滤 + 安全 Issue 投稿 (线程安全)
+ * 6. 挂机观战电视 Attract Mode (标准 CLI 参数轮播，整场结算不切半局，连胜持久化)
  * 7. 可视化对齐编辑器 (直接覆盖在游戏画面上拖框、一键吸附手机全屏/主程序画面、现场试播)
- * 8. 极简 6 接口装甲探针 (external/mods/ikemen_droid_live.lua，全 pcall 零报错防官方更新失效)
+ * 8. 极简装甲只读 Lua 探针 (external/mods/ikemen_droid_live.lua，自动防呆重建 + 原子写盘)
  */
 public class ArenaLiveEngineView extends View {
 
@@ -102,10 +102,12 @@ public class ArenaLiveEngineView extends View {
     private static final String KEY_CLOUD_DICT = "arena_cloud_dict_json";
     private static final String KEY_USER_DICT = "arena_user_dict_json";
     private static final String KEY_PROBE_OVERRIDE = "arena_probe_lua_override";
+    private static final String KEY_ATTRACT_STATS = "arena_attract_stats_json";
     private static final String PROBE_FILE_REL = "external/mods/ikemen_droid_live.lua";
+    private static final String PROBE_VERSION_MARKER = "-- arena_probe_v2";
     private static final String TELEMETRY_FILE_REL = "save/arena_live.json";
 
-    // GitHub 云端词库同步与投稿地址（可按需改为你的仓库分支）
+    // GitHub 云端词库同步与投稿地址
     public static final String DEFAULT_DICT_RAW_URL =
             "https://raw.githubusercontent.com/satan-1412/ikemen-droid/main/danmaku_dict.json";
     public static final String DEFAULT_DICT_MIRROR_URL =
@@ -127,7 +129,7 @@ public class ArenaLiveEngineView extends View {
 
     // 视图与层级管理
     private ViewGroup hostRoot;
-    private View anchorAboveSurface; // mLayout，退出编辑模式时确保自己位于 mSurface 上方、mLayout 下方
+    private View anchorAboveSurface; // mLayout，常规模式下确保位于 mSurface 上方、mLayout 下方
     private boolean isEditMode = false;
     private View editPanelBar = null;
     private boolean isEditPanelCollapsed = false;
@@ -138,20 +140,45 @@ public class ArenaLiveEngineView extends View {
     private static final int EDIT_WINBAR = 3;
     private static final int EDIT_TICKER = 4;
 
-    // 拖拽状态
+    // 拖拽与观战长按退出状态
     private int dragMode = -1; // 0=move, 1=left, 2=top, 3=right, 4=bottom
     private float dragStartX, dragStartY;
     private final RectF dragOrigNorm = new RectF();
-    private long attractHoldDownAt = 0L;
     private boolean attractHoldTriggered = false;
+    private final Runnable attractExitRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!isEditMode && cfg.attractEnabled && cfg.attractLockExit && !attractHoldTriggered) {
+                attractHoldTriggered = true;
+                cfg.attractEnabled = false;
+                nextAttractLaunchAt = 0L;
+                cfg.save(prefs);
+                setClickable(false);
+                syncLayerOrder();
+                updateKeepScreenOnFlag();
+                Toast.makeText(ctx, L("已退出挂机观战电视模式"), Toast.LENGTH_SHORT).show();
+                invalidate();
+            }
+        }
+    };
 
-    // 渲染画笔与复用对象（避免 onDraw 频繁 GC）
+    // 渲染画笔与复用矩形/Shader 缓存（避免 onDraw 频繁 GC）
     private final Paint pFill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pText = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pEdit = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF tmpRect = new RectF();
-    private final RectF tmpBox = new RectF();
+    private final RectF tmpAmbBox = new RectF();
+    private final RectF tmpDmBox = new RectF();
+    private final RectF tmpHdrBox = new RectF();
+    private final RectF tmpWinBox = new RectF();
+    private final RectF tmpTkrBox = new RectF();
+    private final RectF tmpEditBox = new RectF();
+
+    // 氛围灯 Shader 缓存
+    private LinearGradient shTop, shBot, shLeft, shRight;
+    private int cachedATop, cachedABot, cachedALeft, cachedARight;
+    private float cachedAmbL, cachedAmbT, cachedAmbR, cachedAmbB, cachedAmbBw;
 
     // 实时战局状态
     private String p1Name = "P1", p2Name = "P2";
@@ -179,7 +206,7 @@ public class ArenaLiveEngineView extends View {
     private int sampledTopColor = Color.parseColor("#00E5FF");
     private int sampledBottomColor = Color.parseColor("#FF2E63");
     private long lastColorSampleAt = 0L;
-    private boolean colorSampleInFlight = false;
+    private volatile boolean colorSampleInFlight = false;
     private Bitmap sampleBmp = null;
 
     // 弹幕 & 直播间状态
@@ -201,12 +228,14 @@ public class ArenaLiveEngineView extends View {
     private String pinnedMvpText = "";
     private long pinnedMvpUntil = 0L;
 
-    // 观战电视状态
+    // 观战电视状态与电量/时钟缓存（避免 onDraw 每帧 Binder IPC）
     private int winStreakCount = 0;
     private String winStreakChar = "";
     private String lastMatchReport = "等待首场对决...";
-    private long lastTickerScrollX = 0L;
     private float tickerOffset = 0f;
+    private int cachedBatteryPct = 100;
+    private String cachedClockStr = "00:00";
+    private long lastStatusCacheAt = 0L;
     private long lastRenderTickMs = 0L;
     private boolean renderLoopScheduled = false;
     private boolean isPaused = false;
@@ -244,8 +273,9 @@ public class ArenaLiveEngineView extends View {
         this.ctx = context;
         this.prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         this.cfg.load(prefs);
+        loadAttractStats();
         this.dictMgr = new DictManager(prefs);
-        this.feedback = new FeedbackController(context, cfg);
+        this.feedback = new FeedbackController(context, cfg, mainHandler);
         this.telemetry = new TelemetryBridge(this);
 
         pText.setTypeface(Typeface.DEFAULT_BOLD);
@@ -253,27 +283,41 @@ public class ArenaLiveEngineView extends View {
         pEdit.setStyle(Paint.Style.STROKE);
         pEdit.setStrokeWidth(4f);
 
-        setClickable(false);
+        setClickable(isOverlayInterceptingTouch());
         setFocusable(false);
         instance = this;
+    }
+
+    /**
+     * 供 SDLActivity.dispatchTouchEvent 查询：当前是否需要本层独占触摸（可视化编辑或观战锁屏）
+     */
+    public boolean isOverlayInterceptingTouch() {
+        return isEditMode || (cfg.attractEnabled && cfg.attractLockExit);
+    }
+
+    private boolean isEffectivePixelCopyMode() {
+        return cfg.ambilightSourceMode == 1 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O;
     }
 
     public void attachToRoot(ViewGroup root, View layerAbove) {
         this.hostRoot = root;
         this.anchorAboveSurface = layerAbove;
+        setClickable(isOverlayInterceptingTouch());
         syncLayerOrder();
         ensureProbeIfNeeded();
         if (cfg.ttsEnabled) feedback.warmupTts();
         if (cfg.hasAnyProbeEnabled()) telemetry.start();
         scheduleRenderIfNeeded();
+        updateKeepScreenOnFlag();
     }
 
     public void syncLayerOrder() {
         if (hostRoot == null) return;
         mainHandler.post(() -> {
-            if (isEditMode) {
+            if (hostRoot == null) return;
+            if (isOverlayInterceptingTouch()) {
                 bringToFront();
-                if (editPanelBar != null) editPanelBar.bringToFront();
+                if (isEditMode && editPanelBar != null) editPanelBar.bringToFront();
             } else {
                 // 保持位于 mSurface 之上、mLayout (虚拟手柄) 之下，绝不挡按键
                 int targetIdx = hostRoot.indexOfChild(anchorAboveSurface);
@@ -291,6 +335,8 @@ public class ArenaLiveEngineView extends View {
         if (gameBasePath != null && !gameBasePath.isEmpty()) {
             ensureProbeIfNeeded(gameBasePath);
         }
+        setClickable(isOverlayInterceptingTouch());
+        syncLayerOrder();
         if (cfg.ttsEnabled) feedback.warmupTts();
         if (cfg.hasAnyProbeEnabled()) telemetry.start();
         scheduleRenderIfNeeded();
@@ -309,6 +355,7 @@ public class ArenaLiveEngineView extends View {
         isPaused = true;
         renderLoopScheduled = false;
         mainHandler.removeCallbacks(renderTick);
+        mainHandler.removeCallbacks(attractExitRunnable);
         telemetry.stop();
         feedback.stopTts();
     }
@@ -317,12 +364,13 @@ public class ArenaLiveEngineView extends View {
         isPaused = true;
         renderLoopScheduled = false;
         mainHandler.removeCallbacks(renderTick);
+        mainHandler.removeCallbacks(attractExitRunnable);
         telemetry.stop();
         feedback.release();
-        if (sampleBmp != null && !sampleBmp.isRecycled()) {
+        if (!colorSampleInFlight && sampleBmp != null && !sampleBmp.isRecycled()) {
             sampleBmp.recycle();
-            sampleBmp = null;
         }
+        sampleBmp = null;
         if (instance == this) instance = null;
     }
 
@@ -344,9 +392,32 @@ public class ArenaLiveEngineView extends View {
                 if (w == null) return;
                 if (cfg.attractEnabled && cfg.attractKeepScreenOn) {
                     w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                } else {
+                    w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 }
             } catch (Throwable ignored) {}
         });
+    }
+
+    private void loadAttractStats() {
+        String raw = prefs.getString(KEY_ATTRACT_STATS, "");
+        if (raw == null || raw.isEmpty()) return;
+        try {
+            JSONObject o = new JSONObject(raw);
+            winStreakCount = o.optInt("cnt", 0);
+            winStreakChar = o.optString("chr", "");
+            lastMatchReport = o.optString("rep", "等待首场对决...");
+        } catch (Exception ignored) {}
+    }
+
+    private void saveAttractStats() {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("cnt", winStreakCount);
+            o.put("chr", winStreakChar);
+            o.put("rep", lastMatchReport);
+            prefs.edit().putString(KEY_ATTRACT_STATS, o.toString()).commit();
+        } catch (Exception ignored) {}
     }
 
     public static void openSettingsFromMenu(Context context) {
@@ -367,7 +438,7 @@ public class ArenaLiveEngineView extends View {
 
     private void updateAnimations(long now, float dtSec) {
         // 1. 零脚本屏幕边缘取色（仅在开启取色模式且处于安卓 8.0+ 时执行，每 150ms 异步采样一次）
-        if (cfg.ambilightEnabled && cfg.ambilightSourceMode == 1 && now - lastColorSampleAt >= 150L) {
+        if (cfg.ambilightEnabled && isEffectivePixelCopyMode() && now - lastColorSampleAt >= 150L) {
             lastColorSampleAt = now;
             requestEdgeColorSample();
         }
@@ -375,16 +446,16 @@ public class ArenaLiveEngineView extends View {
         // 2. 更新弹幕位置
         int viewW = getWidth();
         int viewH = getHeight();
-        if (viewW > 0 && viewH > 0) {
-            RectF dmBox = cfg.getPixelRect(cfg.getActiveBucket(gameLogicW, gameLogicH).danmakuRect, viewW, viewH);
+        if (viewW > 0 && viewH > 0 && !activeDanmaku.isEmpty()) {
+            cfg.fillPixelRect(cfg.getActiveBucket(gameLogicW, gameLogicH).danmakuRect, viewW, viewH, tmpDmBox);
             float basePxPerSec = Math.max(40f, cfg.danmakuSpeed * 42f * (viewW / 1920f));
+            pText.setTextSize(spToPx(cfg.danmakuTextSizeSp));
             Iterator<DanmakuItem> it = activeDanmaku.iterator();
             while (it.hasNext()) {
                 DanmakuItem d = it.next();
                 d.x -= basePxPerSec * d.speedFactor * dtSec;
-                pText.setTextSize(spToPx(cfg.danmakuTextSizeSp));
                 float tw = pText.measureText(d.text);
-                if (d.x + tw < dmBox.left - 40f || now - d.birthAt > 18000L) {
+                if (d.x + tw < tmpDmBox.left - 40f || now - d.birthAt > 18000L) {
                     it.remove();
                 }
             }
@@ -399,16 +470,23 @@ public class ArenaLiveEngineView extends View {
             viewerCount = Math.max(300, Math.min(999999, viewerCount + drift));
         }
 
-        // 4. 冷场闲聊弹幕
+        // 4. 冷场闲聊弹幕（仅真实开打中 roundState == 2 且已接收到角色）
         if (cfg.danmakuEnabled && cfg.evtIdle && roundState == 2 && now - lastIdleChatAt > 9000L) {
             lastIdleChatAt = now;
             emitEvent("idle", null, false);
         }
 
-        // 5. 观战电视滚动条位移
-        if (cfg.attractEnabled && cfg.attractShowTicker) {
-            tickerOffset += 70f * dtSec;
-            if (tickerOffset > 2800f) tickerOffset = 0f;
+        // 5. 观战电视滚动条位移 + 电量/时钟缓存刷新 + 自动换场触发（解耦新闻条开关）
+        if (cfg.attractEnabled) {
+            if (cfg.attractShowTicker) {
+                tickerOffset += 70f * dtSec;
+                if (tickerOffset > 2800f) tickerOffset = 0f;
+                if (now - lastStatusCacheAt >= 15000L || lastStatusCacheAt == 0L) {
+                    lastStatusCacheAt = now;
+                    cachedBatteryPct = getBatteryPercent();
+                    cachedClockStr = clockFmt.format(new Date());
+                }
+            }
             if (nextAttractLaunchAt > 0 && now >= nextAttractLaunchAt) {
                 nextAttractLaunchAt = 0L;
                 launchNextAttractMatch();
@@ -420,18 +498,24 @@ public class ArenaLiveEngineView extends View {
         if (colorSampleInFlight || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
         SurfaceView sv = SDLActivity.mSurface;
         if (sv == null || sv.getWidth() <= 0 || sv.getHeight() <= 0) return;
+        SurfaceHolder holder = sv.getHolder();
+        if (holder == null) return;
+        Surface surface = holder.getSurface();
+        if (surface == null || !surface.isValid()) return;
+
         if (sampleBmp == null || sampleBmp.isRecycled()) {
             sampleBmp = Bitmap.createBitmap(16, 9, Bitmap.Config.ARGB_8888);
         }
+        final Bitmap targetBmp = sampleBmp;
         colorSampleInFlight = true;
         try {
-            PixelCopy.request(sv, sampleBmp, result -> {
+            PixelCopy.request(sv, targetBmp, result -> {
                 colorSampleInFlight = false;
-                if (result == PixelCopy.SUCCESS && sampleBmp != null && !sampleBmp.isRecycled()) {
-                    sampledLeftColor = averageEdgeColor(sampleBmp, 0, 2, 1, 8);
-                    sampledRightColor = averageEdgeColor(sampleBmp, 13, 15, 1, 8);
-                    sampledTopColor = averageEdgeColor(sampleBmp, 3, 12, 0, 1);
-                    sampledBottomColor = averageEdgeColor(sampleBmp, 3, 12, 7, 8);
+                if (result == PixelCopy.SUCCESS && targetBmp != null && !targetBmp.isRecycled() && !isPaused) {
+                    sampledLeftColor = averageEdgeColor(targetBmp, 0, 2, 1, 8);
+                    sampledRightColor = averageEdgeColor(targetBmp, 13, 15, 1, 8);
+                    sampledTopColor = averageEdgeColor(targetBmp, 3, 12, 0, 1);
+                    sampledBottomColor = averageEdgeColor(targetBmp, 3, 12, 7, 8);
                 }
             }, mainHandler);
         } catch (Throwable t) {
@@ -442,9 +526,12 @@ public class ArenaLiveEngineView extends View {
     private int averageEdgeColor(Bitmap b, int x0, int x1, int y0, int y1) {
         long r = 0, g = 0, bl = 0;
         int cnt = 0;
+        int maxX = b.getWidth() - 1;
+        int maxY = b.getHeight() - 1;
         for (int y = y0; y <= y1; y++) {
+            int cy = Math.min(maxY, y);
             for (int x = x0; x <= x1; x++) {
-                int c = b.getPixel(Math.min(b.getWidth() - 1, x), Math.min(b.getHeight() - 1, y));
+                int c = b.getPixel(Math.min(maxX, x), cy);
                 r += Color.red(c);
                 g += Color.green(c);
                 bl += Color.blue(c);
@@ -469,7 +556,7 @@ public class ArenaLiveEngineView extends View {
         long now = SystemClock.uptimeMillis();
         ArenaConfig.LayoutBucket bucket = cfg.getActiveBucket(gameLogicW, gameLogicH);
 
-        // 防烧屏微位移（仅观战电视开启时）
+        // 防烧屏微位移（仅观战电视开启且非编辑态时）
         float driftX = 0f, driftY = 0f;
         if (cfg.attractEnabled && cfg.attractAntiBurnIn && !isEditMode) {
             driftX = (float) Math.sin(now / 15000.0) * 3f;
@@ -484,22 +571,24 @@ public class ArenaLiveEngineView extends View {
         canvas.save();
         canvas.translate(driftX, driftY);
 
-        // 2. 实时弹幕 / 黑边竖版聊天室
-        if (cfg.danmakuEnabled) {
-            RectF dmBox = cfg.getPixelRect(bucket.danmakuRect, w, h);
+        // 2. 实时弹幕 / 黑边竖版聊天室（编辑模式下也允许预览试播效果）
+        if (cfg.danmakuEnabled || isEditMode) {
+            cfg.fillPixelRect(bucket.danmakuRect, w, h, tmpDmBox);
             if (cfg.danmakuLayoutMode == 1) {
-                drawVerticalChatRoom(canvas, dmBox);
+                drawVerticalChatRoom(canvas, tmpDmBox);
             } else {
-                drawHorizontalDanmaku(canvas, dmBox);
+                drawHorizontalDanmaku(canvas, tmpDmBox);
             }
-            if (cfg.liveShowHeader) {
-                drawLiveHeader(canvas, cfg.getPixelRect(bucket.headerRect, w, h));
+            if (cfg.liveShowHeader && (cfg.danmakuEnabled || isEditMode)) {
+                cfg.fillPixelRect(bucket.headerRect, w, h, tmpHdrBox);
+                drawLiveHeader(canvas, tmpHdrBox);
             }
-            if (cfg.liveShowWinBar) {
-                drawWinRateBar(canvas, cfg.getPixelRect(bucket.winBarRect, w, h));
+            if (cfg.liveShowWinBar && (cfg.danmakuEnabled || isEditMode)) {
+                cfg.fillPixelRect(bucket.winBarRect, w, h, tmpWinBox);
+                drawWinRateBar(canvas, tmpWinBox);
             }
             if (cfg.liveShowGift && now < giftBannerUntil && !giftBannerText.isEmpty()) {
-                drawGiftBanner(canvas, w, h, now);
+                drawGiftBanner(canvas, w, h);
             }
             if (cfg.liveShowMvp && now < pinnedMvpUntil && !pinnedMvpText.isEmpty()) {
                 drawPinnedMvp(canvas, w, h);
@@ -507,8 +596,9 @@ public class ArenaLiveEngineView extends View {
         }
 
         // 3. 观战电视底部滚动条
-        if (cfg.attractEnabled && cfg.attractShowTicker) {
-            drawAttractTicker(canvas, cfg.getPixelRect(bucket.tickerRect, w, h));
+        if ((cfg.attractEnabled && cfg.attractShowTicker) || (isEditMode && selectedEditTarget == EDIT_TICKER)) {
+            cfg.fillPixelRect(bucket.tickerRect, w, h, tmpTkrBox);
+            drawAttractTicker(canvas, tmpTkrBox);
         }
 
         canvas.restore();
@@ -520,12 +610,14 @@ public class ArenaLiveEngineView extends View {
     }
 
     private void drawAmbilight(Canvas canvas, int w, int h, long now, ArenaConfig.LayoutBucket bucket) {
-        RectF box = cfg.getPixelRect(bucket.ambilightRect, w, h);
-        float bw = dpToPx(cfg.ambilightEdgeWidthDp);
+        cfg.fillPixelRect(bucket.ambilightRect, w, h, tmpAmbBox);
+        RectF box = tmpAmbBox;
+        float bw = Math.max(2f, dpToPx(cfg.ambilightEdgeWidthDp));
         int baseAlpha = Math.max(0, Math.min(255, Math.round(255f * (cfg.ambilightAlpha / 100f))));
 
         int leftC, rightC, topC, bottomC;
-        if (cfg.ambilightSourceMode == 1) {
+        boolean usePixelCopy = isEffectivePixelCopyMode();
+        if (usePixelCopy) {
             leftC = sampledLeftColor;
             rightC = sampledRightColor;
             topC = sampledTopColor;
@@ -535,8 +627,10 @@ public class ArenaLiveEngineView extends View {
             rightC = cfg.p2Color;
             topC = blendColor(leftC, rightC, 0.5f);
             bottomC = blendColor(rightC, leftC, 0.5f);
+        }
 
-            // 高连击升温渐变
+        // 状态联动叠加：Lua 模式下常驻生效，可视化编辑模式下无论哪种源都允许试播预览
+        if (!usePixelCopy || isEditMode) {
             if (cfg.ambComboHeat && currentCombo >= 5) {
                 float heat = Math.min(1f, (currentCombo - 4) / 20f);
                 int hot = Color.rgb(255, (int) (180 * (1f - heat) + 40 * heat), 0);
@@ -544,13 +638,11 @@ public class ArenaLiveEngineView extends View {
                 rightC = blendColor(rightC, hot, heat * 0.75f);
                 topC = blendColor(topC, hot, heat * 0.85f);
             }
-            // 满气/爆气流光
             if (cfg.ambFullPower && (p1Power >= 3000 || p2Power >= 3000)) {
                 float wave = 0.5f + 0.5f * (float) Math.sin(now / 180.0);
                 if (p1Power >= 3000) leftC = blendColor(leftC, Color.parseColor("#FFD54F"), 0.55f * wave + 0.25f);
                 if (p2Power >= 3000) rightC = blendColor(rightC, Color.parseColor("#FFD54F"), 0.55f * wave + 0.25f);
             }
-            // 丝血心跳红脉动
             if (cfg.ambLowHpPulse) {
                 float p1Ratio = p1LifeMax > 0 ? (float) p1Life / p1LifeMax : 1f;
                 float p2Ratio = p2LifeMax > 0 ? (float) p2Life / p2LifeMax : 1f;
@@ -596,17 +688,27 @@ public class ArenaLiveEngineView extends View {
         int aLeft = Color.argb(baseAlpha, Color.red(leftC), Color.green(leftC), Color.blue(leftC));
         int aRight = Color.argb(baseAlpha, Color.red(rightC), Color.green(rightC), Color.blue(rightC));
 
-        // 顶部渐变光带
-        pFill.setShader(new LinearGradient(box.left, box.top, box.left, box.top + bw, aTop, Color.TRANSPARENT, Shader.TileMode.CLAMP));
+        boolean needRebuild = (shTop == null)
+                || aTop != cachedATop || aBot != cachedABot || aLeft != cachedALeft || aRight != cachedARight
+                || box.left != cachedAmbL || box.top != cachedAmbT || box.right != cachedAmbR || box.bottom != cachedAmbB
+                || bw != cachedAmbBw;
+        if (needRebuild) {
+            shTop = new LinearGradient(box.left, box.top, box.left, box.top + bw, aTop, Color.TRANSPARENT, Shader.TileMode.CLAMP);
+            shBot = new LinearGradient(box.left, box.bottom, box.left, box.bottom - bw, aBot, Color.TRANSPARENT, Shader.TileMode.CLAMP);
+            shLeft = new LinearGradient(box.left, box.top, box.left + bw, box.top, aLeft, Color.TRANSPARENT, Shader.TileMode.CLAMP);
+            shRight = new LinearGradient(box.right, box.top, box.right - bw, box.top, aRight, Color.TRANSPARENT, Shader.TileMode.CLAMP);
+            cachedATop = aTop; cachedABot = aBot; cachedALeft = aLeft; cachedARight = aRight;
+            cachedAmbL = box.left; cachedAmbT = box.top; cachedAmbR = box.right; cachedAmbB = box.bottom;
+            cachedAmbBw = bw;
+        }
+
+        pFill.setShader(shTop);
         canvas.drawRect(box.left, box.top, box.right, box.top + bw, pFill);
-        // 底部渐变光带
-        pFill.setShader(new LinearGradient(box.left, box.bottom, box.left, box.bottom - bw, aBot, Color.TRANSPARENT, Shader.TileMode.CLAMP));
+        pFill.setShader(shBot);
         canvas.drawRect(box.left, box.bottom - bw, box.right, box.bottom, pFill);
-        // 左侧渐变光带
-        pFill.setShader(new LinearGradient(box.left, box.top, box.left + bw, box.top, aLeft, Color.TRANSPARENT, Shader.TileMode.CLAMP));
+        pFill.setShader(shLeft);
         canvas.drawRect(box.left, box.top, box.left + bw, box.bottom, pFill);
-        // 右侧渐变光带
-        pFill.setShader(new LinearGradient(box.right, box.top, box.right - bw, box.top, aRight, Color.TRANSPARENT, Shader.TileMode.CLAMP));
+        pFill.setShader(shRight);
         canvas.drawRect(box.right - bw, box.top, box.right, box.bottom, pFill);
         pFill.setShader(null);
     }
@@ -622,7 +724,8 @@ public class ArenaLiveEngineView extends View {
         float rowH = box.height() / rows;
         int alpha = Math.max(30, Math.min(255, Math.round(255f * (cfg.danmakuAlpha / 100f))));
 
-        for (DanmakuItem d : activeDanmaku) {
+        for (int i = 0; i < activeDanmaku.size(); i++) {
+            DanmakuItem d = activeDanmaku.get(i);
             float y = box.top + (d.row % rows + 0.72f) * rowH;
             int col = Color.argb(alpha, Color.red(d.color), Color.green(d.color), Color.blue(d.color));
             pText.setColor(col);
@@ -683,11 +786,14 @@ public class ArenaLiveEngineView extends View {
         pFill.setColor(Color.parseColor("#FF2E63"));
         canvas.drawCircle(box.left + dotR * 2.2f, box.centerY(), dotR, pFill);
 
+        canvas.save();
+        canvas.clipRect(box);
         pText.setTextAlign(Paint.Align.LEFT);
         pText.setTextSize(Math.max(16f, box.height() * 0.42f));
         pText.setColor(Color.WHITE);
         String txt = "LIVE · " + viewerCount + " 人气  |  " + p1Name + " VS " + p2Name;
         canvas.drawText(txt, box.left + dotR * 4.2f, box.centerY() + pText.getTextSize() * 0.34f, pText);
+        canvas.restore();
     }
 
     private void drawWinRateBar(Canvas canvas, RectF box) {
@@ -712,7 +818,7 @@ public class ArenaLiveEngineView extends View {
         pText.clearShadowLayer();
     }
 
-    private void drawGiftBanner(Canvas canvas, int w, int h, long now) {
+    private void drawGiftBanner(Canvas canvas, int w, int h) {
         float wBar = w * 0.48f;
         float hBar = dpToPx(34f);
         tmpRect.set((w - wBar) / 2f, h * 0.19f, (w + wBar) / 2f, h * 0.19f + hBar);
@@ -750,10 +856,9 @@ public class ArenaLiveEngineView extends View {
         pStroke.setStrokeWidth(2f);
         canvas.drawLine(box.left, box.top, box.right, box.top, pStroke);
 
-        int batPct = getBatteryPercent();
-        String timeStr = clockFmt.format(new Date());
         String streak = winStreakCount > 0 ? ("连胜王: " + winStreakChar + " (" + winStreakCount + "连胜)") : "连胜王: 虚位以待";
-        String msg = "📺 观战电视  |  " + streak + "  |  上场战报: " + lastMatchReport + "  |  " + timeStr + "  电量" + batPct + "%   •   ";
+        String msg = "📺 观战电视  |  " + streak + "  |  上场战报: " + lastMatchReport
+                + "  |  " + cachedClockStr + "  电量" + cachedBatteryPct + "%   •   ";
 
         canvas.save();
         canvas.clipRect(box);
@@ -773,11 +878,16 @@ public class ArenaLiveEngineView extends View {
         pFill.setColor(Color.argb(55, 0, 0, 0));
         canvas.drawRect(0, 0, w, h, pFill);
 
-        drawOneGuide(canvas, cfg.getPixelRect(b.ambilightRect, w, h), "✨ 氛围灯框体", Color.parseColor("#00E5FF"), selectedEditTarget == EDIT_AMBILIGHT);
-        drawOneGuide(canvas, cfg.getPixelRect(b.danmakuRect, w, h), "💬 弹幕/聊天区", Color.parseColor("#FFEB3B"), selectedEditTarget == EDIT_DANMAKU);
-        drawOneGuide(canvas, cfg.getPixelRect(b.headerRect, w, h), "📺 人气标题栏", Color.parseColor("#FF4081"), selectedEditTarget == EDIT_HEADER);
-        drawOneGuide(canvas, cfg.getPixelRect(b.winBarRect, w, h), "⚖️ 胜率对比条", Color.parseColor("#4CAF50"), selectedEditTarget == EDIT_WINBAR);
-        drawOneGuide(canvas, cfg.getPixelRect(b.tickerRect, w, h), "📰 观战新闻条", Color.parseColor("#FF9800"), selectedEditTarget == EDIT_TICKER);
+        cfg.fillPixelRect(b.ambilightRect, w, h, tmpEditBox);
+        drawOneGuide(canvas, tmpEditBox, "✨ 氛围灯框体", Color.parseColor("#00E5FF"), selectedEditTarget == EDIT_AMBILIGHT);
+        cfg.fillPixelRect(b.danmakuRect, w, h, tmpEditBox);
+        drawOneGuide(canvas, tmpEditBox, "💬 弹幕/聊天区", Color.parseColor("#FFEB3B"), selectedEditTarget == EDIT_DANMAKU);
+        cfg.fillPixelRect(b.headerRect, w, h, tmpEditBox);
+        drawOneGuide(canvas, tmpEditBox, "📺 人气标题栏", Color.parseColor("#FF4081"), selectedEditTarget == EDIT_HEADER);
+        cfg.fillPixelRect(b.winBarRect, w, h, tmpEditBox);
+        drawOneGuide(canvas, tmpEditBox, "⚖️ 胜率对比条", Color.parseColor("#4CAF50"), selectedEditTarget == EDIT_WINBAR);
+        cfg.fillPixelRect(b.tickerRect, w, h, tmpEditBox);
+        drawOneGuide(canvas, tmpEditBox, "📰 观战新闻条", Color.parseColor("#FF9800"), selectedEditTarget == EDIT_TICKER);
     }
 
     private void drawOneGuide(Canvas canvas, RectF r, String label, int color, boolean selected) {
@@ -785,7 +895,6 @@ public class ArenaLiveEngineView extends View {
         pEdit.setStrokeWidth(selected ? 6f : 3f);
         canvas.drawRect(r, pEdit);
         if (selected) {
-            // 四边中点拖拽手柄
             float hr = 14f;
             pFill.setShader(null);
             pFill.setColor(color);
@@ -818,7 +927,7 @@ public class ArenaLiveEngineView extends View {
 
     public void exitVisualEditMode() {
         isEditMode = false;
-        setClickable(false);
+        setClickable(cfg.attractEnabled && cfg.attractLockExit);
         setFocusable(false);
         cfg.save(prefs);
         if (editPanelBar != null && hostRoot != null) {
@@ -843,7 +952,9 @@ public class ArenaLiveEngineView extends View {
         int pad = (int) dpToPx(8f);
         bar.setPadding(pad, pad, pad, pad);
 
-        // 第一行：目标框切换 + 折叠 + 完成
+        // 第一行（带横向滚动防小屏截断）：目标框切换 + 折叠 + 完成
+        HorizontalScrollView hsv1 = new HorizontalScrollView(ctx);
+        hsv1.setHorizontalScrollBarEnabled(false);
         LinearLayout row1 = new LinearLayout(ctx);
         row1.setOrientation(LinearLayout.HORIZONTAL);
         row1.setGravity(Gravity.CENTER_VERTICAL);
@@ -860,49 +971,74 @@ public class ArenaLiveEngineView extends View {
         Button doneBtn = makeMiniBtn("✓ 保存退出", "#2E7D32");
         doneBtn.setOnClickListener(v -> exitVisualEditMode());
         row1.addView(doneBtn);
-        bar.addView(row1);
+        hsv1.addView(row1);
+        bar.addView(hsv1);
 
         if (!isEditPanelCollapsed) {
-            // 第二行：一键吸附 + 现场试播
+            // 第二行（带横向滚动防小屏截断）：一键吸附 + 现场试播
+            HorizontalScrollView hsv2 = new HorizontalScrollView(ctx);
+            hsv2.setHorizontalScrollBarEnabled(false);
             LinearLayout row2 = new LinearLayout(ctx);
             row2.setOrientation(LinearLayout.HORIZONTAL);
             row2.setPadding(0, (int) dpToPx(6f), 0, 0);
 
             Button snapFull = makeMiniBtn("📱 吸手机全屏", "#455A64");
-            snapFull.setOnClickListener(v -> { applySnapMode(0); });
+            snapFull.setOnClickListener(v -> applySnapMode(0));
             row2.addView(snapFull);
 
             Button snapGame = makeMiniBtn("🖥️ 吸游戏边缘", "#455A64");
-            snapGame.setOnClickListener(v -> { applySnapMode(1); });
+            snapGame.setOnClickListener(v -> applySnapMode(1));
             row2.addView(snapGame);
 
             Button testLow = makeMiniBtn("🩸 丝血", "#C62828");
-            testLow.setOnClickListener(v -> { p1LowTriggered = !p1LowTriggered; p1Life = p1LowTriggered ? 120 : 1000; invalidate(); });
+            testLow.setOnClickListener(v -> {
+                p1LowTriggered = !p1LowTriggered;
+                p1Alive = 1;
+                p1Life = p1LowTriggered ? Math.max(1, p1LifeMax / 8) : p1LifeMax;
+                invalidate();
+            });
             row2.addView(testLow);
 
             Button testPow = makeMiniBtn("⚡ 满气", "#F9A825");
-            testPow.setOnClickListener(v -> { p1Power = (p1Power >= 3000) ? 0 : 3000; invalidate(); });
+            testPow.setOnClickListener(v -> {
+                p1Power = (p1Power >= 3000) ? 0 : 3000;
+                invalidate();
+            });
             row2.addView(testPow);
 
             Button testSuper = makeMiniBtn("💥 超杀", "#6A1B9A");
-            testSuper.setOnClickListener(v -> { superFlashUntil = SystemClock.uptimeMillis() + 500L; emitEvent("super", null, true); });
+            testSuper.setOnClickListener(v -> {
+                superFlashUntil = SystemClock.uptimeMillis() + 500L;
+                emitEvent("super", null, true);
+                invalidate();
+            });
             row2.addView(testSuper);
 
             Button testKo = makeMiniBtn("🏆 KO", "#AD1457");
-            testKo.setOnClickListener(v -> { koFlashUntil = SystemClock.uptimeMillis() + 700L; emitEvent("ko_fast", null, true); });
+            testKo.setOnClickListener(v -> {
+                koFlashUntil = SystemClock.uptimeMillis() + 700L;
+                emitEvent("ko_fast", null, true);
+                invalidate();
+            });
             row2.addView(testKo);
 
             Button testDm = makeMiniBtn("💬 试弹幕", "#00838F");
-            testDm.setOnClickListener(v -> { emitEvent("combo", "12", false); });
+            testDm.setOnClickListener(v -> {
+                emitEvent("combo", "12", false);
+                invalidate();
+            });
             row2.addView(testDm);
 
-            bar.addView(row2);
+            hsv2.addView(row2);
+            bar.addView(hsv2);
         }
 
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
         lp.bottomMargin = (int) dpToPx(10f);
+        lp.leftMargin = (int) dpToPx(10f);
+        lp.rightMargin = (int) dpToPx(10f);
         editPanelBar = bar;
         hostRoot.addView(bar, lp);
         bar.bringToFront();
@@ -917,7 +1053,6 @@ public class ArenaLiveEngineView extends View {
             cfg.ambilightAlignMode = 0;
             Toast.makeText(ctx, L("已吸附到手机物理全屏边缘"), Toast.LENGTH_SHORT).show();
         } else {
-            // 计算游戏画面居中后的归一化矩形（默认 4:3，若探针报了逻辑分辨率则精确计算）
             float gameAspect = (gameLogicW > 0 && gameLogicH > 0) ? (float) gameLogicW / gameLogicH : (4f / 3f);
             float screenAspect = (float) w / h;
             if (screenAspect > gameAspect) {
@@ -938,20 +1073,15 @@ public class ArenaLiveEngineView extends View {
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
-        // 观战电视锁屏：长按 2 秒退出观战电视
+        // 观战电视锁屏：定时 Handler 长按 2 秒退出（静止按住即可触发）
         if (!isEditMode && cfg.attractEnabled && cfg.attractLockExit) {
-            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                attractHoldDownAt = SystemClock.uptimeMillis();
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
                 attractHoldTriggered = false;
-            } else if (event.getActionMasked() == MotionEvent.ACTION_MOVE && !attractHoldTriggered) {
-                if (SystemClock.uptimeMillis() - attractHoldDownAt > 2000L) {
-                    attractHoldTriggered = true;
-                    cfg.attractEnabled = false;
-                    cfg.save(prefs);
-                    setClickable(false);
-                    Toast.makeText(ctx, L("已退出挂机观战电视模式"), Toast.LENGTH_SHORT).show();
-                    invalidate();
-                }
+                mainHandler.removeCallbacks(attractExitRunnable);
+                mainHandler.postDelayed(attractExitRunnable, 2000L);
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                mainHandler.removeCallbacks(attractExitRunnable);
             }
             return true;
         }
@@ -961,7 +1091,8 @@ public class ArenaLiveEngineView extends View {
         if (w <= 0 || h <= 0) return true;
         ArenaConfig.LayoutBucket bucket = cfg.getActiveBucket(gameLogicW, gameLogicH);
         RectF norm = getNormRectForTarget(bucket, selectedEditTarget);
-        RectF px = cfg.getPixelRect(norm, w, h);
+        cfg.fillPixelRect(norm, w, h, tmpEditBox);
+        RectF px = tmpEditBox;
 
         float x = event.getX(), y = event.getY();
         switch (event.getActionMasked()) {
@@ -969,7 +1100,7 @@ public class ArenaLiveEngineView extends View {
                 dragStartX = x;
                 dragStartY = y;
                 dragOrigNorm.set(norm);
-                float hit = dpToPx(22f);
+                float hit = dpToPx(24f);
                 if (Math.hypot(x - px.left, y - px.centerY()) < hit) dragMode = 1;
                 else if (Math.hypot(x - px.right, y - px.centerY()) < hit) dragMode = 3;
                 else if (Math.hypot(x - px.centerX(), y - px.top) < hit) dragMode = 2;
@@ -1019,11 +1150,13 @@ public class ArenaLiveEngineView extends View {
     }
 
     // =========================================================================
-    // 战局事件驱动（Java 端差分计算，彻底减少对官方 Lua API 的依赖）
+    // 战局事件驱动（Java 端差分计算，抗官方 Lua 变动）
     // =========================================================================
 
     private void onTelemetryFrame(JSONObject obj) {
         int prevP1Life = p1Life, prevP2Life = p2Life;
+        int prevP1LifeMax = p1LifeMax, prevP2LifeMax = p2LifeMax;
+        String prevP1Name = p1Name, prevP2Name = p2Name;
         int prevP1Alive = p1Alive, prevP2Alive = p2Alive;
         int prevRoundState = roundState;
 
@@ -1033,10 +1166,12 @@ public class ArenaLiveEngineView extends View {
             gameLogicW = gw;
             gameLogicH = gh;
         }
-        roundState = obj.optInt("rs", roundState);
+        roundState = obj.optInt("rs", 0);
+        int matchOver = obj.optInt("mo", -1);
 
         JSONArray ps = obj.optJSONArray("p");
-        if (ps != null) {
+        boolean hasFighters = (ps != null && ps.length() > 0);
+        if (hasFighters) {
             for (int i = 0; i < ps.length(); i++) {
                 JSONObject p = ps.optJSONObject(i);
                 if (p == null) continue;
@@ -1046,23 +1181,33 @@ public class ArenaLiveEngineView extends View {
                     p1Life = p.optInt("l", p1Life);
                     p1LifeMax = Math.max(1, p.optInt("m", p1LifeMax));
                     p1Power = p.optInt("pw", p1Power);
-                    p1Alive = p.optInt("a", p1Alive);
+                    int a = p.optInt("a", p1Alive);
+                    p1Alive = (roundState >= 2 && p1Life <= 0) ? 0 : a;
                 } else if (pn == 2) {
                     p2Name = p.optString("n", p2Name);
                     p2Life = p.optInt("l", p2Life);
                     p2LifeMax = Math.max(1, p.optInt("m", p2LifeMax));
                     p2Power = p.optInt("pw", p2Power);
-                    p2Alive = p.optInt("a", p2Alive);
+                    int a = p.optInt("a", p2Alive);
+                    p2Alive = (roundState >= 2 && p2Life <= 0) ? 0 : a;
                 }
             }
         }
+        if (!hasFighters) {
+            roundState = 0;
+            return;
+        }
 
         long now = SystemClock.uptimeMillis();
+        boolean rosterOrMaxChanged = !p1Name.equals(prevP1Name) || !p2Name.equals(prevP2Name)
+                || p1LifeMax != prevP1LifeMax || p2LifeMax != prevP2LifeMax;
+        boolean justStartedRound = (prevRoundState != 2 && roundState == 2);
 
-        // 开局
-        if (prevRoundState != 2 && roundState == 2) {
+        // 开局重置（同时取消未到期的观战切场倒计时，防止多局制被中途切走）
+        if (justStartedRound) {
             roundStartAt = now;
             matchFinishedHandled = false;
+            nextAttractLaunchAt = 0L;
             currentCombo = 0;
             p1LowTriggered = p2LowTriggered = false;
             p1FullPowTriggered = p2FullPowTriggered = false;
@@ -1070,31 +1215,32 @@ public class ArenaLiveEngineView extends View {
             emitEvent("start", null, false);
         }
 
-        // 扣血与连击推算（纯 Java 端差分）
-        int dmg1 = Math.max(0, prevP1Life - p1Life);
-        int dmg2 = Math.max(0, prevP2Life - p2Life);
-        int dmg = Math.max(dmg1, dmg2);
-        if (dmg > 0 && roundState == 2) {
-            lastHitDmg = dmg;
-            if (now - lastHitAt < 900L) currentCombo++;
-            else currentCombo = 1;
-            lastHitAt = now;
+        // 扣血与连击推算（开局切换帧或换人帧跳过差分，杜绝误报大伤害）
+        if (!justStartedRound && !rosterOrMaxChanged) {
+            int dmg1 = Math.max(0, prevP1Life - p1Life);
+            int dmg2 = Math.max(0, prevP2Life - p2Life);
+            int dmg = Math.max(dmg1, dmg2);
+            if (dmg > 0 && roundState == 2) {
+                lastHitDmg = dmg;
+                if (now - lastHitAt < 900L) currentCombo++;
+                else currentCombo = 1;
+                lastHitAt = now;
 
-            // 4D 震动
-            boolean hitAffectsP1 = dmg1 > 0;
-            if (cfg.vib4dEnabled && cfg.vibHit && (!cfg.vibOnlyP1 || hitAffectsP1) && !(cfg.vibMuteInAttract && cfg.attractEnabled)) {
-                int maxHp = hitAffectsP1 ? p1LifeMax : p2LifeMax;
-                float pct = (float) dmg / Math.max(1, maxHp);
-                feedback.vibrateHit(pct);
-            }
+                boolean hitAffectsP1 = dmg1 > 0;
+                if (cfg.vib4dEnabled && cfg.vibHit && (!cfg.vibOnlyP1 || hitAffectsP1) && !(cfg.vibMuteInAttract && cfg.attractEnabled)) {
+                    int maxHp = hitAffectsP1 ? p1LifeMax : p2LifeMax;
+                    float pct = (float) dmg / Math.max(1, maxHp);
+                    feedback.vibrateHit(pct);
+                }
 
-            if (dmg >= 220 && cfg.evtBigDmg) {
-                emitEvent("big_dmg", String.valueOf(dmg), false);
-            } else if (currentCombo >= 6 && cfg.evtCombo && currentCombo % 4 == 0) {
-                emitEvent("combo", String.valueOf(currentCombo), false);
+                if (dmg >= 220 && cfg.evtBigDmg) {
+                    emitEvent("big_dmg", String.valueOf(dmg), false);
+                } else if (currentCombo >= 6 && cfg.evtCombo && currentCombo % 4 == 0) {
+                    emitEvent("combo", String.valueOf(currentCombo), false);
+                }
+            } else if (now - lastHitAt > 1200L) {
+                currentCombo = 0;
             }
-        } else if (now - lastHitAt > 1200L) {
-            currentCombo = 0;
         }
 
         // 丝血预警
@@ -1133,9 +1279,12 @@ public class ArenaLiveEngineView extends View {
             String loser = (p1Alive > 0) ? p2Name : p1Name;
             long durSec = roundStartAt > 0 ? (now - roundStartAt) / 1000L : 30L;
 
-            if (winner.equals(winStreakChar)) winStreakCount++;
-            else if (!"平局".equals(winner)) { winStreakChar = winner; winStreakCount = 1; }
-            lastMatchReport = winner + " 击败 " + loser + " (" + durSec + "s)";
+            if (matchOver != 0) {
+                if (winner.equals(winStreakChar)) winStreakCount++;
+                else if (!"平局".equals(winner)) { winStreakChar = winner; winStreakCount = 1; }
+                lastMatchReport = winner + " 击败 " + loser + " (" + durSec + "s)";
+                saveAttractStats();
+            }
 
             String evt = "ko_fast";
             if (p1Alive == 0 && p2Alive == 0) evt = "double_ko";
@@ -1153,9 +1302,15 @@ public class ArenaLiveEngineView extends View {
                 pinnedMvpText = "本局 MVP: " + winner + "  |  用时 " + durSec + "s";
                 pinnedMvpUntil = now + 5000L;
             }
-            if (cfg.attractEnabled) {
+            // 仅整场结束（或旧探针无 matchOver 时）才安排下一场轮播
+            if (cfg.attractEnabled && matchOver != 0) {
                 nextAttractLaunchAt = now + Math.max(3, cfg.attractSwitchDelaySec) * 1000L;
             }
+        }
+
+        // 时间耗尽等非 KO 整场结束兜底
+        if (cfg.attractEnabled && matchOver == 1 && roundState >= 3 && nextAttractLaunchAt == 0L) {
+            nextAttractLaunchAt = now + Math.max(3, cfg.attractSwitchDelaySec) * 1000L;
         }
     }
 
@@ -1164,14 +1319,14 @@ public class ArenaLiveEngineView extends View {
         String text = dictMgr.pickLine(evtType, cfg.enabledStyles, p1Name, p2Name, currentCombo, lastHitDmg, extra);
         if (text == null || text.isEmpty()) return;
 
-        if (cfg.danmakuEnabled) {
+        if (cfg.danmakuEnabled || isEditMode) {
             int burst = (cfg.danmakuDensity == 2) ? 3 : (cfg.danmakuDensity == 1 ? 2 : 1);
             for (int i = 0; i < burst; i++) {
                 String line = (i == 0) ? text : dictMgr.pickLine(evtType, cfg.enabledStyles, p1Name, p2Name, currentCombo, lastHitDmg, extra);
                 pushDanmaku(line != null ? line : text, highPriority && i == 0);
             }
         }
-        if (cfg.ttsEnabled) {
+        if (cfg.ttsEnabled && !isEditMode) {
             if (highPriority || cfg.ttsDensity == 1) {
                 feedback.speak(text, highPriority);
             }
@@ -1214,9 +1369,9 @@ public class ArenaLiveEngineView extends View {
         }
         String c1 = chars.get(rng.nextInt(chars.size()));
         String c2 = chars.get(rng.nextInt(chars.size()));
-        if (chars.size() > 2) {
+        if (chars.size() >= 2) {
             int guard = 0;
-            while (c2.equals(c1) && guard++ < 8) c2 = chars.get(rng.nextInt(chars.size()));
+            while (c2.equals(c1) && guard++ < 12) c2 = chars.get(rng.nextInt(chars.size()));
         }
         try {
             JSONArray args = new JSONArray();
@@ -1228,7 +1383,7 @@ public class ArenaLiveEngineView extends View {
             SharedPreferences dp = ctx.getSharedPreferences("IkemenDesktopPrefs", Context.MODE_PRIVATE);
             dp.edit().putString("shide_pending_args", args.toString()).commit();
             if (ctx instanceof SDLActivity) {
-                String motif = ctx.getSharedPreferences("Ikemen_Prefs", Context.MODE_PRIVATE).getString("ActivePackMotif", "");
+                String motif = SDLActivity.getActivePackMotif();
                 ((SDLActivity) ctx).saveAndRestartWithPresetUri(gamePath, motif);
             }
         } catch (Exception e) {
@@ -1238,22 +1393,24 @@ public class ArenaLiveEngineView extends View {
 
     private List<String> scanSelectDefChars(String gamePath) {
         List<String> out = new ArrayList<>();
-        File sel = new File(gamePath, "data/select.def");
-        if (!sel.exists()) sel = new File(gamePath, "save/select.def");
-        if (!sel.exists()) return out;
-        try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(sel), "UTF-8"))) {
+        File sel = resolveSelectDefFile(gamePath);
+        if (sel == null || !sel.exists()) return out;
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(sel), StandardCharsets.UTF_8))) {
             String line;
             boolean inChars = false;
             while ((line = br.readLine()) != null) {
+                int semi = line.indexOf(';');
+                if (semi >= 0) line = line.substring(0, semi);
                 String t = line.trim();
-                if (t.isEmpty() || t.startsWith(";")) continue;
+                if (t.isEmpty()) continue;
                 if (t.startsWith("[")) {
                     inChars = t.equalsIgnoreCase("[Characters]");
                     continue;
                 }
                 if (!inChars) continue;
                 String name = t.split(",")[0].trim();
-                if (!name.isEmpty() && !name.equalsIgnoreCase("randomselect") && !name.startsWith("empty")) {
+                String low = name.toLowerCase(Locale.ROOT);
+                if (!name.isEmpty() && !low.equals("randomselect") && !low.startsWith("empty") && !low.equals("blank")) {
                     out.add(name);
                 }
             }
@@ -1261,8 +1418,55 @@ public class ArenaLiveEngineView extends View {
         return out;
     }
 
+    private File resolveSelectDefFile(String gamePath) {
+        // 1. 优先检查当前整合包专属 Motif 指定的 select.def
+        String motif = SDLActivity.getActivePackMotif();
+        if (motif != null && !motif.trim().isEmpty()) {
+            File motifFile = new File(gamePath, motif.trim().replace("\\", "/"));
+            File motifDir = motifFile.getParentFile();
+            if (motifFile.exists() && motifFile.isFile()) {
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(motifFile), StandardCharsets.UTF_8))) {
+                    String line;
+                    boolean inFiles = false;
+                    while ((line = br.readLine()) != null) {
+                        int semi = line.indexOf(';');
+                        if (semi >= 0) line = line.substring(0, semi);
+                        String t = line.trim();
+                        if (t.isEmpty()) continue;
+                        if (t.startsWith("[")) {
+                            inFiles = t.equalsIgnoreCase("[Files]");
+                            continue;
+                        }
+                        if (inFiles && t.toLowerCase(Locale.ROOT).startsWith("select") && t.contains("=")) {
+                            String val = t.split("=", 2)[1].trim().replace("\\", "/").replace("\"", "");
+                            if (!val.isEmpty()) {
+                                File f1 = (motifDir != null) ? new File(motifDir, val) : null;
+                                if (f1 != null && f1.exists()) return f1;
+                                File f2 = new File(gamePath, val);
+                                if (f2.exists()) return f2;
+                                File f3 = new File(gamePath, "data/" + val);
+                                if (f3.exists()) return f3;
+                            }
+                            break;
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+            if (motifDir != null) {
+                File sibling = new File(motifDir, "select.def");
+                if (sibling.exists()) return sibling;
+            }
+        }
+        // 2. 常规回退
+        File fData = new File(gamePath, "data/select.def");
+        if (fData.exists()) return fData;
+        File fSave = new File(gamePath, "save/select.def");
+        if (fSave.exists()) return fSave;
+        return null;
+    }
+
     // =========================================================================
-    // 极简 6 接口装甲 Lua 探针自动注入
+    // 极简装甲 Lua 探针自动注入与防呆自愈（删除/旧版自动重建）
     // =========================================================================
 
     private void ensureProbeIfNeeded() {
@@ -1277,8 +1481,19 @@ public class ArenaLiveEngineView extends View {
             File luaFile = new File(modsDir, "ikemen_droid_live.lua");
             String override = prefs.getString(KEY_PROBE_OVERRIDE, "");
             String script = (override != null && override.trim().length() > 40) ? override : buildDefaultProbeLua();
-            try (FileOutputStream fos = new FileOutputStream(luaFile, false)) {
-                fos.write(script.getBytes(StandardCharsets.UTF_8));
+            boolean needWrite = !luaFile.exists() || luaFile.length() < 80;
+            if (!needWrite) {
+                try {
+                    String cur = TelemetryBridge.readTextFile(luaFile);
+                    if (!cur.equals(script)) needWrite = true;
+                } catch (Throwable t) {
+                    needWrite = true;
+                }
+            }
+            if (needWrite) {
+                try (FileOutputStream fos = new FileOutputStream(luaFile, false)) {
+                    fos.write(script.getBytes(StandardCharsets.UTF_8));
+                }
             }
         } catch (Exception e) {
             Log.w(TAG, "ensureProbe failed: " + e.getMessage());
@@ -1287,7 +1502,8 @@ public class ArenaLiveEngineView extends View {
 
     private static String buildDefaultProbeLua() {
         return ""
-            + "-- ikemen_droid_live.lua (极简 6 接口装甲只读探针, 全 pcall 保护抗官方更新)\n"
+            + PROBE_VERSION_MARKER + "\n"
+            + "-- ikemen_droid_live.lua (极简装甲只读探针, 全 pcall 保护 + 驼峰/小写双兼容 + 原子写盘)\n"
             + "local _t = 0\n"
             + "local function _esc(s)\n"
             + "  s = tostring(s or '')\n"
@@ -1299,32 +1515,62 @@ public class ArenaLiveEngineView extends View {
             + "  if ok and tonumber(v) ~= nil then return tonumber(v) end\n"
             + "  return def\n"
             + "end\n"
+            + "local function _safeBoolNum(fn, def)\n"
+            + "  if type(fn) ~= 'function' then return def end\n"
+            + "  local ok, v = pcall(fn)\n"
+            + "  if not ok or v == nil then return def end\n"
+            + "  if type(v) == 'boolean' then return v and 1 or 0 end\n"
+            + "  if tonumber(v) ~= nil then return tonumber(v) ~= 0 and 1 or 0 end\n"
+            + "  return def\n"
+            + "end\n"
             + "local function _safeStr(fn, def)\n"
             + "  if type(fn) ~= 'function' then return def end\n"
             + "  local ok, v = pcall(fn)\n"
             + "  if ok and v ~= nil then return tostring(v) end\n"
             + "  return def\n"
             + "end\n"
+            + "local function _safeOptNum(key, def)\n"
+            + "  if type(gameOption) ~= 'function' then return def end\n"
+            + "  local ok, v = pcall(gameOption, key)\n"
+            + "  if ok and tonumber(v) ~= nil then return tonumber(v) end\n"
+            + "  return def\n"
+            + "end\n"
             + "local function _dump()\n"
             + "  if type(player) ~= 'function' then return end\n"
+            + "  local oldid = _safeNum(id, -1)\n"
             + "  local ps = {}\n"
+            + "  local fnLifeMax = lifeMax or lifemax\n"
             + "  for pn = 1, 2 do\n"
-            + "    local ok = pcall(function() return player(pn) end)\n"
-            + "    if ok then\n"
+            + "    local ok, exists = pcall(player, pn)\n"
+            + "    if ok and exists then\n"
             + "      local n = _esc(_safeStr(name, 'P' .. pn))\n"
             + "      local l = math.floor(_safeNum(life, 1000))\n"
-            + "      local m = math.floor(_safeNum(lifemax, 1000))\n"
+            + "      local m = math.floor(_safeNum(fnLifeMax, 1000))\n"
             + "      local pw = math.floor(_safeNum(power, 0))\n"
-            + "      local a = math.floor(_safeNum(alive, 1))\n"
+            + "      local a = _safeBoolNum(alive, 1)\n"
             + "      ps[#ps + 1] = string.format('{\"pn\":%d,\"n\":\"%s\",\"l\":%d,\"m\":%d,\"pw\":%d,\"a\":%d}', pn, n, l, m, pw, a)\n"
             + "    end\n"
             + "  end\n"
-            + "  local rs = math.floor(_safeNum(roundstate, 2))\n"
+            + "  if oldid >= 0 and type(playerId) == 'function' then pcall(playerId, oldid) end\n"
+            + "  local rs = (#ps > 0) and math.floor(_safeNum(roundState or roundstate, 0)) or 0\n"
+            + "  local mo = (#ps > 0) and _safeBoolNum(matchOver or matchover, 0) or 0\n"
             + "  local gw = math.floor(_safeNum(gameWidth, 0))\n"
             + "  local gh = math.floor(_safeNum(gameHeight, 0))\n"
-            + "  local js = string.format('{\"t\":%d,\"rs\":%d,\"gw\":%d,\"gh\":%d,\"p\":[%s]}', _t, rs, gw, gh, table.concat(ps, ','))\n"
-            + "  local f = io.open('save/arena_live.json', 'w')\n"
-            + "  if f then f:write(js); f:close() end\n"
+            + "  if gw <= 0 then gw = math.floor(_safeOptNum('Config.GameWidth', 0)) end\n"
+            + "  if gh <= 0 then gh = math.floor(_safeOptNum('Config.GameHeight', 0)) end\n"
+            + "  local js = string.format('{\"t\":%d,\"rs\":%d,\"mo\":%d,\"gw\":%d,\"gh\":%d,\"p\":[%s]}', _t, rs, mo, gw, gh, table.concat(ps, ','))\n"
+            + "  local f = io.open('save/arena_live.tmp', 'w')\n"
+            + "  if f then\n"
+            + "    f:write(js); f:close()\n"
+            + "    local rok = os.rename('save/arena_live.tmp', 'save/arena_live.json')\n"
+            + "    if not rok then\n"
+            + "      local f2 = io.open('save/arena_live.json', 'w')\n"
+            + "      if f2 then f2:write(js); f2:close() end\n"
+            + "    end\n"
+            + "  else\n"
+            + "    local f2 = io.open('save/arena_live.json', 'w')\n"
+            + "    if f2 then f2:write(js); f2:close() end\n"
+            + "  end\n"
             + "end\n"
             + "if hook and type(hook.add) == 'function' then\n"
             + "  hook.add('loop', 'ikemen_droid_live_loop', function()\n"
@@ -1342,6 +1588,7 @@ public class ArenaLiveEngineView extends View {
         ensureProbeIfNeeded();
         final Dialog dialog = new Dialog(ctx, android.R.style.Theme_DeviceDefault_Dialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        final boolean[] committed = {false};
 
         LinearLayout root = new LinearLayout(ctx);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -1368,18 +1615,21 @@ public class ArenaLiveEngineView extends View {
 
         // 快捷预设行
         body.addView(makeSectionLabel(L("⚡ 一键搭配预设（点击后仍可任意微调）")));
+        HorizontalScrollView presetScroll = new HorizontalScrollView(ctx);
+        presetScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout presetRow = new LinearLayout(ctx);
         presetRow.setOrientation(LinearLayout.HORIZONTAL);
         Button p1 = makeMiniBtn("🎮 手打沉浸", "#1565C0");
-        p1.setOnClickListener(v -> { cfg.applyPreset(0); applyConfigAndRefresh(dialog); });
+        p1.setOnClickListener(v -> { committed[0] = true; cfg.applyPreset(0); applyConfigAndRefresh(dialog); });
         Button p2 = makeMiniBtn("🎙️ 纯整活解说", "#6A1B9A");
-        p2.setOnClickListener(v -> { cfg.applyPreset(1); applyConfigAndRefresh(dialog); });
+        p2.setOnClickListener(v -> { committed[0] = true; cfg.applyPreset(1); applyConfigAndRefresh(dialog); });
         Button p3 = makeMiniBtn("📺 完整直播间", "#C2185B");
-        p3.setOnClickListener(v -> { cfg.applyPreset(2); applyConfigAndRefresh(dialog); });
+        p3.setOnClickListener(v -> { committed[0] = true; cfg.applyPreset(2); applyConfigAndRefresh(dialog); });
         Button p4 = makeMiniBtn("🖥️ 挂机电竞台", "#2E7D32");
-        p4.setOnClickListener(v -> { cfg.applyPreset(3); applyConfigAndRefresh(dialog); });
+        p4.setOnClickListener(v -> { committed[0] = true; cfg.applyPreset(3); applyConfigAndRefresh(dialog); });
         presetRow.addView(p1); presetRow.addView(p2); presetRow.addView(p3); presetRow.addView(p4);
-        body.addView(presetRow);
+        presetScroll.addView(presetRow);
+        body.addView(presetScroll);
 
         // 一键进入可视化对齐编辑
         Button visualBtn = new Button(ctx);
@@ -1387,7 +1637,9 @@ public class ArenaLiveEngineView extends View {
         visualBtn.setTextColor(Color.WHITE);
         visualBtn.setBackgroundColor(Color.parseColor("#00838F"));
         visualBtn.setOnClickListener(v -> {
+            committed[0] = true;
             cfg.save(prefs);
+            applyRuntimeConfigChange();
             dialog.dismiss();
             enterVisualEditMode();
         });
@@ -1396,7 +1648,7 @@ public class ArenaLiveEngineView extends View {
         // 模块 1：物理边缘氛围灯
         body.addView(makeSectionLabel(L("1. ✨ 物理边缘氛围灯")));
         addSwitch(body, "开启物理边缘氛围灯", cfg.ambilightEnabled, b -> cfg.ambilightEnabled = b);
-        addSwitch(body, "使用零脚本画面边缘实时取色（抗更新永不失效）", cfg.ambilightSourceMode == 1, b -> cfg.ambilightSourceMode = b ? 1 : 0);
+        addSwitch(body, "零脚本画面边缘实时取色（需 Android 8.0+，低版本自动回退状态联动）", cfg.ambilightSourceMode == 1, b -> cfg.ambilightSourceMode = b ? 1 : 0);
         addNumberInput(body, "氛围灯自定义渲染帧率 (FPS)", cfg.ambilightFps, val -> cfg.ambilightFps = Math.max(1, val));
         addNumberInput(body, "灯带边缘宽度 (dp)", cfg.ambilightEdgeWidthDp, val -> cfg.ambilightEdgeWidthDp = Math.max(4, Math.min(80, val)));
         addNumberInput(body, "灯带不透明度 (10~100)", cfg.ambilightAlpha, val -> cfg.ambilightAlpha = Math.max(10, Math.min(100, val)));
@@ -1443,10 +1695,7 @@ public class ArenaLiveEngineView extends View {
         addNumberInput(body, "语速百分比 (80~180)", Math.round(cfg.ttsRate * 100), val -> cfg.ttsRate = Math.max(0.8f, Math.min(1.8f, val / 100f)));
         addNumberInput(body, "播报密度 (0仅关键节点 / 1全程高频)", cfg.ttsDensity, val -> cfg.ttsDensity = Math.max(0, Math.min(1, val)));
         Button ttsTestBtn = makeMiniBtn("🔊 试听本地 TTS", "#00695C");
-        ttsTestBtn.setOnClickListener(v -> {
-            feedback.warmupTts();
-            feedback.speak("欢迎来到赛场直播间，双方选手已就绪！", true);
-        });
+        ttsTestBtn.setOnClickListener(v -> feedback.speak("欢迎来到赛场直播间，双方选手已就绪！", true));
         body.addView(ttsTestBtn, makeMatchWrapMargins(0, 4, 0, 4));
 
         // 模块 5：本地 & 云端词库管理 + 安全投稿
@@ -1472,6 +1721,16 @@ public class ArenaLiveEngineView extends View {
         addNumberInput(body, "AI 难度 (1~8)", cfg.attractAiLevel, val -> cfg.attractAiLevel = Math.max(1, Math.min(8, val)));
         addNumberInput(body, "局数 (1~3)", cfg.attractRounds, val -> cfg.attractRounds = Math.max(1, Math.min(3, val)));
         addNumberInput(body, "场间切换延迟 (秒)", cfg.attractSwitchDelaySec, val -> cfg.attractSwitchDelaySec = Math.max(3, Math.min(30, val)));
+        Button startAttractNowBtn = makeMiniBtn("▶️ 立即开始观战轮播", "#2E7D32");
+        startAttractNowBtn.setOnClickListener(v -> {
+            committed[0] = true;
+            cfg.attractEnabled = true;
+            cfg.save(prefs);
+            applyRuntimeConfigChange();
+            dialog.dismiss();
+            launchNextAttractMatch();
+        });
+        body.addView(startAttractNowBtn, makeMatchWrapMargins(0, 6, 0, 4));
 
         // 底部保存关闭
         LinearLayout foot = new LinearLayout(ctx);
@@ -1479,6 +1738,7 @@ public class ArenaLiveEngineView extends View {
         foot.setPadding(0, (int) dpToPx(12f), 0, 0);
         Button saveBtn = makeMiniBtn("💾 保存并立即生效", "#2E7D32");
         saveBtn.setOnClickListener(v -> {
+            committed[0] = true;
             cfg.save(prefs);
             applyRuntimeConfigChange();
             dialog.dismiss();
@@ -1489,6 +1749,12 @@ public class ArenaLiveEngineView extends View {
         foot.addView(saveBtn);
         foot.addView(closeBtn);
         body.addView(foot);
+
+        dialog.setOnDismissListener(d -> {
+            if (!committed[0]) {
+                cfg.load(prefs);
+            }
+        });
 
         scroll.addView(body);
         root.addView(scroll, new LinearLayout.LayoutParams(
@@ -1516,7 +1782,8 @@ public class ArenaLiveEngineView extends View {
         else telemetry.stop();
         if (cfg.ttsEnabled) feedback.warmupTts();
         else feedback.stopTts();
-        setClickable(cfg.attractEnabled && cfg.attractLockExit);
+        setClickable(isOverlayInterceptingTouch());
+        syncLayerOrder();
         updateKeepScreenOnFlag();
         scheduleRenderIfNeeded();
         invalidate();
@@ -1526,9 +1793,12 @@ public class ArenaLiveEngineView extends View {
         Toast.makeText(ctx, L("正在同步云端词库..."), Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             boolean ok = dictMgr.syncFromCloud(DEFAULT_DICT_RAW_URL, DEFAULT_DICT_MIRROR_URL, prefs);
-            mainHandler.post(() -> Toast.makeText(ctx,
-                    ok ? L("✅ 云端词库同步成功！") : L("⚠️ 同步失败，已保留本地离线词库"),
-                    Toast.LENGTH_LONG).show());
+            mainHandler.post(() -> {
+                if (ok) ensureProbeIfNeeded();
+                Toast.makeText(ctx,
+                        ok ? L("✅ 云端词库同步成功！") : L("⚠️ 同步失败，已保留本地离线词库"),
+                        Toast.LENGTH_LONG).show();
+            });
         }, "ArenaDictSync").start();
     }
 
@@ -1725,7 +1995,7 @@ public class ArenaLiveEngineView extends View {
 
         // 模块 1: 氛围灯
         public boolean ambilightEnabled = false;
-        public int ambilightSourceMode = 1; // 0=Lua状态, 1=零脚本屏幕边缘取色
+        public int ambilightSourceMode = 1; // 0=Lua状态, 1=零脚本屏幕边缘取色 (API < 26 自动回退 0)
         public int ambilightAlignMode = 0;  // 0=全屏, 1=主程序画面, 2=自由框选
         public int ambilightFps = 60;
         public int ambilightEdgeWidthDp = 16;
@@ -1809,8 +2079,8 @@ public class ArenaLiveEngineView extends View {
             return bucket16x9;
         }
 
-        public RectF getPixelRect(RectF norm, int w, int h) {
-            return new RectF(norm.left * w, norm.top * h, norm.right * w, norm.bottom * h);
+        public void fillPixelRect(RectF norm, int w, int h, RectF out) {
+            out.set(norm.left * w, norm.top * h, norm.right * w, norm.bottom * h);
         }
 
         public boolean hasAnyVisualEnabled() {
@@ -1818,8 +2088,8 @@ public class ArenaLiveEngineView extends View {
         }
 
         public boolean hasAnyProbeEnabled() {
-            return danmakuEnabled || ttsEnabled || vib4dEnabled || attractEnabled
-                    || (ambilightEnabled && ambilightSourceMode == 0);
+            boolean ambNeedsProbe = ambilightEnabled && (ambilightSourceMode == 0 || Build.VERSION.SDK_INT < Build.VERSION_CODES.O);
+            return danmakuEnabled || ttsEnabled || vib4dEnabled || attractEnabled || ambNeedsProbe;
         }
 
         public int getEffectiveRenderFps(boolean editMode) {
@@ -1975,7 +2245,7 @@ public class ArenaLiveEngineView extends View {
     }
 
     // =========================================================================
-    // 内部类 2: 战局探针轮询器 (后台守护线程，零阻塞)
+    // 内部类 2: 战局探针轮询器 (后台守护线程，含每 3 秒防呆自愈看门狗)
     // =========================================================================
 
     private static class TelemetryBridge {
@@ -1983,10 +2253,9 @@ public class ArenaLiveEngineView extends View {
         private volatile boolean running = false;
         private Thread worker;
         private int lastTick = -1;
+        private long lastProbeWatchAt = 0L;
 
         TelemetryBridge(ArenaLiveEngineView owner) { this.owner = owner; }
-
-        private long lastProbeCheckAt = 0L;
 
         synchronized void start() {
             if (running) return;
@@ -1996,11 +2265,11 @@ public class ArenaLiveEngineView extends View {
                     try {
                         String gp = SDLActivity.getCurrentGamePath();
                         if (gp != null && !gp.isEmpty()) {
-                            long nowMs = SystemClock.uptimeMillis();
-                            if (nowMs - lastProbeCheckAt > 3000L) {
-                                lastProbeCheckAt = nowMs;
+                            long now = SystemClock.uptimeMillis();
+                            if (now - lastProbeWatchAt >= 3000L) {
+                                lastProbeWatchAt = now;
                                 File probe = new File(gp, PROBE_FILE_REL);
-                                if (!probe.exists() || probe.length() < 40L) {
+                                if (!probe.exists() || probe.length() < 80) {
                                     owner.ensureProbeIfNeeded(gp);
                                 }
                             }
@@ -2035,7 +2304,7 @@ public class ArenaLiveEngineView extends View {
             }
         }
 
-        private static String readTextFile(File f) throws Exception {
+        static String readTextFile(File f) throws Exception {
             try (FileInputStream fis = new FileInputStream(f);
                  InputStreamReader r = new InputStreamReader(fis, StandardCharsets.UTF_8)) {
                 char[] buf = new char[2048];
@@ -2054,25 +2323,31 @@ public class ArenaLiveEngineView extends View {
     private static class FeedbackController {
         private final Context ctx;
         private final ArenaConfig cfg;
+        private final Handler uiHandler;
         private Vibrator vibrator;
+        private HandlerThread vibThread;
         private Handler vibHandler;
         private long lastVibAt = 0L;
 
         private TextToSpeech tts;
         private volatile boolean ttsReady = false;
+        private volatile String pendingSpeech = null;
+        private volatile boolean pendingHighPriority = false;
+        private boolean missingLangWarned = false;
         private long lastSpeakAt = 0L;
 
-        FeedbackController(Context ctx, ArenaConfig cfg) {
+        FeedbackController(Context ctx, ArenaConfig cfg, Handler uiHandler) {
             this.ctx = ctx;
             this.cfg = cfg;
+            this.uiHandler = uiHandler;
         }
 
-        private void ensureVib() {
+        private synchronized void ensureVib() {
             if (vibrator == null) vibrator = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
             if (vibHandler == null) {
-                HandlerThread ht = new HandlerThread("ArenaVib4D");
-                ht.start();
-                vibHandler = new Handler(ht.getLooper());
+                vibThread = new HandlerThread("ArenaVib4D");
+                vibThread.start();
+                vibHandler = new Handler(vibThread.getLooper());
             }
         }
 
@@ -2088,7 +2363,7 @@ public class ArenaLiveEngineView extends View {
 
         void vibrateSuper() {
             ensureVib();
-            if (vibrator == null || !vibrator.hasVibrator()) return;
+            if (vibrator == null || !vibrator.hasVibrator() || vibHandler == null) return;
             vibHandler.post(() -> {
                 try {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -2108,7 +2383,7 @@ public class ArenaLiveEngineView extends View {
 
         private void doOneShot(long ms, int amp) {
             ensureVib();
-            if (vibrator == null || !vibrator.hasVibrator()) return;
+            if (vibrator == null || !vibrator.hasVibrator() || vibHandler == null) return;
             vibHandler.post(() -> {
                 try {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -2128,9 +2403,29 @@ public class ArenaLiveEngineView extends View {
                         try {
                             int res = tts.setLanguage(Locale.SIMPLIFIED_CHINESE);
                             ttsReady = (res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED);
+                            if (ttsReady) {
+                                String toSpeak = pendingSpeech;
+                                boolean hi = pendingHighPriority;
+                                pendingSpeech = null;
+                                if (toSpeak != null && !toSpeak.isEmpty()) {
+                                    speak(toSpeak, hi);
+                                }
+                            } else if (!missingLangWarned) {
+                                missingLangWarned = true;
+                                pendingSpeech = null;
+                                uiHandler.post(() -> Toast.makeText(ctx,
+                                        L("本地 TTS 缺少中文语音包，请在系统设置-文字转语音中安装/切换中文引擎"),
+                                        Toast.LENGTH_LONG).show());
+                            }
                         } catch (Throwable t) {
                             ttsReady = false;
                         }
+                    } else if (!missingLangWarned) {
+                        missingLangWarned = true;
+                        pendingSpeech = null;
+                        uiHandler.post(() -> Toast.makeText(ctx,
+                                L("系统本地 TTS 引擎初始化失败，请检查系统文字转语音设置"),
+                                Toast.LENGTH_LONG).show());
                     }
                 };
                 if (cfg.ttsEnginePkg != null && !cfg.ttsEnginePkg.isEmpty()) {
@@ -2144,7 +2439,14 @@ public class ArenaLiveEngineView extends View {
         }
 
         void speak(String text, boolean highPriority) {
-            if (!ttsReady || tts == null || text == null || text.isEmpty()) return;
+            if (text == null || text.isEmpty()) return;
+            if (!ttsReady || tts == null) {
+                pendingSpeech = text;
+                pendingHighPriority = highPriority;
+                missingLangWarned = false;
+                warmupTts();
+                return;
+            }
             long now = SystemClock.uptimeMillis();
             if (!highPriority && now - lastSpeakAt < cfg.ttsCooldownMs) return;
             lastSpeakAt = now;
@@ -2160,22 +2462,30 @@ public class ArenaLiveEngineView extends View {
         }
 
         void stopTts() {
+            pendingSpeech = null;
             try { if (tts != null) tts.stop(); } catch (Throwable ignored) {}
         }
 
-        void release() {
+        synchronized void release() {
+            pendingSpeech = null;
             try {
                 if (tts != null) { tts.stop(); tts.shutdown(); tts = null; }
             } catch (Throwable ignored) {}
             ttsReady = false;
+            if (vibThread != null) {
+                try { vibThread.quitSafely(); } catch (Throwable ignored) {}
+                vibThread = null;
+                vibHandler = null;
+            }
         }
     }
 
     // =========================================================================
-    // 内部类 4: 本地 & GitHub 云端词库 + DFA 前缀树敏感词过滤
+    // 内部类 4: 本地 & GitHub 云端词库 + DFA 前缀树敏感词过滤（全线程安全）
     // =========================================================================
 
     private static class DictManager {
+        private final Object lock = new Object();
         private final SharedPreferences prefs;
         private final Map<String, List<String>> builtin = new HashMap<>();
         private final Map<String, List<String>> cloud = new HashMap<>();
@@ -2186,7 +2496,7 @@ public class ArenaLiveEngineView extends View {
                 "(https?://|www\\.|[a-zA-Z0-9-]+\\.(com|cn|net|org|top|vip)|微信|加v|vx|qq群?[:：]?\\d{5,}|\\d{8,})",
                 Pattern.CASE_INSENSITIVE);
 
-        // Base64 混淆的基础风控词表（避免明文出现在公开仓库源码中）
+        // Base64 混淆的基础风控词表
         private static final String[] OBF_WORDS = {
                 "5pS/5rK7", "5rOV6L2u5Yqf", "6LWM5Y2a", "5p2A5q+S", "6Imy5oOF", "5oKm5o6p", "5ouM5aW4"
         };
@@ -2200,8 +2510,10 @@ public class ArenaLiveEngineView extends View {
             this.prefs = prefs;
             initBuiltin();
             initDfa();
-            loadJsonIntoMap(prefs.getString(KEY_CLOUD_DICT, ""), cloud);
-            loadJsonIntoMap(prefs.getString(KEY_USER_DICT, ""), user);
+            synchronized (lock) {
+                loadJsonIntoMap(prefs.getString(KEY_CLOUD_DICT, ""), cloud);
+                loadJsonIntoMap(prefs.getString(KEY_USER_DICT, ""), user);
+            }
         }
 
         private void initBuiltin() {
@@ -2277,9 +2589,14 @@ public class ArenaLiveEngineView extends View {
 
         String pickLine(String evt, Set<String> styles, String p1, String p2, int combo, int dmg, String extra) {
             List<String> pool = new ArrayList<>();
-            if (user.containsKey(evt)) pool.addAll(user.get(evt));
-            if (cloud.containsKey(evt)) pool.addAll(cloud.get(evt));
-            if (builtin.containsKey(evt)) pool.addAll(builtin.get(evt));
+            synchronized (lock) {
+                List<String> u = user.get(evt);
+                if (u != null) pool.addAll(u);
+                List<String> c = cloud.get(evt);
+                if (c != null) pool.addAll(c);
+                List<String> b = builtin.get(evt);
+                if (b != null) pool.addAll(b);
+            }
             if (pool.isEmpty()) return null;
             String raw = pool.get(rng.nextInt(pool.size()));
             return raw.replace("{p1}", p1 != null ? p1 : "P1")
@@ -2290,18 +2607,22 @@ public class ArenaLiveEngineView extends View {
         }
 
         void addUserLine(String evt, String line) {
-            List<String> list = user.get(evt);
-            if (list == null) {
-                list = new ArrayList<>();
-                user.put(evt, list);
+            synchronized (lock) {
+                List<String> list = user.get(evt);
+                if (list == null) {
+                    list = new ArrayList<>();
+                    user.put(evt, list);
+                }
+                list.add(line);
+                saveMapToPrefs(KEY_USER_DICT, user);
             }
-            list.add(line);
-            saveMapToPrefs(KEY_USER_DICT, user);
         }
 
         void clearUserDict() {
-            user.clear();
-            prefs.edit().remove(KEY_USER_DICT).apply();
+            synchronized (lock) {
+                user.clear();
+                prefs.edit().remove(KEY_USER_DICT).apply();
+            }
         }
 
         boolean syncFromCloud(String primaryUrl, String mirrorUrl, SharedPreferences p) {
@@ -2330,9 +2651,11 @@ public class ArenaLiveEngineView extends View {
                     }
                 }
                 if (parsed.isEmpty()) return false;
-                cloud.clear();
-                cloud.putAll(parsed);
-                saveMapToPrefs(KEY_CLOUD_DICT, cloud);
+                synchronized (lock) {
+                    cloud.clear();
+                    cloud.putAll(parsed);
+                    saveMapToPrefs(KEY_CLOUD_DICT, cloud);
+                }
                 return true;
             } catch (Exception e) {
                 return false;

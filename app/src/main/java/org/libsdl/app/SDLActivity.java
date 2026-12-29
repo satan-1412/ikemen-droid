@@ -564,6 +564,17 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         }
         return "";
     }
+
+    // 【新增】供赛场氛围/观战电视读取当前整合包专属 Motif 路径
+    public static String getActivePackMotif() {
+        if (mSingleton != null && mSingleton.mSharedPrefs != null) {
+            try {
+                String m = mSingleton.mSharedPrefs.getString("ActivePackMotif", "");
+                if (m != null) return m.trim().replace("\\", "/");
+            } catch (Exception ignored) {}
+        }
+        return "";
+    }
     private Button mSDButton;
     private ControllerOverlay mControllerOverlay;
     private final Runnable hideRunnable = new Runnable() {
@@ -1055,7 +1066,9 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
     public boolean dispatchTouchEvent(MotionEvent ev) {
         int action = ev.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-            if (action == MotionEvent.ACTION_DOWN && mLayout != null) {
+            boolean arenaIntercept = (ArenaLiveEngineView.instance != null
+                    && ArenaLiveEngineView.instance.isOverlayInterceptingTouch());
+            if (action == MotionEvent.ACTION_DOWN && mLayout != null && !arenaIntercept) {
                 ViewGroup root = (ViewGroup) mLayout.getParent();
                 if (root != null) {
                     boolean hudVisible = (mDebugHudView != null && mDebugHudView.getVisibility() == View.VISIBLE);
@@ -2866,6 +2879,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
                 SDLActivity.mNextNativeState = NativeState.RESUMED;
                 SDLActivity.handleNativeState();
                 try { nativeFocusChanged(true); } catch (Throwable ignored) {}
+                if (ArenaLiveEngineView.instance != null) ArenaLiveEngineView.instance.onHostResume();
                 try {
                     if (SDLAudioManager.mAudioTrack != null &&
                         SDLAudioManager.mAudioTrack.getState() == android.media.AudioTrack.STATE_INITIALIZED) {
@@ -2906,6 +2920,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
                     try { nativeFocusChanged(false); } catch (Throwable ignored) {}
                     SDLActivity.mNextNativeState = NativeState.PAUSED;
                     SDLActivity.handleNativeState();
+                    if (ArenaLiveEngineView.instance != null) ArenaLiveEngineView.instance.onHostPause();
 
                     try {
                         if (SDLAudioManager.mAudioTrack != null && 
