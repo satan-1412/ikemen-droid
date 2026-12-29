@@ -72,18 +72,15 @@ jobs:
           set -euo pipefail
           STAGE="work/stage-arm64"
           rm -rf "$STAGE"
-          mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/ddraw" "$STAGE/share/vulkan/icd.d"
+          mkdir -p "$STAGE"
 
-          # 1. 提取 Gladio / VirGL / Vortek / PRoot 原生渲染与容器库
-          cp -av work/winlator/lib/arm64-v8a/*.so "$STAGE/lib/" 2>/dev/null || true
-
-          # 2. 解压 Winlator 11.3 内置 rootfs.tzst + rootfs_patches.tzst（兼容旧版 imagefs.txz）
+          # 1. 先解压 Winlator 11.3 内置 rootfs.tzst + rootfs_patches.tzst（保留 ./lib -> usr/lib 等软链接）
           if [[ -f work/winlator/assets/rootfs.tzst ]]; then
             echo "==> Extracting Winlator 11.3 rootfs.tzst..."
             tar --zstd -xf work/winlator/assets/rootfs.tzst -C "$STAGE"
             if [[ -f work/winlator/assets/rootfs_patches.tzst ]]; then
               echo "==> Applying rootfs_patches.tzst..."
-              tar --zstd -xf work/winlator/assets/rootfs_patches.tzst -C "$STAGE"
+              tar --zstd --keep-directory-symlink -xf work/winlator/assets/rootfs_patches.tzst -C "$STAGE"
             fi
           elif [[ -f work/winlator/assets/imagefs.txz ]]; then
             echo "==> Extracting legacy imagefs.txz..."
@@ -94,11 +91,15 @@ jobs:
             exit 1
           fi
 
+          # 2. 补齐目录并复制 Gladio / VirGL / Vortek / PRoot 原生渲染与容器库
+          mkdir -p "$STAGE/usr/bin" "$STAGE/usr/lib" "$STAGE/bin" "$STAGE/lib" "$STAGE/ddraw" "$STAGE/share/vulkan/icd.d"
+          cp -av work/winlator/lib/arm64-v8a/*.so "$STAGE/lib/" 2>/dev/null || true
+
           # 3. 提取 GPU 驱动包（VirGL / Turnip / Zink）
           for drv in work/winlator/assets/graphics_driver/*.tzst; do
             if [[ -f "$drv" ]]; then
               echo "==> Extracting graphics driver: $drv"
-              tar --zstd -xf "$drv" -C "$STAGE" || true
+              tar --zstd --keep-directory-symlink -xf "$drv" -C "$STAGE" || true
             fi
           done
 
@@ -106,10 +107,10 @@ jobs:
           BOX64_ARCH=$(find work/winlator/assets -type f -iname "*box64*.tzst" | sort -V | tail -n 1 || true)
           if [[ -n "$BOX64_ARCH" ]]; then
             echo "==> Extracting Box64 from $BOX64_ARCH..."
-            tar --zstd -xf "$BOX64_ARCH" -C "$STAGE"
+            tar --zstd --keep-directory-symlink -xf "$BOX64_ARCH" -C "$STAGE"
           fi
           BOX64_FOUND=$(find "$STAGE" -type f -name "box64" | head -n 1 || true)
-          if [[ -n "$BOX64_FOUND" && "$BOX64_FOUND" != "$STAGE/bin/box64" ]]; then
+          if [[ -n "$BOX64_FOUND" && ! "$BOX64_FOUND" -ef "$STAGE/bin/box64" ]]; then
             cp -a "$BOX64_FOUND" "$STAGE/bin/box64"
           fi
 
