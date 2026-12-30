@@ -83,6 +83,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
     private MugenXServer mXServer = null;
     private MugenXRenderer mXRenderer = null;
     private volatile long mLaunchTimestampMs = 0L;
+    private volatile File mLiveLogFile = null;
 
     public static void start(Context ctx, String exePath, String gameRoot,
                              String rendererMode, String boxPreset, String cjkLocale) {
@@ -149,6 +150,13 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         banBg.setColor(0xCC0F172A);
         banBg.setCornerRadius(16f);
         mStatusBanner.setBackground(banBg);
+        mStatusBanner.setClickable(true);
+        mStatusBanner.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showLiveDiagnosticDialog();
+            }
+        });
         FrameLayout.LayoutParams banLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         banLp.topMargin = 18;
         mRootLayout.addView(mStatusBanner, banLp);
@@ -246,7 +254,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                 fis.close();
                 if (read > 0) {
                     String text = new String(rawBytes, 0, read, StandardCharsets.UTF_8);
-                    String patched = text.replaceAll("(?im)^\\s*RenderMode\\s*=\\s*OpenGL\\s*$", "RenderMode = System");
+                    String patched = text.replaceAll("(?im)^\\s*RenderMode\\s*=\\s*(?!System\\b)[^\\r\\n]*$", "RenderMode = System");
                     if (!patched.equals(text)) {
                         FileOutputStream fos = new FileOutputStream(cfg, false);
                         fos.write(patched.getBytes(StandardCharsets.UTF_8));
@@ -267,7 +275,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                 fis.close();
                 if (read > 0) {
                     String text = new String(rawBytes, 0, read, StandardCharsets.UTF_8);
-                    String patched = text.replaceAll("(?im)^\\s*renderer\\s*=\\s*opengl\\s*$", "renderer=gdi");
+                    String patched = text.replaceAll("(?im)^\\s*renderer\\s*=\\s*(?!gdi\\b)[^\\r\\n]*$", "renderer=gdi");
                     if (!patched.equals(text)) {
                         FileOutputStream fos = new FileOutputStream(ini, false);
                         fos.write(patched.getBytes(StandardCharsets.UTF_8));
@@ -447,17 +455,19 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                                 mStatusBanner.setVisibility(View.GONE);
                                 return;
                             }
-                            mStatusBanner.setText(MugenCoreEngine.L("🚀 MUGEN 初始化中... ") + mXServer.getLiveStatusText());
+                            mStatusBanner.setText(MugenCoreEngine.L("🚀 MUGEN 初始化中(点此看日志)... ") + mXServer.getLiveStatusText());
                             mUiHandler.postDelayed(this, 1000L);
                         }
                     }, 1000L);
 
                     File logFile = new File(getCacheDir(), "mugen_runtime.log");
+                    mLiveLogFile = logFile;
                     FileOutputStream logFos = new FileOutputStream(logFile, false);
                     BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
                     String line;
                     while ((line = br.readLine()) != null) {
                         logFos.write((line + "\n").getBytes(StandardCharsets.UTF_8));
+                        logFos.flush();
                     }
                     logFos.flush();
                     logFos.close();
@@ -558,6 +568,57 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                 .show();
     }
 
+    private void showLiveDiagnosticDialog() {
+        if (isFinishing()) return;
+        StringBuilder sb = new StringBuilder();
+        sb.append(buildCrashDiagnosticText(0, mLiveLogFile));
+        if (mGameRoot != null && !mGameRoot.isEmpty()) {
+            File mugenLog = new File(mGameRoot, "mugen.log");
+            sb.append("--- mugen.log ---\n");
+            if (mugenLog.exists() && mugenLog.isFile()) {
+                try {
+                    List<String> lines = new ArrayList<>();
+                    BufferedReader r = new BufferedReader(new InputStreamReader(new java.io.FileInputStream(mugenLog), StandardCharsets.UTF_8));
+                    String l;
+                    while ((l = r.readLine()) != null) lines.add(l);
+                    r.close();
+                    int start = Math.max(0, lines.size() - 30);
+                    for (int i = start; i < lines.size(); i++) sb.append(lines.get(i)).append("\n");
+                    if (lines.isEmpty()) sb.append("(empty)\n");
+                } catch (Throwable t) {
+                    sb.append("(read failed: ").append(t.getMessage()).append(")\n");
+                }
+            } else {
+                sb.append("(not created yet)\n");
+            }
+        }
+        final String diagText = sb.toString();
+        ScrollView sv = new ScrollView(this);
+        TextView tv = new TextView(this);
+        tv.setText(diagText);
+        tv.setTextColor(0xFFE2E8F0);
+        tv.setTextSize(10.5f);
+        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setBackgroundColor(0xFF0F172A);
+        tv.setPadding(24, 20, 24, 20);
+        tv.setTextIsSelectable(true);
+        sv.addView(tv);
+
+        new AlertDialog.Builder(this)
+                .setTitle(MugenCoreEngine.L("🔍 MUGEN 实时诊断日志"))
+                .setView(sv)
+                .setNeutralButton(MugenCoreEngine.L("📋 复制日志"), (d, w) -> {
+                    try {
+                        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("mugen_live_log", diagText));
+                        Toast.makeText(this, MugenCoreEngine.L("诊断日志已复制到剪贴板"), Toast.LENGTH_SHORT).show();
+                    } catch (Throwable ignored) {}
+                })
+                .setNegativeButton(MugenCoreEngine.L("返回桌面"), (d, w) -> finish())
+                .setPositiveButton(MugenCoreEngine.L("继续运行"), null)
+                .show();
+    }
+
     private void configureContainerEnv(Map<String, String> env, File rtDir, File winePrefix) {
         String rt = rtDir.getAbsolutePath();
         File homeDir = new File(rtDir, "home/xuser");
@@ -577,7 +638,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         env.put("WINEFSYNC", "0");
         env.put("WINE_DO_NOT_CREATE_DXGI_DEVICE_MANAGER", "1");
         env.put("WINEDEBUG", "-all,err+module,err+x11drv");
-        env.put("WINEDLLOVERRIDES", "mscoree,mshtml=");
+        env.put("WINEDLLOVERRIDES", "mscoree,mshtml=;winepulse.drv=d");
         env.put("LC_ALL", mCjkLocale != null ? mCjkLocale : "zh_CN.UTF-8");
         env.put("LANG", mCjkLocale != null ? mCjkLocale : "zh_CN.UTF-8");
         String shortRt = rt;

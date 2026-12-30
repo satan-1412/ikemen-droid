@@ -75,6 +75,10 @@ public class MugenXServer {
     private volatile int mLastUnhandledOpcode = -1;
     private volatile int mActiveWinW = 0;
     private volatile int mActiveWinH = 0;
+    private volatile int mMapWindowCount = 0;
+    private volatile int mPutImageCount = 0;
+    private volatile int mCopyAreaCount = 0;
+    private volatile String mLastPutInfo = "";
 
     private static final class XDrawable {
         final int id;
@@ -155,10 +159,12 @@ public class MugenXServer {
 
     public String getLiveStatusText() {
         StringBuilder sb = new StringBuilder();
-        sb.append("X11: ").append(mClients.size()).append("/").append(mTotalClients)
-          .append(" | FPS帧数: ").append(mTotalFrames);
+        sb.append("X11:").append(mClients.size()).append("/").append(mTotalClients)
+          .append(" | map:").append(mMapWindowCount)
+          .append(" put:").append(mPutImageCount)
+          .append(" copy:").append(mCopyAreaCount);
         if (mActiveWinW > 0 && mActiveWinH > 0) {
-            sb.append(" | 窗口: ").append(mActiveWinW).append("x").append(mActiveWinH);
+            sb.append(" | ").append(mActiveWinW).append("x").append(mActiveWinH);
         }
         if (mLastUnhandledOpcode >= 0) {
             sb.append(" | op=").append(mLastUnhandledOpcode);
@@ -169,9 +175,16 @@ public class MugenXServer {
     public synchronized String getDiagnosticSummary() {
         StringBuilder sb = new StringBuilder();
         sb.append("XServer DISPLAY=").append(getDisplayEnvValue())
-          .append(" | clients=").append(mTotalClients)
-          .append(" | frames=").append(mTotalFrames).append("\n");
-        int start = Math.max(0, mDiagLog.size() - 12);
+          .append(" | clients=").append(mClients.size()).append("/").append(mTotalClients)
+          .append(" | frames=").append(mTotalFrames)
+          .append(" | map=").append(mMapWindowCount)
+          .append(" put=").append(mPutImageCount)
+          .append(" copy=").append(mCopyAreaCount)
+          .append(" lastOp=").append(mLastUnhandledOpcode).append("\n");
+        if (mLastPutInfo != null && !mLastPutInfo.isEmpty()) {
+            sb.append("  LastPut: ").append(mLastPutInfo).append("\n");
+        }
+        int start = Math.max(0, mDiagLog.size() - 18);
         for (int i = start; i < mDiagLog.size(); i++) {
             sb.append("  ").append(mDiagLog.get(i)).append("\n");
         }
@@ -598,12 +611,15 @@ public class MugenXServer {
                             d.mapped = true;
                             w = d.width;
                             h = d.height;
-                            if (w >= 320 && h >= 200) {
+                            if (w >= 160 && h >= 120) {
                                 mActiveRenderWindowId = wid;
                                 mFocusedWindowId = wid;
+                                mActiveWinW = w;
+                                mActiveWinH = h;
                             }
                         }
                     }
+                    mMapWindowCount++;
                     logDiag("MapWindow 0x" + Integer.toHexString(wid) + " (" + w + "x" + h + ")");
                     sendMapAndExposeEvents(wid, w, h);
                     break;
@@ -887,6 +903,7 @@ public class MugenXServer {
                     break;
                 }
                 case 62: { // CopyArea
+                    mCopyAreaCount++;
                     int srcId = getU32(p, 0);
                     int dstId = getU32(p, 4);
                     int srcX = getI16(p, 12);
@@ -914,7 +931,7 @@ public class MugenXServer {
                                             dst.pixels, dy * dst.width + dx0, copyW);
                                 }
                             }
-                            if (dst.isWindow && dst.width >= 160 && dst.height >= 120) {
+                            if (dst.isWindow && dst.width >= 64 && dst.height >= 64) {
                                 notifyPixels = dst.pixels;
                                 notifyW = dst.width;
                                 notifyH = dst.height;
@@ -925,18 +942,24 @@ public class MugenXServer {
                     break;
                 }
                 case 72: { // PutImage
+                    mPutImageCount++;
                     int format = dataByte; // 2 = ZPixmap
                     int did = getU32(p, 0);
                     int w = getU16(p, 8);
                     int h = getU16(p, 10);
                     int dstX = getI16(p, 12);
                     int dstY = getI16(p, 14);
-                    int depth = p[17] & 0xFF;
+                    int depth = (p.length > 17) ? (p[17] & 0xFF) : 0;
                     if (format == 2 && (depth == 24 || depth == 32) && p.length >= 20) {
                         int[] notifyPixels = null;
                         int notifyW = 0, notifyH = 0;
                         synchronized (mStateLock) {
                             XDrawable dst = mDrawables.get(did);
+                            mLastPutInfo = "did=0x" + Integer.toHexString(did)
+                                    + " win=" + (dst != null && dst.isWindow)
+                                    + " " + w + "x" + h + " d=" + depth
+                                    + (dst != null ? (" dst=" + dst.width + "x" + dst.height) : " dst=null");
+                            if (mPutImageCount == 1) logDiag("First PutImage: " + mLastPutInfo);
                             if (dst != null) {
                                 dst.ensureBuffer();
                                 int dataOff = 20;
@@ -957,7 +980,7 @@ public class MugenXServer {
                                         dst.pixels[dstRowOff + dx] = 0xFF000000 | (r << 16) | (g << 8) | b;
                                     }
                                 }
-                                if (dst.isWindow && dst.width >= 160 && dst.height >= 120) {
+                                if (dst.isWindow && dst.width >= 64 && dst.height >= 64) {
                                     notifyPixels = dst.pixels;
                                     notifyW = dst.width;
                                     notifyH = dst.height;
@@ -965,6 +988,8 @@ public class MugenXServer {
                             }
                         }
                         if (notifyPixels != null) notifyFrame(notifyPixels, notifyW, notifyH);
+                    } else {
+                        mLastPutInfo = "skip fmt=" + format + " d=" + depth + " " + w + "x" + h + " len=" + p.length;
                     }
                     break;
                 }
