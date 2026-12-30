@@ -591,6 +591,10 @@ public class MugenXServer {
                             if ((mask & 0x02) != 0 && off + 4 <= p.length) { d.y = getI16(p, off); off += 4; }
                             if ((mask & 0x04) != 0 && off + 4 <= p.length) { d.width = Math.max(1, getU16(p, off)); off += 4; }
                             if ((mask & 0x08) != 0 && off + 4 <= p.length) { d.height = Math.max(1, getU16(p, off)); off += 4; }
+                            if (d.isWindow && d.mapped && d.width >= 320 && d.height >= 200) {
+                                mActiveRenderWindowId = wid;
+                                mFocusedWindowId = wid;
+                            }
                         }
                     }
                     break;

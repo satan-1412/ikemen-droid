@@ -854,7 +854,13 @@ public final class MugenCoreEngine {
                 return;
             }
             File targetDir = getRuntimeDir(ctx);
-            if (!targetDir.exists()) targetDir.mkdirs();
+            if (targetDir.exists()) {
+                postProgress(main, cb, 68, L("正在清理旧版运行环境残留..."));
+                deleteRecursive(targetDir);
+            }
+            targetDir.mkdirs();
+            targetDir.setExecutable(true, false);
+            targetDir.setReadable(true, false);
 
             postProgress(main, cb, 70, L("正在流式解压 .tar.xz 运行环境..."));
             TarArchiveInputStream tarIn = null;
@@ -876,10 +882,13 @@ public final class MugenCoreEngine {
                     }
                     if (entry.isDirectory()) {
                         outFile.mkdirs();
+                        outFile.setExecutable(true, false);
+                        outFile.setReadable(true, false);
                     } else if (entry.isSymbolicLink()) {
                         File parent = outFile.getParentFile();
                         if (parent != null && !parent.exists()) parent.mkdirs();
-                        if (outFile.exists()) outFile.delete();
+                        // 无条件 delete，防止悬空软链接导致 exists()==false 但 Os.symlink 抛 EEXIST
+                        outFile.delete();
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                             try {
                                 android.system.Os.symlink(entry.getLinkName(), outFile.getAbsolutePath());
@@ -896,7 +905,14 @@ public final class MugenCoreEngine {
                         bos.flush();
                         bos.close();
                         int mode = entry.getMode();
-                        if ((mode & 0111) != 0 || outFile.getName().endsWith(".sh") || outFile.getName().endsWith(".so")) {
+                        String fname = outFile.getName();
+                        if ((mode & 0111) != 0
+                                || fname.endsWith(".sh")
+                                || fname.endsWith(".so")
+                                || fname.contains(".so.")
+                                || fname.equals("box64")
+                                || fname.equals("box86")
+                                || fname.startsWith("wine")) {
                             outFile.setExecutable(true, false);
                             outFile.setReadable(true, false);
                         }

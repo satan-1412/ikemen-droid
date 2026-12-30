@@ -291,10 +291,56 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                     });
                     return;
                 }
+                File[] execDirs = new File[]{
+                        rtDir,
+                        new File(rtDir, "lib"),
+                        new File(rtDir, "usr"),
+                        new File(rtDir, "usr/lib"),
+                        new File(rtDir, "usr/local"),
+                        new File(rtDir, "usr/local/bin"),
+                        new File(rtDir, "bin"),
+                        new File(rtDir, "opt"),
+                        new File(rtDir, "opt/wine"),
+                        new File(rtDir, "opt/wine/bin"),
+                        new File(rtDir, "wine"),
+                        new File(rtDir, "wine/bin")
+                };
+                for (File d : execDirs) {
+                    if (d.exists() && d.isDirectory()) {
+                        d.setExecutable(true, false);
+                        d.setReadable(true, false);
+                    }
+                }
                 boxBin.setExecutable(true, false);
+                boxBin.setReadable(true, false);
                 wineBin.setExecutable(true, false);
+                wineBin.setReadable(true, false);
+                File wineDir = wineBin.getParentFile();
+                if (wineDir != null && wineDir.isDirectory()) {
+                    File[] wineTools = wineDir.listFiles();
+                    if (wineTools != null) {
+                        for (File wt : wineTools) {
+                            if (wt.isFile()) {
+                                wt.setExecutable(true, false);
+                                wt.setReadable(true, false);
+                            }
+                        }
+                    }
+                }
 
                 List<String> cmd = new ArrayList<>();
+                File ldLinux = is64
+                        ? findFirstExistingFile(
+                                new File(rtDir, "lib/ld-linux-aarch64.so.1"),
+                                new File(rtDir, "usr/lib/ld-linux-aarch64.so.1"))
+                        : null;
+                if (ldLinux != null) {
+                    ldLinux.setExecutable(true, false);
+                    ldLinux.setReadable(true, false);
+                    cmd.add(ldLinux.getAbsolutePath());
+                    cmd.add("--library-path");
+                    cmd.add(rtDir.getAbsolutePath() + "/usr/lib:" + rtDir.getAbsolutePath() + "/lib");
+                }
                 cmd.add(boxBin.getAbsolutePath());
                 cmd.add(wineBin.getAbsolutePath());
                 cmd.add(mExePath);
@@ -438,13 +484,14 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         env.put("TMPDIR", tmpDir.getAbsolutePath());
         env.put("DISPLAY", mXServer != null ? mXServer.getDisplayEnvValue() : "127.0.0.1:0");
         env.put("WINEPREFIX", winlatorPrefix.getAbsolutePath());
-        env.put("WINEESYNC", "1");
+        env.put("WINEESYNC", "0");
+        env.put("WINEFSYNC", "0");
         env.put("WINE_DO_NOT_CREATE_DXGI_DEVICE_MANAGER", "1");
         env.put("WINEDEBUG", "-all,err+module,err+x11drv");
         env.put("WINEDLLOVERRIDES", "mscoree,mshtml=");
         env.put("LC_ALL", mCjkLocale != null ? mCjkLocale : "zh_CN.UTF-8");
         env.put("LANG", mCjkLocale != null ? mCjkLocale : "zh_CN.UTF-8");
-        env.put("LD_LIBRARY_PATH", rt + "/usr/lib:" + rt + "/lib:" + getApplicationInfo().nativeLibraryDir);
+        env.put("LD_LIBRARY_PATH", rt + "/usr/lib:" + rt + "/lib");
         env.put("BOX64_LD_LIBRARY_PATH", rt + "/lib/x86_64-linux-gnu");
         env.put("PATH", rt + "/opt/wine/bin:" + rt + "/usr/local/bin:" + rt + "/usr/bin:" + rt + "/bin:" + rt + "/wine/bin:/system/bin");
         env.put("MUGEN_RENDERER", mRendererMode != null ? mRendererMode : "gladio_vram");
