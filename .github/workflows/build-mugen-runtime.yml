@@ -154,7 +154,7 @@ jobs:
           static int (*real_stat_fn)(const char *, struct stat *) = NULL;
           static int (*real_lstat_fn)(const char *, struct stat *) = NULL;
           static int (*real_fstatat_fn)(int, const char *, struct stat *, int) = NULL;
-          static int (*real_fstatat64_fn)(int, const char *, struct stat *, int) = NULL;
+          static int (*real_fstatat64_fn)(int, const char *, struct stat64 *, int) = NULL;
           static int (*real_access_fn)(const char *, int) = NULL;
           static int (*real_faccessat_fn)(int, const char *, int, int) = NULL;
           static int (*real_unlink_fn)(const char *) = NULL;
@@ -346,7 +346,7 @@ jobs:
               return real_fstatat_fn(dirfd, rewrite_path(path, buf, sizeof(buf)), st, flags);
           }
 
-          int fstatat64(int dirfd, const char *path, struct stat *st, int flags) {
+          int fstatat64(int dirfd, const char *path, struct stat64 *st, int flags) {
               if (!real_fstatat64_fn) real_fstatat64_fn = get_next_sym("fstatat64");
               if (!real_fstatat64_fn) real_fstatat64_fn = get_next_sym("fstatat");
               char buf[PATH_MAX];
