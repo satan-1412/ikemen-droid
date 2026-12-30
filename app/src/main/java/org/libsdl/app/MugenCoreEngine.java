@@ -556,7 +556,7 @@ public final class MugenCoreEngine {
                         String line = lines[i];
                         String trimmed = line.trim();
                         if (trimmed.startsWith("RenderMode")) {
-                            out.append("RenderMode = OpenGL");
+                            out.append("RenderMode = System");
                             setRender = true;
                         } else if (trimmed.startsWith("SpriteDecompressionBufferSize")) {
                             out.append("SpriteDecompressionBufferSize = ").append(bufKB);
@@ -575,18 +575,18 @@ public final class MugenCoreEngine {
 
                     writeTextFile(cfg, out.toString());
                     if (isMugen11) {
-                        report.append(L("mugen.cfg 已切换 OpenGL 硬件渲染"));
+                        report.append(L("mugen.cfg 已切换高速 X11 直出渲染 (System)"));
                         if (setBuf) report.append(" · ").append(L("精灵解压缓冲 ")).append(bufKB / 1024).append("MB");
                     } else {
                         report.append(L("已检测为 WinMUGEN / 1.0 配置，已启用全屏优化"));
                     }
                     if (!setRender && !isMugen11) {
-                        // WinMUGEN / 1.0 使用 DirectDraw，写入 cnc-ddraw OpenGL 桥接配置（解除 VSync）
+                        // WinMUGEN / 1.0 使用 DirectDraw，写入 cnc-ddraw GDI 极速桥接配置（直出到 MugenXServer）
                         File ddrawIni = new File(gameRoot, "ddraw.ini");
-                        String ini = "[ddraw]\r\nrenderer=opengl\r\nfullscreen=true\r\nwindowed=false\r\n"
+                        String ini = "[ddraw]\r\nrenderer=gdi\r\nfullscreen=true\r\nwindowed=false\r\n"
                                 + "maintas=true\r\nvsync=false\r\nmaxfps=" + ddrawMaxFps + "\r\nvhack=false\r\n";
                         writeTextFile(ddrawIni, ini);
-                        report.append(" · ").append(L("已生成 cnc-ddraw OpenGL 桥接配置"));
+                        report.append(" · ").append(L("已生成 cnc-ddraw GDI 极速桥接配置"));
                     }
                 } catch (Exception e) {
                     return L("优化 mugen.cfg 失败: ") + e.getMessage();

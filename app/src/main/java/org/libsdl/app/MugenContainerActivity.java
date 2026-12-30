@@ -236,9 +236,46 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
 
     private void injectCncDdrawIfNeeded(File rtDir) {
         if (mGameRoot == null || mGameRoot.isEmpty()) return;
+        // 自动修正旧版配置残留的 OpenGL 渲染模式，确保直出到内置 MugenXServer (PutImage -> EGL14)
+        try {
+            File cfg = new File(mGameRoot, "data/mugen.cfg");
+            if (cfg.exists() && cfg.isFile()) {
+                byte[] rawBytes = new byte[(int) Math.min(cfg.length(), 1024 * 1024)];
+                java.io.FileInputStream fis = new java.io.FileInputStream(cfg);
+                int read = fis.read(rawBytes);
+                fis.close();
+                if (read > 0) {
+                    String text = new String(rawBytes, 0, read, StandardCharsets.UTF_8);
+                    String patched = text.replaceAll("(?im)^\\s*RenderMode\\s*=\\s*OpenGL\\s*$", "RenderMode = System");
+                    if (!patched.equals(text)) {
+                        FileOutputStream fos = new FileOutputStream(cfg, false);
+                        fos.write(patched.getBytes(StandardCharsets.UTF_8));
+                        fos.close();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
         File src = new File(rtDir, "ddraw/ddraw.dll");
         File ini = new File(mGameRoot, "ddraw.ini");
         File dst = new File(mGameRoot, "ddraw.dll");
+        if (ini.exists() && ini.isFile()) {
+            try {
+                byte[] rawBytes = new byte[(int) Math.min(ini.length(), 256 * 1024)];
+                java.io.FileInputStream fis = new java.io.FileInputStream(ini);
+                int read = fis.read(rawBytes);
+                fis.close();
+                if (read > 0) {
+                    String text = new String(rawBytes, 0, read, StandardCharsets.UTF_8);
+                    String patched = text.replaceAll("(?im)^\\s*renderer\\s*=\\s*opengl\\s*$", "renderer=gdi");
+                    if (!patched.equals(text)) {
+                        FileOutputStream fos = new FileOutputStream(ini, false);
+                        fos.write(patched.getBytes(StandardCharsets.UTF_8));
+                        fos.close();
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
         if (!src.exists() || !ini.exists() || dst.exists()) return;
         java.io.FileInputStream in = null;
         FileOutputStream out = null;
@@ -491,6 +528,20 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         env.put("WINEDLLOVERRIDES", "mscoree,mshtml=");
         env.put("LC_ALL", mCjkLocale != null ? mCjkLocale : "zh_CN.UTF-8");
         env.put("LANG", mCjkLocale != null ? mCjkLocale : "zh_CN.UTF-8");
+        String shortRt = rt;
+        File dataDataRt = new File("/data/data/" + getPackageName() + "/files/mugen_runtime");
+        if (dataDataRt.exists()) {
+            shortRt = dataDataRt.getAbsolutePath();
+        }
+        env.put("MUGEN_ROOTFS", shortRt);
+        File redirectSo = new File(rtDir, "usr/lib/libmugen_path_redirect.so");
+        if (redirectSo.exists() && redirectSo.isFile()) {
+            redirectSo.setReadable(true, false);
+            redirectSo.setExecutable(true, false);
+            env.put("LD_PRELOAD", redirectSo.getAbsolutePath());
+        } else {
+            env.remove("LD_PRELOAD");
+        }
         env.put("LD_LIBRARY_PATH", rt + "/usr/lib:" + rt + "/lib");
         env.put("BOX64_LD_LIBRARY_PATH", rt + "/lib/x86_64-linux-gnu");
         env.put("PATH", rt + "/opt/wine/bin:" + rt + "/usr/local/bin:" + rt + "/usr/bin:" + rt + "/bin:" + rt + "/wine/bin:/system/bin");
@@ -513,23 +564,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         env.put("BOX86_DYNAREC", "1");
         env.put("BOX86_DYNAREC_FASTNAN", "1");
         env.put("BOX86_DYNAREC_FASTROUND", "1");
-
-        env.put("MESA_DEBUG", "silent");
-        env.put("MESA_NO_ERROR", "1");
-        env.put("GLADIO_NO_ERROR", "1");
         env.put("vblank_mode", "0");
-
-        env.put("MESA_GL_VERSION_OVERRIDE", "3.3");
-        env.put("MESA_GLTHREAD", "true");
-        env.put("LP_NUM_THREADS", String.valueOf(Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors()))));
-        if ("vortek_vk".equals(mRendererMode)) {
-            // OpenGL 1.1 多线程高兼容模式（适配强依赖 OpenGL 缩放/滤镜的 MUGEN 1.1 整合包）
-            env.put("GALLIUM_DRIVER", "llvmpipe");
-            env.put("LIBGL_ALWAYS_SOFTWARE", "1");
-        } else {
-            // X11 极速直出 + 显存三级代理（2D 格斗低延迟默认模式）
-            env.put("LIBGL_ALWAYS_SOFTWARE", "1");
-        }
     }
 
     private void forwardKeyToContainer(int androidKeyCode, int x11KeySym, int winScanCode, boolean pressed) {
