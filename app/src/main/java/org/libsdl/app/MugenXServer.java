@@ -566,6 +566,10 @@ public class MugenXServer {
                         XDrawable win = new XDrawable(wid, true, parent, x, y, w, h, dataByte, this);
                         mDrawables.put(wid, win);
                     }
+                    if (w >= 64 && h >= 64) {
+                        logDiag("CreateWindow 0x" + Integer.toHexString(wid)
+                                + " parent=0x" + Integer.toHexString(parent) + " (" + w + "x" + h + ")");
+                    }
                     break;
                 }
                 case 2: // ChangeWindowAttributes
@@ -622,6 +626,30 @@ public class MugenXServer {
                     mMapWindowCount++;
                     logDiag("MapWindow 0x" + Integer.toHexString(wid) + " (" + w + "x" + h + ")");
                     sendMapAndExposeEvents(wid, w, h);
+                    break;
+                }
+                case 9: { // MapSubwindows
+                    int parentWid = getU32(p, 0);
+                    List<XDrawable> children = new ArrayList<>();
+                    synchronized (mStateLock) {
+                        for (XDrawable d : mDrawables.values()) {
+                            if (d.isWindow && d.parentId == parentWid && d.id != parentWid) {
+                                d.mapped = true;
+                                children.add(d);
+                                if (d.width >= 160 && d.height >= 120) {
+                                    mActiveRenderWindowId = d.id;
+                                    mFocusedWindowId = d.id;
+                                    mActiveWinW = d.width;
+                                    mActiveWinH = d.height;
+                                }
+                            }
+                        }
+                    }
+                    for (XDrawable c : children) {
+                        mMapWindowCount++;
+                        logDiag("MapSubwindow 0x" + Integer.toHexString(c.id) + " (" + c.width + "x" + c.height + ")");
+                        sendMapAndExposeEvents(c.id, c.width, c.height);
+                    }
                     break;
                 }
                 case 10: { // UnmapWindow
@@ -1236,6 +1264,14 @@ public class MugenXServer {
             ev1.write(0);
             writeZeros(ev1, 19);
 
+            // VisibilityNotify (type 15, state=0 VisibilityUnobscured)
+            ByteArrayOutputStream evVis = new ByteArrayOutputStream(32);
+            evVis.write(15); evVis.write(0);
+            writeU16(evVis, sequenceNumber);
+            writeU32(evVis, wid);
+            evVis.write(0); // VisibilityUnobscured
+            writeZeros(evVis, 23);
+
             // Expose (type 12)
             ByteArrayOutputStream ev2 = new ByteArrayOutputStream(32);
             ev2.write(12); ev2.write(0);
@@ -1247,8 +1283,9 @@ public class MugenXServer {
             writeZeros(ev2, 14);
             try {
                 sendRaw(ev1.toByteArray());
+                sendRaw(evVis.toByteArray());
                 sendRaw(ev2.toByteArray());
-            } catch (IOException ignored) {}
+            } catch (Throwable ignored) {}
         }
 
         private void sendConfigureNotify(int wid, int x, int y, int w, int h) {

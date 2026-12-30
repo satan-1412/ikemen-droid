@@ -82,6 +82,8 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
     private int mTargetFps = 60;
     private MugenXServer mXServer = null;
     private MugenXRenderer mXRenderer = null;
+    private int mXServerWidth = 1280;
+    private int mXServerHeight = 720;
     private volatile long mLaunchTimestampMs = 0L;
     private volatile File mLiveLogFile = null;
 
@@ -176,6 +178,8 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         int screenH = Math.min(dm.widthPixels, dm.heightPixels);
         int xW = Math.min(1280, Math.max(640, screenW));
         int xH = Math.min(720, Math.max(480, screenH));
+        mXServerWidth = xW;
+        mXServerHeight = xH;
 
         mXRenderer = new MugenXRenderer(false);
         mXServer = new MugenXServer(xW, xH);
@@ -434,6 +438,8 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                 }
                 cmd.add(boxBin.getAbsolutePath());
                 cmd.add(wineBin.getAbsolutePath());
+                cmd.add("explorer");
+                cmd.add("/desktop=shell," + mXServerWidth + "x" + mXServerHeight);
                 cmd.add(wineLaunchTarget);
 
                 try {
@@ -637,7 +643,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         env.put("WINEESYNC", "0");
         env.put("WINEFSYNC", "0");
         env.put("WINE_DO_NOT_CREATE_DXGI_DEVICE_MANAGER", "1");
-        env.put("WINEDEBUG", "-all,err+module,err+x11drv");
+        env.put("WINEDEBUG", "-all,err+module,err+x11drv,warn+x11drv");
         env.put("WINEDLLOVERRIDES", "mscoree,mshtml=;winepulse.drv=d");
         env.put("LC_ALL", mCjkLocale != null ? mCjkLocale : "zh_CN.UTF-8");
         env.put("LANG", mCjkLocale != null ? mCjkLocale : "zh_CN.UTF-8");
