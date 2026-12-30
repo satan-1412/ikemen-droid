@@ -25,7 +25,7 @@ permissions:
 
 jobs:
   package-mugen-runtime:
-    name: Package & Release MUGEN 64/32-bit Runtime (Ultra-Slim)
+    name: Package & Release MUGEN 64/32-bit Runtime (Patched & Ultra-Slim)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -37,7 +37,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            curl unzip xz-utils zstd tar cmake ninja-build \
+            curl unzip xz-utils zstd tar cmake ninja-build patchelf file \
             binutils-aarch64-linux-gnu \
             gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf
 
@@ -68,10 +68,12 @@ jobs:
           unzip -q work/dl/cnc-ddraw.zip -d work/ddraw
           tar -xJf work/dl/wine32.tar.xz -C work/wine32 --strip-components=1
 
-      - name: Assemble Ultra-Slim High-Performance ARM64 Runtime (mugen-runtime-arm64.tar.xz)
+      - name: Assemble Patched Ultra-Slim ARM64 Runtime (mugen-runtime-arm64.tar.xz)
         run: |
           set -euo pipefail
           STAGE="work/stage-arm64"
+          OLD_PREFIX="/data/data/com.winlator/files/rootfs"
+          NEW_PREFIX="/data/data/org.ikemen_engine.ikemen_go/files/mugen_runtime"
           rm -rf "$STAGE"
           mkdir -p "$STAGE"
 
@@ -91,12 +93,12 @@ jobs:
             exit 1
           fi
 
-          # 2. 按 Winlator 11.3 RootFS 规范补齐目录（不拷无用的 35 个 Winlator App UI/音频 .so，立省 ~15MB）
+          # 2. 按 Winlator 11.3 RootFS 规范补齐目录（不拷无用的 Winlator App UI/音频 .so）
           mkdir -p "$STAGE/usr/bin" "$STAGE/usr/lib" "$STAGE/usr/local/bin" \
                    "$STAGE/bin" "$STAGE/lib" "$STAGE/ddraw" \
                    "$STAGE/home/xuser/.wine" "$STAGE/tmp/shm"
 
-          # 3. 仅提取轻量 Gladio 驱动（0.1MB），不塞 60-80MB 冗余 Turnip/Zink/Vortek/VirGL 驱动栈
+          # 3. 仅提取轻量 Gladio 驱动（~0.1MB），不塞 60-80MB 冗余 Turnip/Zink/Vortek/VirGL 驱动栈
           if [[ -f work/winlator/assets/graphics_driver/gladio-1.2.tzst ]]; then
             tar --zstd --keep-directory-symlink -xf work/winlator/assets/graphics_driver/gladio-1.2.tzst -C "$STAGE" || true
           fi
@@ -118,7 +120,7 @@ jobs:
           # 5. 放入 cnc-ddraw（WinMUGEN / MUGEN 1.0 DirectDraw -> OpenGL 加速）
           cp -a work/ddraw/ddraw.dll "$STAGE/ddraw/ddraw.dll" 2>/dev/null || true
 
-          # 6. MUGEN 深度安全瘦身（保留完整 32/64 位游戏核心 DLL，剔除非 MUGEN 重型子系统 + 去调试符号）
+          # 6. MUGEN 深度安全瘦身（保留完整 32/64 位游戏核心 DLL，剔除非 MUGEN 重型子系统）
           echo "==> Size before slimming:"
           du -sh "$STAGE"
 
@@ -149,25 +151,64 @@ jobs:
             \) -delete 2>/dev/null || true
           fi
 
-          # 6.3 剥离 ARM64 Linux ELF 共享库调试符号（仅处理 .so，绝不碰 Windows PE .dll/.exe）
-          find "$STAGE" -type f -name "*.so*" -exec aarch64-linux-gnu-strip --strip-unneeded {} + 2>/dev/null || true
+          # 6.3 剥离 ARM64 Linux ELF 共享库调试符号（跳过 ld-linux / libc 等核心 glibc 库，绝不碰 Windows PE）
+          find "$STAGE" -type f -name "*.so*" \
+            ! -name "ld-linux*" ! -name "libc.so*" ! -name "libm.so*" \
+            ! -name "libpthread*" ! -name "libdl*" ! -name "libresolv*" \
+            -exec aarch64-linux-gnu-strip --strip-unneeded {} + 2>/dev/null || true
           aarch64-linux-gnu-strip --strip-unneeded "$STAGE/usr/local/bin/box64" "$STAGE/bin/box64" 2>/dev/null || true
+
+          # 6.4 批量修正所有 ARM64 ELF 的 PT_INTERP 与 RUNPATH，彻底清除硬编码的 com.winlator 路径
+          echo "==> Patching ELF PT_INTERP & RUNPATH from com.winlator to org.ikemen_engine.ikemen_go..."
+          PATCHED_COUNT=0
+          while IFS= read -r -d '' f; do
+            # 仅处理 ARM64 ELF（跳过脚本、Windows PE、x86 ELF）
+            FINFO=$(file -b "$f" 2>/dev/null || true)
+            if [[ "$FINFO" != *"ELF 64-bit LSB"*"ARM aarch64"* ]]; then
+              continue
+            fi
+            CUR_INTERP=$(patchelf --print-interpreter "$f" 2>/dev/null || true)
+            if [[ -n "$CUR_INTERP" && "$CUR_INTERP" == *"com.winlator"* ]]; then
+              NEW_INTERP="${CUR_INTERP//$OLD_PREFIX/$NEW_PREFIX}"
+              patchelf --set-interpreter "$NEW_INTERP" "$f"
+              PATCHED_COUNT=$((PATCHED_COUNT + 1))
+            fi
+            CUR_RPATH=$(patchelf --print-rpath "$f" 2>/dev/null || true)
+            if [[ -n "$CUR_RPATH" && "$CUR_RPATH" == *"com.winlator"* ]]; then
+              NEW_RPATH="${CUR_RPATH//$OLD_PREFIX/$NEW_PREFIX}"
+              patchelf --set-rpath "$NEW_RPATH" "$f"
+              PATCHED_COUNT=$((PATCHED_COUNT + 1))
+            fi
+          done < <(find "$STAGE" -type f -print0)
+          echo "==> Total ELF patchelf operations applied: $PATCHED_COUNT"
 
           echo "==> Size after slimming:"
           du -sh "$STAGE"
 
-          # 7. 严格完整性自检
+          # 7. 严格完整性与 PT_INTERP 自检（确保彻底不含 com.winlator）
           WINE64_CHECK=$(find "$STAGE" -type f \( -name "wine" -o -name "wine64" \) | head -n 1 || true)
-          if [[ ! -f "$STAGE/usr/local/bin/box64" || -z "$WINE64_CHECK" ]]; then
-            echo "::error::ARM64 runtime incomplete! box64=$STAGE/usr/local/bin/box64 wine=$WINE64_CHECK"
+          LD_CHECK=$(find "$STAGE" -type f -name "ld-linux-aarch64.so.1" | head -n 1 || true)
+          if [[ ! -f "$STAGE/usr/local/bin/box64" || -z "$WINE64_CHECK" || -z "$LD_CHECK" ]]; then
+            echo "::error::ARM64 runtime incomplete! box64=$STAGE/usr/local/bin/box64 wine=$WINE64_CHECK ld=$LD_CHECK"
             exit 1
           fi
-          chmod +x "$STAGE/usr/local/bin/box64" "$STAGE/bin/box64" "$WINE64_CHECK" 2>/dev/null || true
-          echo "Verified ARM64: box64=$STAGE/usr/local/bin/box64, wine=$WINE64_CHECK"
+          BOX64_INTERP=$(patchelf --print-interpreter "$STAGE/usr/local/bin/box64" || true)
+          echo "Verified box64 PT_INTERP: $BOX64_INTERP"
+          if [[ "$BOX64_INTERP" == *"com.winlator"* ]]; then
+            echo "::error::box64 still references com.winlator in PT_INTERP!"
+            exit 1
+          fi
+
+          # 赋予核心可执行文件与动态链接器 0755 权限
+          chmod 0755 "$STAGE/usr/local/bin/box64" "$STAGE/bin/box64" "$LD_CHECK" "$WINE64_CHECK" 2>/dev/null || true
+          if [[ -d "$STAGE/opt/wine/bin" ]]; then
+            chmod 0755 "$STAGE/opt/wine/bin/"* 2>/dev/null || true
+          fi
+          echo "Verified ARM64: box64=$STAGE/usr/local/bin/box64, wine=$WINE64_CHECK, ld=$LD_CHECK"
 
           mkdir -p dist
-          echo "==> Compressing mugen-runtime-arm64.tar.xz (xz -9)..."
-          tar -C "$STAGE" -cf - . | xz -9 -T0 > dist/mugen-runtime-arm64.tar.xz
+          echo "==> Compressing mugen-runtime-arm64.tar.xz (xz -9e)..."
+          tar -C "$STAGE" -cf - . | xz -9e -T0 > dist/mugen-runtime-arm64.tar.xz
           ls -lh dist/mugen-runtime-arm64.tar.xz
 
       - name: Build & Assemble Ultra-Slim High-Performance ARM32 Runtime (mugen-runtime-arm32.tar.xz)
@@ -207,7 +248,10 @@ jobs:
 
           # 3. 放入 cnc-ddraw
           cp -a work/ddraw/ddraw.dll "$STAGE32/ddraw/ddraw.dll" 2>/dev/null || true
-          chmod +x "$STAGE32/bin/box86" "$STAGE32/wine/bin/wine" 2>/dev/null || true
+          chmod 0755 "$STAGE32/bin/box86" "$STAGE32/wine/bin/wine" 2>/dev/null || true
+          if [[ -d "$STAGE32/wine/bin" ]]; then
+            chmod 0755 "$STAGE32/wine/bin/"* 2>/dev/null || true
+          fi
 
           # 4. 严格完整性自检
           if [[ ! -f "$STAGE32/bin/box86" || ! -f "$STAGE32/wine/bin/wine" ]]; then
@@ -217,8 +261,8 @@ jobs:
           du -sh "$STAGE32"
 
           mkdir -p dist
-          echo "==> Compressing mugen-runtime-arm32.tar.xz (xz -9)..."
-          tar -C "$STAGE32" -cf - . | xz -9 -T0 > dist/mugen-runtime-arm32.tar.xz
+          echo "==> Compressing mugen-runtime-arm32.tar.xz (xz -9e)..."
+          tar -C "$STAGE32" -cf - . | xz -9e -T0 > dist/mugen-runtime-arm32.tar.xz
           ls -lh dist/mugen-runtime-arm32.tar.xz
 
       - name: Generate Checksums
@@ -233,9 +277,9 @@ jobs:
           tag_name: ${{ github.event.inputs.release_tag || 'mugen-addon-v1' }}
           name: "MUGEN Runtime Add-on (${{ github.event.inputs.release_tag || 'mugen-addon-v1' }})"
           body: |
-            Ultra-slim high-performance MUGEN compatibility runtime archives for Ikemen-Droid (`MugenCoreEngine`).
+            Patched ultra-slim high-performance MUGEN compatibility runtime archives for Ikemen-Droid (`MugenCoreEngine`).
             Auto-selected by device ABI:
-            - `mugen-runtime-arm64.tar.xz`: 64-bit ARM64 (Winlator 11.3 RootFS + Box64 DynaRec + Wine WoW64 + cnc-ddraw, stripped & MUGEN-slimmed)
+            - `mugen-runtime-arm64.tar.xz`: 64-bit ARM64 (Winlator 11.3 RootFS + Box64 DynaRec + Wine WoW64 + cnc-ddraw, patchelf-fixed for `org.ikemen_engine.ikemen_go`, stripped & MUGEN-slimmed)
             - `mugen-runtime-arm32.tar.xz`: 32-bit ARM32 (Box86 NEON DynaRec + Kron4ek 32-bit Wine + cnc-ddraw, stripped & MUGEN-slimmed)
             - All bundled upstream components are LGPL-2.1 / MIT compliant (see `THIRD_PARTY_NOTICES.txt`).
           files: |
