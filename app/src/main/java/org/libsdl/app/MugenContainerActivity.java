@@ -301,8 +301,54 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                 File winePrefix = MugenCoreEngine.RuntimeManager.getWinePrefixDir(MugenContainerActivity.this);
                 if (!winePrefix.exists()) winePrefix.mkdirs();
 
-                // WinMUGEN / 1.0 自动注入 cnc-ddraw
+                // 提前检测内部存储剩余空间，避免 Wine 初始化 system.reg 时报 No space left on device
+                long freeMB = rtDir.getUsableSpace() / (1024L * 1024L);
+                if (freeMB < 64L) {
+                    final String lowSpaceMsg = MugenCoreEngine.L("手机内部存储剩余空间不足（当前仅剩 ")
+                            + freeMB
+                            + MugenCoreEngine.L(" MB），Wine 无法保存注册表 (system.reg)。\n请清理至少 500 MB 内部空间后重试。");
+                    mUiHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            showExitDiagnosticDialog(28, lowSpaceMsg);
+                        }
+                    });
+                    return;
+                }
+
+                // WinMUGEN / 1.0 自动注入 cnc-ddraw 与配置修正
                 injectCncDdrawIfNeeded(rtDir);
+
+                // 为 Wine 前缀建立标准盘符软链接：G: -> 当前游戏目录，彻底绕开 Android 根目录遍历限制
+                String wineLaunchTarget = mExePath;
+                try {
+                    File activePrefix = new File(rtDir, "home/xuser/.wine");
+                    File driveC = new File(activePrefix, "drive_c");
+                    File dosDevices = new File(activePrefix, "dosdevices");
+                    driveC.mkdirs();
+                    dosDevices.mkdirs();
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                        File linkC = new File(dosDevices, "c:");
+                        if (!linkC.exists()) {
+                            try { android.system.Os.symlink("../drive_c", linkC.getAbsolutePath()); } catch (Throwable ignored) {}
+                        }
+                        File linkZ = new File(dosDevices, "z:");
+                        if (!linkZ.exists()) {
+                            try { android.system.Os.symlink("/", linkZ.getAbsolutePath()); } catch (Throwable ignored) {}
+                        }
+                        if (mGameRoot != null && !mGameRoot.isEmpty()) {
+                            File linkG = new File(dosDevices, "g:");
+                            linkG.delete();
+                            android.system.Os.symlink(mGameRoot, linkG.getAbsolutePath());
+                            String exeName = new File(mExePath).getName();
+                            if (exeName != null && !exeName.isEmpty()) {
+                                wineLaunchTarget = "G:\\" + exeName;
+                            }
+                        }
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "Setup Wine G: drive failed, fallback to raw path: " + t.getMessage());
+                }
 
                 // 完全对齐 Winlator 11.3：跳过 /system/bin/sh，直接拉起 box64/box86 + wine，避免 Bionic sh 撞 glibc libc.so
                 boolean is64 = MugenCoreEngine.RuntimeManager.isDevice64Bit();
@@ -380,7 +426,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                 }
                 cmd.add(boxBin.getAbsolutePath());
                 cmd.add(wineBin.getAbsolutePath());
-                cmd.add(mExePath);
+                cmd.add(wineLaunchTarget);
 
                 try {
                     ProcessBuilder pb = new ProcessBuilder(cmd);

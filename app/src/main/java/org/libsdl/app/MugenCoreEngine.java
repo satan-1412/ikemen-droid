@@ -545,17 +545,63 @@ public final class MugenCoreEngine {
 
                     String raw = readTextFile(cfg);
                     boolean isMugen11 = raw.contains("RenderMode") || raw.contains("SpriteDecompressionBufferSize");
+                    // MUGEN 1.0 / 1.1 使用 SDL 1.2 键值；WinMUGEN 使用 Allegro 4 键值
+                    boolean isSdlKeymap = isMugen11 || raw.contains("GameWidth") || raw.contains("GameHeight");
                     String[] lines = raw.split("\r?\n", -1);
-                    StringBuilder out = new StringBuilder(raw.length() + 256);
+                    StringBuilder out = new StringBuilder(raw.length() + 512);
 
                     int bufKB = (!is64BitDevice) ? 16384 : (totalRamMB >= 10240 ? 65536 : 32768);
                     boolean setRender = false;
                     boolean setBuf = false;
+                    boolean inP1Keys = false;
+                    boolean syncedKeys = false;
 
                     for (int i = 0; i < lines.length; i++) {
                         String line = lines[i];
                         String trimmed = line.trim();
-                        if (trimmed.startsWith("RenderMode")) {
+                        if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                            inP1Keys = trimmed.equalsIgnoreCase("[P1 Keys]");
+                            out.append(line);
+                        } else if (inP1Keys && trimmed.contains("=")) {
+                            int eq = trimmed.indexOf('=');
+                            String k = trimmed.substring(0, eq).trim().toLowerCase(Locale.US);
+                            if (k.equals("jump")) {
+                                out.append("Jump   = ").append(isSdlKeymap ? 273 : 84);
+                                syncedKeys = true;
+                            } else if (k.equals("crouch")) {
+                                out.append("Crouch = ").append(isSdlKeymap ? 274 : 85);
+                                syncedKeys = true;
+                            } else if (k.equals("left")) {
+                                out.append("Left   = ").append(isSdlKeymap ? 276 : 82);
+                                syncedKeys = true;
+                            } else if (k.equals("right")) {
+                                out.append("Right  = ").append(isSdlKeymap ? 275 : 83);
+                                syncedKeys = true;
+                            } else if (k.equals("a")) {
+                                out.append("A      = ").append(isSdlKeymap ? 97 : 1);
+                                syncedKeys = true;
+                            } else if (k.equals("b")) {
+                                out.append("B      = ").append(isSdlKeymap ? 98 : 2);
+                                syncedKeys = true;
+                            } else if (k.equals("c")) {
+                                out.append("C      = ").append(isSdlKeymap ? 99 : 3);
+                                syncedKeys = true;
+                            } else if (k.equals("x")) {
+                                out.append("X      = ").append(isSdlKeymap ? 120 : 24);
+                                syncedKeys = true;
+                            } else if (k.equals("y")) {
+                                out.append("Y      = ").append(isSdlKeymap ? 121 : 25);
+                                syncedKeys = true;
+                            } else if (k.equals("z")) {
+                                out.append("Z      = ").append(isSdlKeymap ? 122 : 26);
+                                syncedKeys = true;
+                            } else if (k.equals("start")) {
+                                out.append("Start  = ").append(isSdlKeymap ? 13 : 67);
+                                syncedKeys = true;
+                            } else {
+                                out.append(line);
+                            }
+                        } else if (trimmed.startsWith("RenderMode")) {
                             out.append("RenderMode = System");
                             setRender = true;
                         } else if (trimmed.startsWith("SpriteDecompressionBufferSize")) {
@@ -579,6 +625,9 @@ public final class MugenCoreEngine {
                         if (setBuf) report.append(" · ").append(L("精灵解压缓冲 ")).append(bufKB / 1024).append("MB");
                     } else {
                         report.append(L("已检测为 WinMUGEN / 1.0 配置，已启用全屏优化"));
+                    }
+                    if (syncedKeys) {
+                        report.append(" · ").append(L("已自动适配屏幕默认按键键值"));
                     }
                     if (!setRender && !isMugen11) {
                         // WinMUGEN / 1.0 使用 DirectDraw，写入 cnc-ddraw GDI 极速桥接配置（直出到 MugenXServer）
