@@ -38,7 +38,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             curl unzip xz-utils zstd tar cmake ninja-build patchelf file \
-            binutils-aarch64-linux-gnu \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
             gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf
 
       - name: Download Verified Upstream Components (64-bit & 32-bit)
@@ -93,17 +93,12 @@ jobs:
             exit 1
           fi
 
-          # 2. 按 Winlator 11.3 RootFS 规范补齐目录（不拷无用的 Winlator App UI/音频 .so）
+          # 2. 按 Winlator 11.3 RootFS 规范补齐目录
           mkdir -p "$STAGE/usr/bin" "$STAGE/usr/lib" "$STAGE/usr/local/bin" \
                    "$STAGE/bin" "$STAGE/lib" "$STAGE/ddraw" \
                    "$STAGE/home/xuser/.wine" "$STAGE/tmp/shm"
 
-          # 3. 仅提取轻量 Gladio 驱动（~0.1MB），不塞 60-80MB 冗余 Turnip/Zink/Vortek/VirGL 驱动栈
-          if [[ -f work/winlator/assets/graphics_driver/gladio-1.2.tzst ]]; then
-            tar --zstd --keep-directory-symlink -xf work/winlator/assets/graphics_driver/gladio-1.2.tzst -C "$STAGE" || true
-          fi
-
-          # 4. 提取最新官方内置 Box64（与 Winlator 11.3 usr/local/bin/box64 一致）
+          # 3. 提取最新官方内置 Box64（与 Winlator 11.3 usr/local/bin/box64 一致）
           BOX64_ARCH=$(find work/winlator/assets -type f -iname "*box64*.tzst" | sort -V | tail -n 1 || true)
           if [[ -n "$BOX64_ARCH" ]]; then
             echo "==> Extracting Box64 from $BOX64_ARCH..."
@@ -117,18 +112,456 @@ jobs:
             cp -a "$BOX64_FOUND" "$STAGE/bin/box64"
           fi
 
-          # 5. 放入 cnc-ddraw（WinMUGEN / MUGEN 1.0 DirectDraw -> OpenGL 加速）
+          # 4. 编译 ARM64 glibc 路径重定向预加载库 (libmugen_path_redirect.so)
+          #    彻底解决 Winlator 11.3 rootfs 内 167 个二进制 (wineserver / ntdll.so / libc / libxcb)
+          #    硬编码 /data/data/com.winlator/files/rootfs 导致的 chdir/socket Permission denied
+          echo "==> Compiling ARM64 libmugen_path_redirect.so..."
+          cat << 'CEOF' > work/libmugen_path_redirect.c
+          #define _GNU_SOURCE
+          #include <dlfcn.h>
+          #include <dirent.h>
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <limits.h>
+          #include <stdarg.h>
+          #include <stdbool.h>
+          #include <stddef.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/socket.h>
+          #include <sys/stat.h>
+          #include <sys/syscall.h>
+          #include <sys/types.h>
+          #include <sys/un.h>
+          #include <unistd.h>
+
+          #define OLD_PREFIX_1 "/data/data/com.winlator/files/rootfs"
+          #define OLD_PREFIX_1_LEN 36
+          #define OLD_PREFIX_2 "/data/user/0/com.winlator/files/rootfs"
+          #define OLD_PREFIX_2_LEN 38
+          #define DEFAULT_NEW_PREFIX "/data/data/org.ikemen_engine.ikemen_go/files/mugen_runtime"
+
+          static void *(*real_dlsym_fn)(void *, const char *) = NULL;
+          static void *(*real_dlopen_fn)(const char *, int) = NULL;
+          static int (*real_chdir_fn)(const char *) = NULL;
+          static int (*real_mkdir_fn)(const char *, mode_t) = NULL;
+          static int (*real_mkdirat_fn)(int, const char *, mode_t) = NULL;
+          static int (*real_open_fn)(const char *, int, ...) = NULL;
+          static int (*real_open64_fn)(const char *, int, ...) = NULL;
+          static int (*real_openat_fn)(int, const char *, int, ...) = NULL;
+          static int (*real_openat64_fn)(int, const char *, int, ...) = NULL;
+          static int (*real_stat_fn)(const char *, struct stat *) = NULL;
+          static int (*real_lstat_fn)(const char *, struct stat *) = NULL;
+          static int (*real_fstatat_fn)(int, const char *, struct stat *, int) = NULL;
+          static int (*real_fstatat64_fn)(int, const char *, struct stat *, int) = NULL;
+          static int (*real_access_fn)(const char *, int) = NULL;
+          static int (*real_faccessat_fn)(int, const char *, int, int) = NULL;
+          static int (*real_unlink_fn)(const char *) = NULL;
+          static int (*real_unlinkat_fn)(int, const char *, int) = NULL;
+          static int (*real_bind_fn)(int, const struct sockaddr *, socklen_t) = NULL;
+          static int (*real_connect_fn)(int, const struct sockaddr *, socklen_t) = NULL;
+          static int (*real_execve_fn)(const char *, char *const[], char *const[]) = NULL;
+          static DIR *(*real_opendir_fn)(const char *) = NULL;
+          static FILE *(*real_fopen_fn)(const char *, const char *) = NULL;
+          static FILE *(*real_fopen64_fn)(const char *, const char *) = NULL;
+          static int (*real_rename_fn)(const char *, const char *) = NULL;
+          static int (*real_renameat_fn)(int, const char *, int, const char *) = NULL;
+          static int (*real_symlink_fn)(const char *, const char *) = NULL;
+          static ssize_t (*real_readlink_fn)(const char *, char *, size_t) = NULL;
+          static ssize_t (*real_readlinkat_fn)(int, const char *, char *, size_t) = NULL;
+          static int (*real_chmod_fn)(const char *, mode_t) = NULL;
+          static char *(*real_realpath_fn)(const char *, char *) = NULL;
+          static long (*real_syscall_fn)(long, ...) = NULL;
+
+          static void *resolve_real_dlsym(void) {
+              if (!real_dlsym_fn) {
+                  real_dlsym_fn = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
+                  if (!real_dlsym_fn) real_dlsym_fn = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.17");
+              }
+              return (void *)real_dlsym_fn;
+          }
+
+          static void *get_next_sym(const char *name) {
+              resolve_real_dlsym();
+              return real_dlsym_fn ? real_dlsym_fn(RTLD_NEXT, name) : NULL;
+          }
+
+          static const char *get_new_prefix(void) {
+              const char *env = getenv("MUGEN_ROOTFS");
+              if (env && env[0] == '/') return env;
+              return DEFAULT_NEW_PREFIX;
+          }
+
+          static const char *rewrite_path(const char *path, char *buf, size_t buf_sz) {
+              if (!path) return NULL;
+              size_t old_len = 0;
+              if (strncmp(path, OLD_PREFIX_1, OLD_PREFIX_1_LEN) == 0 &&
+                  (path[OLD_PREFIX_1_LEN] == '\0' || path[OLD_PREFIX_1_LEN] == '/')) {
+                  old_len = OLD_PREFIX_1_LEN;
+              } else if (strncmp(path, OLD_PREFIX_2, OLD_PREFIX_2_LEN) == 0 &&
+                         (path[OLD_PREFIX_2_LEN] == '\0' || path[OLD_PREFIX_2_LEN] == '/')) {
+                  old_len = OLD_PREFIX_2_LEN;
+              } else {
+                  return path;
+              }
+              const char *np = get_new_prefix();
+              int n = snprintf(buf, buf_sz, "%s%s", np, path + old_len);
+              if (n < 0 || (size_t)n >= buf_sz) return path;
+              return buf;
+          }
+
+          static const struct sockaddr *rewrite_sockaddr(const struct sockaddr *addr, socklen_t addrlen,
+                                                         struct sockaddr_un *out_un, socklen_t *out_len) {
+              if (!addr || addr->sa_family != AF_UNIX || addrlen <= sizeof(sa_family_t)) {
+                  *out_len = addrlen;
+                  return addr;
+              }
+              const struct sockaddr_un *in_un = (const struct sockaddr_un *)addr;
+              if (in_un->sun_path[0] == '\0') {
+                  *out_len = addrlen;
+                  return addr;
+              }
+              char orig[sizeof(in_un->sun_path) + 1];
+              size_t plen = addrlen - offsetof(struct sockaddr_un, sun_path);
+              if (plen > sizeof(in_un->sun_path)) plen = sizeof(in_un->sun_path);
+              memcpy(orig, in_un->sun_path, plen);
+              orig[plen] = '\0';
+
+              char rewritten[PATH_MAX];
+              const char *rp = rewrite_path(orig, rewritten, sizeof(rewritten));
+              if (rp == orig) {
+                  *out_len = addrlen;
+                  return addr;
+              }
+              size_t rlen = strlen(rp);
+              if (rlen >= sizeof(out_un->sun_path)) {
+                  *out_len = addrlen;
+                  return addr;
+              }
+              memset(out_un, 0, sizeof(*out_un));
+              out_un->sun_family = AF_UNIX;
+              memcpy(out_un->sun_path, rp, rlen + 1);
+              *out_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + rlen + 1);
+              return (const struct sockaddr *)out_un;
+          }
+
+          void *dlopen(const char *filename, int flags) {
+              if (!real_dlopen_fn) real_dlopen_fn = get_next_sym("dlopen");
+              char buf[PATH_MAX];
+              return real_dlopen_fn(rewrite_path(filename, buf, sizeof(buf)), flags);
+          }
+
+          int chdir(const char *path) {
+              if (!real_chdir_fn) real_chdir_fn = get_next_sym("chdir");
+              char buf[PATH_MAX];
+              return real_chdir_fn(rewrite_path(path, buf, sizeof(buf)));
+          }
+
+          int mkdir(const char *path, mode_t mode) {
+              if (!real_mkdir_fn) real_mkdir_fn = get_next_sym("mkdir");
+              char buf[PATH_MAX];
+              return real_mkdir_fn(rewrite_path(path, buf, sizeof(buf)), mode);
+          }
+
+          int mkdirat(int dirfd, const char *path, mode_t mode) {
+              if (!real_mkdirat_fn) real_mkdirat_fn = get_next_sym("mkdirat");
+              char buf[PATH_MAX];
+              return real_mkdirat_fn(dirfd, rewrite_path(path, buf, sizeof(buf)), mode);
+          }
+
+          int open(const char *path, int flags, ...) {
+              if (!real_open_fn) real_open_fn = get_next_sym("open");
+              char buf[PATH_MAX];
+              const char *rp = rewrite_path(path, buf, sizeof(buf));
+              if (flags & (O_CREAT | O_TMPFILE)) {
+                  va_list ap;
+                  va_start(ap, flags);
+                  mode_t mode = (mode_t)va_arg(ap, int);
+                  va_end(ap);
+                  return real_open_fn(rp, flags, mode);
+              }
+              return real_open_fn(rp, flags);
+          }
+
+          int open64(const char *path, int flags, ...) {
+              if (!real_open64_fn) real_open64_fn = get_next_sym("open64");
+              if (!real_open64_fn) real_open64_fn = get_next_sym("open");
+              char buf[PATH_MAX];
+              const char *rp = rewrite_path(path, buf, sizeof(buf));
+              if (flags & (O_CREAT | O_TMPFILE)) {
+                  va_list ap;
+                  va_start(ap, flags);
+                  mode_t mode = (mode_t)va_arg(ap, int);
+                  va_end(ap);
+                  return real_open64_fn(rp, flags, mode);
+              }
+              return real_open64_fn(rp, flags);
+          }
+
+          int openat(int dirfd, const char *path, int flags, ...) {
+              if (!real_openat_fn) real_openat_fn = get_next_sym("openat");
+              char buf[PATH_MAX];
+              const char *rp = rewrite_path(path, buf, sizeof(buf));
+              if (flags & (O_CREAT | O_TMPFILE)) {
+                  va_list ap;
+                  va_start(ap, flags);
+                  mode_t mode = (mode_t)va_arg(ap, int);
+                  va_end(ap);
+                  return real_openat_fn(dirfd, rp, flags, mode);
+              }
+              return real_openat_fn(dirfd, rp, flags);
+          }
+
+          int openat64(int dirfd, const char *path, int flags, ...) {
+              if (!real_openat64_fn) real_openat64_fn = get_next_sym("openat64");
+              if (!real_openat64_fn) real_openat64_fn = get_next_sym("openat");
+              char buf[PATH_MAX];
+              const char *rp = rewrite_path(path, buf, sizeof(buf));
+              if (flags & (O_CREAT | O_TMPFILE)) {
+                  va_list ap;
+                  va_start(ap, flags);
+                  mode_t mode = (mode_t)va_arg(ap, int);
+                  va_end(ap);
+                  return real_openat64_fn(dirfd, rp, flags, mode);
+              }
+              return real_openat64_fn(dirfd, rp, flags);
+          }
+
+          int stat(const char *path, struct stat *st) {
+              if (!real_stat_fn) real_stat_fn = get_next_sym("stat");
+              char buf[PATH_MAX];
+              return real_stat_fn(rewrite_path(path, buf, sizeof(buf)), st);
+          }
+
+          int lstat(const char *path, struct stat *st) {
+              if (!real_lstat_fn) real_lstat_fn = get_next_sym("lstat");
+              char buf[PATH_MAX];
+              return real_lstat_fn(rewrite_path(path, buf, sizeof(buf)), st);
+          }
+
+          int fstatat(int dirfd, const char *path, struct stat *st, int flags) {
+              if (!real_fstatat_fn) real_fstatat_fn = get_next_sym("fstatat");
+              char buf[PATH_MAX];
+              return real_fstatat_fn(dirfd, rewrite_path(path, buf, sizeof(buf)), st, flags);
+          }
+
+          int fstatat64(int dirfd, const char *path, struct stat *st, int flags) {
+              if (!real_fstatat64_fn) real_fstatat64_fn = get_next_sym("fstatat64");
+              if (!real_fstatat64_fn) real_fstatat64_fn = get_next_sym("fstatat");
+              char buf[PATH_MAX];
+              return real_fstatat64_fn(dirfd, rewrite_path(path, buf, sizeof(buf)), st, flags);
+          }
+
+          int access(const char *path, int mode) {
+              if (!real_access_fn) real_access_fn = get_next_sym("access");
+              char buf[PATH_MAX];
+              return real_access_fn(rewrite_path(path, buf, sizeof(buf)), mode);
+          }
+
+          int faccessat(int dirfd, const char *path, int mode, int flags) {
+              if (!real_faccessat_fn) real_faccessat_fn = get_next_sym("faccessat");
+              char buf[PATH_MAX];
+              return real_faccessat_fn(dirfd, rewrite_path(path, buf, sizeof(buf)), mode, flags);
+          }
+
+          int unlink(const char *path) {
+              if (!real_unlink_fn) real_unlink_fn = get_next_sym("unlink");
+              char buf[PATH_MAX];
+              return real_unlink_fn(rewrite_path(path, buf, sizeof(buf)));
+          }
+
+          int unlinkat(int dirfd, const char *path, int flags) {
+              if (!real_unlinkat_fn) real_unlinkat_fn = get_next_sym("unlinkat");
+              char buf[PATH_MAX];
+              return real_unlinkat_fn(dirfd, rewrite_path(path, buf, sizeof(buf)), flags);
+          }
+
+          int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
+              if (!real_bind_fn) real_bind_fn = get_next_sym("bind");
+              struct sockaddr_un tmp;
+              socklen_t newlen = addrlen;
+              const struct sockaddr *ra = rewrite_sockaddr(addr, addrlen, &tmp, &newlen);
+              return real_bind_fn(sockfd, ra, newlen);
+          }
+
+          int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
+              if (!real_connect_fn) real_connect_fn = get_next_sym("connect");
+              struct sockaddr_un tmp;
+              socklen_t newlen = addrlen;
+              const struct sockaddr *ra = rewrite_sockaddr(addr, addrlen, &tmp, &newlen);
+              return real_connect_fn(sockfd, ra, newlen);
+          }
+
+          int execve(const char *path, char *const argv[], char *const envp[]) {
+              if (!real_execve_fn) real_execve_fn = get_next_sym("execve");
+              char buf[PATH_MAX];
+              return real_execve_fn(rewrite_path(path, buf, sizeof(buf)), argv, envp);
+          }
+
+          DIR *opendir(const char *path) {
+              if (!real_opendir_fn) real_opendir_fn = get_next_sym("opendir");
+              char buf[PATH_MAX];
+              return real_opendir_fn(rewrite_path(path, buf, sizeof(buf)));
+          }
+
+          FILE *fopen(const char *path, const char *mode) {
+              if (!real_fopen_fn) real_fopen_fn = get_next_sym("fopen");
+              char buf[PATH_MAX];
+              return real_fopen_fn(rewrite_path(path, buf, sizeof(buf)), mode);
+          }
+
+          FILE *fopen64(const char *path, const char *mode) {
+              if (!real_fopen64_fn) real_fopen64_fn = get_next_sym("fopen64");
+              if (!real_fopen64_fn) real_fopen64_fn = get_next_sym("fopen");
+              char buf[PATH_MAX];
+              return real_fopen64_fn(rewrite_path(path, buf, sizeof(buf)), mode);
+          }
+
+          int rename(const char *oldpath, const char *newpath) {
+              if (!real_rename_fn) real_rename_fn = get_next_sym("rename");
+              char b1[PATH_MAX], b2[PATH_MAX];
+              return real_rename_fn(rewrite_path(oldpath, b1, sizeof(b1)),
+                                    rewrite_path(newpath, b2, sizeof(b2)));
+          }
+
+          int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath) {
+              if (!real_renameat_fn) real_renameat_fn = get_next_sym("renameat");
+              char b1[PATH_MAX], b2[PATH_MAX];
+              return real_renameat_fn(olddirfd, rewrite_path(oldpath, b1, sizeof(b1)),
+                                      newdirfd, rewrite_path(newpath, b2, sizeof(b2)));
+          }
+
+          int symlink(const char *target, const char *linkpath) {
+              if (!real_symlink_fn) real_symlink_fn = get_next_sym("symlink");
+              char b1[PATH_MAX], b2[PATH_MAX];
+              return real_symlink_fn(rewrite_path(target, b1, sizeof(b1)),
+                                     rewrite_path(linkpath, b2, sizeof(b2)));
+          }
+
+          ssize_t readlink(const char *path, char *out, size_t bufsiz) {
+              if (!real_readlink_fn) real_readlink_fn = get_next_sym("readlink");
+              char buf[PATH_MAX];
+              return real_readlink_fn(rewrite_path(path, buf, sizeof(buf)), out, bufsiz);
+          }
+
+          ssize_t readlinkat(int dirfd, const char *path, char *out, size_t bufsiz) {
+              if (!real_readlinkat_fn) real_readlinkat_fn = get_next_sym("readlinkat");
+              char buf[PATH_MAX];
+              return real_readlinkat_fn(dirfd, rewrite_path(path, buf, sizeof(buf)), out, bufsiz);
+          }
+
+          int chmod(const char *path, mode_t mode) {
+              if (!real_chmod_fn) real_chmod_fn = get_next_sym("chmod");
+              char buf[PATH_MAX];
+              return real_chmod_fn(rewrite_path(path, buf, sizeof(buf)), mode);
+          }
+
+          char *realpath(const char *path, char *resolved_path) {
+              if (!real_realpath_fn) real_realpath_fn = get_next_sym("realpath");
+              char buf[PATH_MAX];
+              return real_realpath_fn(rewrite_path(path, buf, sizeof(buf)), resolved_path);
+          }
+
+          long syscall(long number, ...) {
+              if (!real_syscall_fn) real_syscall_fn = get_next_sym("syscall");
+              va_list ap;
+              va_start(ap, number);
+              long a1 = va_arg(ap, long);
+              long a2 = va_arg(ap, long);
+              long a3 = va_arg(ap, long);
+              long a4 = va_arg(ap, long);
+              long a5 = va_arg(ap, long);
+              long a6 = va_arg(ap, long);
+              va_end(ap);
+
+              char b1[PATH_MAX], b2[PATH_MAX];
+              switch (number) {
+                  case SYS_chdir:
+                      a1 = (long)rewrite_path((const char *)a1, b1, sizeof(b1));
+                      break;
+                  case SYS_openat:
+                  case SYS_mkdirat:
+                  case SYS_newfstatat:
+                  case SYS_faccessat:
+                  case SYS_unlinkat:
+                  case SYS_readlinkat:
+                      a2 = (long)rewrite_path((const char *)a2, b1, sizeof(b1));
+                      break;
+                  case SYS_execve:
+                      a1 = (long)rewrite_path((const char *)a1, b1, sizeof(b1));
+                      break;
+          #ifdef SYS_renameat
+                  case SYS_renameat:
+          #endif
+          #ifdef SYS_renameat2
+                  case SYS_renameat2:
+          #endif
+                      a2 = (long)rewrite_path((const char *)a2, b1, sizeof(b1));
+                      a4 = (long)rewrite_path((const char *)a4, b2, sizeof(b2));
+                      break;
+                  default:
+                      break;
+              }
+              return real_syscall_fn(number, a1, a2, a3, a4, a5, a6);
+          }
+
+          void *dlsym(void *handle, const char *symbol) {
+              resolve_real_dlsym();
+              if (handle != RTLD_NEXT) {
+                  if (strcmp(symbol, "dlopen") == 0) return (void *)dlopen;
+                  if (strcmp(symbol, "chdir") == 0) return (void *)chdir;
+                  if (strcmp(symbol, "mkdir") == 0) return (void *)mkdir;
+                  if (strcmp(symbol, "mkdirat") == 0) return (void *)mkdirat;
+                  if (strcmp(symbol, "open") == 0) return (void *)open;
+                  if (strcmp(symbol, "open64") == 0) return (void *)open64;
+                  if (strcmp(symbol, "openat") == 0) return (void *)openat;
+                  if (strcmp(symbol, "openat64") == 0) return (void *)openat64;
+                  if (strcmp(symbol, "stat") == 0) return (void *)stat;
+                  if (strcmp(symbol, "lstat") == 0) return (void *)lstat;
+                  if (strcmp(symbol, "fstatat") == 0) return (void *)fstatat;
+                  if (strcmp(symbol, "fstatat64") == 0) return (void *)fstatat64;
+                  if (strcmp(symbol, "access") == 0) return (void *)access;
+                  if (strcmp(symbol, "faccessat") == 0) return (void *)faccessat;
+                  if (strcmp(symbol, "unlink") == 0) return (void *)unlink;
+                  if (strcmp(symbol, "unlinkat") == 0) return (void *)unlinkat;
+                  if (strcmp(symbol, "bind") == 0) return (void *)bind;
+                  if (strcmp(symbol, "connect") == 0) return (void *)connect;
+                  if (strcmp(symbol, "execve") == 0) return (void *)execve;
+                  if (strcmp(symbol, "opendir") == 0) return (void *)opendir;
+                  if (strcmp(symbol, "fopen") == 0) return (void *)fopen;
+                  if (strcmp(symbol, "fopen64") == 0) return (void *)fopen64;
+                  if (strcmp(symbol, "rename") == 0) return (void *)rename;
+                  if (strcmp(symbol, "renameat") == 0) return (void *)renameat;
+                  if (strcmp(symbol, "symlink") == 0) return (void *)symlink;
+                  if (strcmp(symbol, "readlink") == 0) return (void *)readlink;
+                  if (strcmp(symbol, "readlinkat") == 0) return (void *)readlinkat;
+                  if (strcmp(symbol, "chmod") == 0) return (void *)chmod;
+                  if (strcmp(symbol, "realpath") == 0) return (void *)realpath;
+                  if (strcmp(symbol, "syscall") == 0) return (void *)syscall;
+              }
+              return real_dlsym_fn ? real_dlsym_fn(handle, symbol) : NULL;
+          }
+          CEOF
+          aarch64-linux-gnu-gcc -shared -fPIC -O2 -Wall \
+            work/libmugen_path_redirect.c -o "$STAGE/usr/lib/libmugen_path_redirect.so" -ldl
+          aarch64-linux-gnu-strip --strip-unneeded "$STAGE/usr/lib/libmugen_path_redirect.so"
+          chmod 0755 "$STAGE/usr/lib/libmugen_path_redirect.so"
+          file "$STAGE/usr/lib/libmugen_path_redirect.so"
+
+          # 5. 放入 cnc-ddraw（WinMUGEN / MUGEN 1.0 DirectDraw -> GDI/X11 加速）
           cp -a work/ddraw/ddraw.dll "$STAGE/ddraw/ddraw.dll" 2>/dev/null || true
 
           # 6. MUGEN 深度安全瘦身（保留完整 32/64 位游戏核心 DLL，剔除非 MUGEN 重型子系统）
           echo "==> Size before slimming:"
           du -sh "$STAGE"
 
-          # 6.1 清理文档、头文件、静态库、图标主题、无用本地化
+          # 6.1 清理文档、头文件、静态库、图标主题、无用本地化与旧 ld.so.cache
           rm -rf "$STAGE"/usr/share/doc "$STAGE"/usr/share/man "$STAGE"/usr/share/info \
                  "$STAGE"/usr/share/gtk-doc "$STAGE"/usr/share/icons "$STAGE"/usr/share/themes \
                  "$STAGE"/usr/share/backgrounds "$STAGE"/usr/share/sounds \
-                 "$STAGE"/usr/include "$STAGE"/var/cache/* "$STAGE"/var/lib/apt/* 2>/dev/null || true
+                 "$STAGE"/usr/include "$STAGE"/var/cache/* "$STAGE"/var/lib/apt/* \
+                 "$STAGE"/etc/ld.so.cache 2>/dev/null || true
           find "$STAGE" -type f \( -name "*.pdb" -o -name "*.a" -o -name "*.la" \) -delete 2>/dev/null || true
           if [[ -d "$STAGE/usr/share/locale" ]]; then
             find "$STAGE/usr/share/locale" -mindepth 1 -maxdepth 1 \
@@ -151,18 +584,24 @@ jobs:
             \) -delete 2>/dev/null || true
           fi
 
-          # 6.3 剥离 ARM64 Linux ELF 共享库调试符号（跳过 ld-linux / libc 等核心 glibc 库，绝不碰 Windows PE）
+          # 6.3 替换文本配置文件中残留的 com.winlator 路径
+          for cfg in "$STAGE/etc/fonts/fonts.conf" "$STAGE/etc/pulse/client.conf" "$STAGE/usr/share/alsa/alsa.conf"; do
+            if [[ -f "$cfg" ]]; then
+              sed -i "s|$OLD_PREFIX|$NEW_PREFIX|g" "$cfg"
+            fi
+          done
+
+          # 6.4 剥离 ARM64 Linux ELF 共享库调试符号（跳过 ld-linux / libc 等核心 glibc 库，绝不碰 Windows PE）
           find "$STAGE" -type f -name "*.so*" \
             ! -name "ld-linux*" ! -name "libc.so*" ! -name "libm.so*" \
             ! -name "libpthread*" ! -name "libdl*" ! -name "libresolv*" \
             -exec aarch64-linux-gnu-strip --strip-unneeded {} + 2>/dev/null || true
           aarch64-linux-gnu-strip --strip-unneeded "$STAGE/usr/local/bin/box64" "$STAGE/bin/box64" 2>/dev/null || true
 
-          # 6.4 批量修正所有 ARM64 ELF 的 PT_INTERP 与 RUNPATH，彻底清除硬编码的 com.winlator 路径
+          # 6.5 批量修正所有 ARM64 ELF 的 PT_INTERP 与 RUNPATH，彻底清除硬编码的 com.winlator 路径
           echo "==> Patching ELF PT_INTERP & RUNPATH from com.winlator to org.ikemen_engine.ikemen_go..."
           PATCHED_COUNT=0
           while IFS= read -r -d '' f; do
-            # 仅处理 ARM64 ELF（跳过脚本、Windows PE、x86 ELF）
             FINFO=$(file -b "$f" 2>/dev/null || true)
             if [[ "$FINFO" != *"ELF 64-bit LSB"*"ARM aarch64"* ]]; then
               continue
@@ -185,11 +624,12 @@ jobs:
           echo "==> Size after slimming:"
           du -sh "$STAGE"
 
-          # 7. 严格完整性与 PT_INTERP 自检（确保彻底不含 com.winlator）
+          # 7. 严格完整性、PT_INTERP 与重定向库自检
           WINE64_CHECK=$(find "$STAGE" -type f \( -name "wine" -o -name "wine64" \) | head -n 1 || true)
           LD_CHECK=$(find "$STAGE" -type f -name "ld-linux-aarch64.so.1" | head -n 1 || true)
-          if [[ ! -f "$STAGE/usr/local/bin/box64" || -z "$WINE64_CHECK" || -z "$LD_CHECK" ]]; then
-            echo "::error::ARM64 runtime incomplete! box64=$STAGE/usr/local/bin/box64 wine=$WINE64_CHECK ld=$LD_CHECK"
+          REDIRECT_SO="$STAGE/usr/lib/libmugen_path_redirect.so"
+          if [[ ! -f "$STAGE/usr/local/bin/box64" || -z "$WINE64_CHECK" || -z "$LD_CHECK" || ! -f "$REDIRECT_SO" ]]; then
+            echo "::error::ARM64 runtime incomplete! box64=$STAGE/usr/local/bin/box64 wine=$WINE64_CHECK ld=$LD_CHECK redirect=$REDIRECT_SO"
             exit 1
           fi
           BOX64_INTERP=$(patchelf --print-interpreter "$STAGE/usr/local/bin/box64" || true)
@@ -200,11 +640,11 @@ jobs:
           fi
 
           # 赋予核心可执行文件与动态链接器 0755 权限
-          chmod 0755 "$STAGE/usr/local/bin/box64" "$STAGE/bin/box64" "$LD_CHECK" "$WINE64_CHECK" 2>/dev/null || true
+          chmod 0755 "$STAGE/usr/local/bin/box64" "$STAGE/bin/box64" "$LD_CHECK" "$WINE64_CHECK" "$REDIRECT_SO" 2>/dev/null || true
           if [[ -d "$STAGE/opt/wine/bin" ]]; then
             chmod 0755 "$STAGE/opt/wine/bin/"* 2>/dev/null || true
           fi
-          echo "Verified ARM64: box64=$STAGE/usr/local/bin/box64, wine=$WINE64_CHECK, ld=$LD_CHECK"
+          echo "Verified ARM64: box64=$STAGE/usr/local/bin/box64, wine=$WINE64_CHECK, ld=$LD_CHECK, redirect=$REDIRECT_SO"
 
           mkdir -p dist
           echo "==> Compressing mugen-runtime-arm64.tar.xz (xz -9e)..."
@@ -279,7 +719,7 @@ jobs:
           body: |
             Patched ultra-slim high-performance MUGEN compatibility runtime archives for Ikemen-Droid (`MugenCoreEngine`).
             Auto-selected by device ABI:
-            - `mugen-runtime-arm64.tar.xz`: 64-bit ARM64 (Winlator 11.3 RootFS + Box64 DynaRec + Wine WoW64 + cnc-ddraw, patchelf-fixed for `org.ikemen_engine.ikemen_go`, stripped & MUGEN-slimmed)
+            - `mugen-runtime-arm64.tar.xz`: 64-bit ARM64 (Winlator 11.3 RootFS + Box64 DynaRec + Wine WoW64 + cnc-ddraw + `libmugen_path_redirect.so` glibc/dlsym/syscall path redirector, patchelf-fixed for `org.ikemen_engine.ikemen_go`, stripped & MUGEN-slimmed)
             - `mugen-runtime-arm32.tar.xz`: 32-bit ARM32 (Box86 NEON DynaRec + Kron4ek 32-bit Wine + cnc-ddraw, stripped & MUGEN-slimmed)
             - All bundled upstream components are LGPL-2.1 / MIT compliant (see `THIRD_PARTY_NOTICES.txt`).
           files: |
