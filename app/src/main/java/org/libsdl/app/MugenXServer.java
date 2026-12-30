@@ -608,11 +608,13 @@ public class MugenXServer {
                 }
                 case 8: { // MapWindow
                     int wid = getU32(p, 0);
-                    int w = mScreenWidth, h = mScreenHeight;
+                    int x = 0, y = 0, w = mScreenWidth, h = mScreenHeight;
                     synchronized (mStateLock) {
                         XDrawable d = mDrawables.get(wid);
                         if (d != null) {
                             d.mapped = true;
+                            x = d.x;
+                            y = d.y;
                             w = d.width;
                             h = d.height;
                             if (w >= 160 && h >= 120) {
@@ -625,6 +627,7 @@ public class MugenXServer {
                     }
                     mMapWindowCount++;
                     logDiag("MapWindow 0x" + Integer.toHexString(wid) + " (" + w + "x" + h + ")");
+                    sendConfigureNotify(wid, x, y, w, h);
                     sendMapAndExposeEvents(wid, w, h);
                     break;
                 }
@@ -922,12 +925,62 @@ public class MugenXServer {
                 }
                 case 55: { // CreateGC
                     int gid = getU32(p, 0);
-                    synchronized (mStateLock) { mGCs.put(gid, new XGC(gid)); }
+                    int mask = getU32(p, 8);
+                    synchronized (mStateLock) {
+                        XGC gc = new XGC(gid);
+                        applyGcValues(gc, mask, p, 12);
+                        mGCs.put(gid, gc);
+                    }
+                    break;
+                }
+                case 56: { // ChangeGC
+                    int gid = getU32(p, 0);
+                    int mask = getU32(p, 4);
+                    synchronized (mStateLock) {
+                        XGC gc = mGCs.get(gid);
+                        if (gc != null) applyGcValues(gc, mask, p, 8);
+                    }
                     break;
                 }
                 case 60: { // FreeGC
                     int gid = getU32(p, 0);
                     synchronized (mStateLock) { mGCs.remove(gid); }
+                    break;
+                }
+                case 70: { // PolyFillRectangle
+                    int did = getU32(p, 0);
+                    int gid = getU32(p, 4);
+                    int[] notifyPixels = null;
+                    int notifyW = 0, notifyH = 0;
+                    synchronized (mStateLock) {
+                        XDrawable dst = mDrawables.get(did);
+                        XGC gc = mGCs.get(gid);
+                        int color = (gc != null) ? gc.foreground : 0xFF000000;
+                        if (dst != null) {
+                            dst.ensureBuffer();
+                            for (int off = 8; off + 8 <= p.length; off += 8) {
+                                int rx = getI16(p, off);
+                                int ry = getI16(p, off + 2);
+                                int rw = getU16(p, off + 4);
+                                int rh = getU16(p, off + 6);
+                                int x0 = Math.max(0, rx);
+                                int y0 = Math.max(0, ry);
+                                int x1 = Math.min(dst.width, rx + rw);
+                                int y1 = Math.min(dst.height, ry + rh);
+                                if (x0 < x1 && y0 < y1) {
+                                    for (int row = y0; row < y1; row++) {
+                                        Arrays.fill(dst.pixels, row * dst.width + x0, row * dst.width + x1, color);
+                                    }
+                                }
+                            }
+                            if (dst.isWindow && dst.width >= 64 && dst.height >= 64) {
+                                notifyPixels = dst.pixels;
+                                notifyW = dst.width;
+                                notifyH = dst.height;
+                            }
+                        }
+                    }
+                    if (notifyPixels != null) notifyFrame(notifyPixels, notifyW, notifyH);
                     break;
                 }
                 case 62: { // CopyArea
@@ -1242,6 +1295,17 @@ public class MugenXServer {
                 default:
                     mLastUnhandledOpcode = opcode;
                     break;
+            }
+        }
+
+        private void applyGcValues(XGC gc, int mask, byte[] p, int off) {
+            for (int bit = 0; bit < 23 && off + 4 <= p.length; bit++) {
+                if ((mask & (1 << bit)) != 0) {
+                    int val = getU32(p, off);
+                    off += 4;
+                    if (bit == 2) gc.foreground = 0xFF000000 | (val & 0x00FFFFFF);
+                    else if (bit == 3) gc.background = 0xFF000000 | (val & 0x00FFFFFF);
+                }
             }
         }
 

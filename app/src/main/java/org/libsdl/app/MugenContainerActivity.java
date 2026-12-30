@@ -259,6 +259,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                 if (read > 0) {
                     String text = new String(rawBytes, 0, read, StandardCharsets.UTF_8);
                     String patched = text.replaceAll("(?im)^\\s*RenderMode\\s*=\\s*(?!System\\b)[^\\r\\n]*$", "RenderMode = System");
+                    patched = patched.replaceAll("(?im)^\\s*FullScreen\\s*=\\s*1\\b[^\\r\\n]*$", "FullScreen = 0");
                     if (!patched.equals(text)) {
                         FileOutputStream fos = new FileOutputStream(cfg, false);
                         fos.write(patched.getBytes(StandardCharsets.UTF_8));
@@ -436,6 +437,9 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                     cmd.add("--library-path");
                     cmd.add(rtDir.getAbsolutePath() + "/usr/lib:" + rtDir.getAbsolutePath() + "/lib");
                 }
+                // 启动前先清理上次残留的 wineserver / explorer，彻底避免第 2 次打开直接 ExitCode: 0
+                killLingeringWineServer(rtDir, winePrefix);
+
                 cmd.add(boxBin.getAbsolutePath());
                 cmd.add(wineBin.getAbsolutePath());
                 cmd.add("explorer");
@@ -579,6 +583,22 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         StringBuilder sb = new StringBuilder();
         sb.append(buildCrashDiagnosticText(0, mLiveLogFile));
         if (mGameRoot != null && !mGameRoot.isEmpty()) {
+            File cfgFile = new File(mGameRoot, "data/mugen.cfg");
+            if (cfgFile.exists() && cfgFile.isFile()) {
+                sb.append("--- mugen.cfg [Video] ---\n");
+                try {
+                    BufferedReader cr = new BufferedReader(new InputStreamReader(new java.io.FileInputStream(cfgFile), StandardCharsets.UTF_8));
+                    String cl;
+                    while ((cl = cr.readLine()) != null) {
+                        String low = cl.trim().toLowerCase(Locale.US);
+                        if (low.startsWith("rendermode") || low.startsWith("fullscreen")
+                                || low.startsWith("gamewidth") || low.startsWith("gameheight")) {
+                            sb.append("  ").append(cl.trim()).append("\n");
+                        }
+                    }
+                    cr.close();
+                } catch (Throwable ignored) {}
+            }
             File mugenLog = new File(mGameRoot, "mugen.log");
             sb.append("--- mugen.log ---\n");
             if (mugenLog.exists() && mugenLog.isFile()) {
@@ -643,7 +663,8 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         env.put("WINEESYNC", "0");
         env.put("WINEFSYNC", "0");
         env.put("WINE_DO_NOT_CREATE_DXGI_DEVICE_MANAGER", "1");
-        env.put("WINEDEBUG", "-all,err+module,err+x11drv,warn+x11drv");
+        env.put("SDL_VIDEODRIVER", "windib");
+        env.put("WINEDEBUG", "-all,err+module,err+x11drv,warn+x11drv,err+ddraw,err+d3d,err+wgl");
         env.put("WINEDLLOVERRIDES", "mscoree,mshtml=;winepulse.drv=d");
         env.put("LC_ALL", mCjkLocale != null ? mCjkLocale : "zh_CN.UTF-8");
         env.put("LANG", mCjkLocale != null ? mCjkLocale : "zh_CN.UTF-8");
@@ -893,6 +914,14 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             try { mContainerProcess.destroy(); } catch (Throwable ignored) {}
             mContainerProcess = null;
         }
+        final File rtDirForKill = MugenCoreEngine.RuntimeManager.getRuntimeDir(this);
+        final File prefixForKill = MugenCoreEngine.RuntimeManager.getWinePrefixDir(this);
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                killLingeringWineServer(rtDirForKill, prefixForKill);
+            }
+        }, "MugenWineCleanup").start();
         if (mXServer != null) {
             mXServer.stop();
             mXServer = null;
@@ -903,6 +932,50 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         }
         mKeyPipeOut = null;
         super.onDestroy();
+    }
+
+    private void killLingeringWineServer(File rtDir, File winePrefix) {
+        try {
+            boolean is64 = MugenCoreEngine.RuntimeManager.isDevice64Bit();
+            File boxBin = is64
+                    ? findFirstExistingFile(new File(rtDir, "usr/local/bin/box64"), new File(rtDir, "bin/box64"))
+                    : findFirstExistingFile(new File(rtDir, "bin/box86"));
+            File wsBin = findFirstExistingFile(
+                    new File(rtDir, "opt/wine/bin/wineserver"),
+                    new File(rtDir, "wine/bin/wineserver"));
+            if (boxBin == null || wsBin == null) return;
+            wsBin.setExecutable(true, false);
+            wsBin.setReadable(true, false);
+
+            List<String> kcmd = new ArrayList<>();
+            File ldLinux = is64
+                    ? findFirstExistingFile(
+                            new File(rtDir, "lib/ld-linux-aarch64.so.1"),
+                            new File(rtDir, "usr/lib/ld-linux-aarch64.so.1"))
+                    : null;
+            if (ldLinux != null) {
+                kcmd.add(ldLinux.getAbsolutePath());
+                kcmd.add("--library-path");
+                kcmd.add(rtDir.getAbsolutePath() + "/usr/lib:" + rtDir.getAbsolutePath() + "/lib");
+            }
+            kcmd.add(boxBin.getAbsolutePath());
+            kcmd.add(wsBin.getAbsolutePath());
+            kcmd.add("-k");
+
+            ProcessBuilder kpb = new ProcessBuilder(kcmd);
+            kpb.redirectErrorStream(true);
+            configureContainerEnv(kpb.environment(), rtDir, winePrefix);
+            Process kp = kpb.start();
+            for (int i = 0; i < 15; i++) {
+                try {
+                    kp.exitValue();
+                    break;
+                } catch (IllegalThreadStateException running) {
+                    try { Thread.sleep(100L); } catch (InterruptedException ignored) { break; }
+                }
+            }
+            try { kp.destroy(); } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {}
     }
 
     private void showBannerAndToast(final String msg) {
