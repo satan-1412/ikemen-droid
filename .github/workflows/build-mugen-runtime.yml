@@ -147,14 +147,22 @@ jobs:
           static int (*real_chdir_fn)(const char *) = NULL;
           static int (*real_mkdir_fn)(const char *, mode_t) = NULL;
           static int (*real_mkdirat_fn)(int, const char *, mode_t) = NULL;
+          static int (*real_rmdir_fn)(const char *) = NULL;
           static int (*real_open_fn)(const char *, int, ...) = NULL;
           static int (*real_open64_fn)(const char *, int, ...) = NULL;
+          static int (*real___open_2_fn)(const char *, int) = NULL;
+          static int (*real___open64_2_fn)(const char *, int) = NULL;
           static int (*real_openat_fn)(int, const char *, int, ...) = NULL;
           static int (*real_openat64_fn)(int, const char *, int, ...) = NULL;
+          static int (*real_creat_fn)(const char *, mode_t) = NULL;
+          static int (*real_creat64_fn)(const char *, mode_t) = NULL;
           static int (*real_stat_fn)(const char *, struct stat *) = NULL;
+          static int (*real_stat64_fn)(const char *, struct stat64 *) = NULL;
           static int (*real_lstat_fn)(const char *, struct stat *) = NULL;
+          static int (*real_lstat64_fn)(const char *, struct stat64 *) = NULL;
           static int (*real_fstatat_fn)(int, const char *, struct stat *, int) = NULL;
           static int (*real_fstatat64_fn)(int, const char *, struct stat64 *, int) = NULL;
+          static int (*real_statx_fn)(int, const char *, int, unsigned int, struct statx *) = NULL;
           static int (*real_access_fn)(const char *, int) = NULL;
           static int (*real_faccessat_fn)(int, const char *, int, int) = NULL;
           static int (*real_unlink_fn)(const char *) = NULL;
@@ -162,16 +170,29 @@ jobs:
           static int (*real_bind_fn)(int, const struct sockaddr *, socklen_t) = NULL;
           static int (*real_connect_fn)(int, const struct sockaddr *, socklen_t) = NULL;
           static int (*real_execve_fn)(const char *, char *const[], char *const[]) = NULL;
+          static int (*real_execv_fn)(const char *, char *const[]) = NULL;
+          static int (*real_execvp_fn)(const char *, char *const[]) = NULL;
+          static int (*real_execvpe_fn)(const char *, char *const[], char *const[]) = NULL;
           static DIR *(*real_opendir_fn)(const char *) = NULL;
           static FILE *(*real_fopen_fn)(const char *, const char *) = NULL;
           static FILE *(*real_fopen64_fn)(const char *, const char *) = NULL;
           static int (*real_rename_fn)(const char *, const char *) = NULL;
           static int (*real_renameat_fn)(int, const char *, int, const char *) = NULL;
+          static int (*real_link_fn)(const char *, const char *) = NULL;
+          static int (*real_linkat_fn)(int, const char *, int, const char *, int) = NULL;
           static int (*real_symlink_fn)(const char *, const char *) = NULL;
           static ssize_t (*real_readlink_fn)(const char *, char *, size_t) = NULL;
           static ssize_t (*real_readlinkat_fn)(int, const char *, char *, size_t) = NULL;
           static int (*real_chmod_fn)(const char *, mode_t) = NULL;
+          static int (*real_fchmodat_fn)(int, const char *, mode_t, int) = NULL;
+          static int (*real_chown_fn)(const char *, uid_t, gid_t) = NULL;
+          static int (*real_lchown_fn)(const char *, uid_t, gid_t) = NULL;
+          static int (*real_fchownat_fn)(int, const char *, uid_t, gid_t, int) = NULL;
+          static int (*real_truncate_fn)(const char *, off_t) = NULL;
+          static int (*real_truncate64_fn)(const char *, off64_t) = NULL;
+          static int (*real_utimensat_fn)(int, const char *, const struct timespec[2], int) = NULL;
           static char *(*real_realpath_fn)(const char *, char *) = NULL;
+          static char *(*real___realpath_chk_fn)(const char *, char *, size_t) = NULL;
           static long (*real_syscall_fn)(long, ...) = NULL;
 
           static void *resolve_real_dlsym(void) {
@@ -270,6 +291,12 @@ jobs:
               return real_mkdirat_fn(dirfd, rewrite_path(path, buf, sizeof(buf)), mode);
           }
 
+          int rmdir(const char *path) {
+              if (!real_rmdir_fn) real_rmdir_fn = get_next_sym("rmdir");
+              char buf[PATH_MAX];
+              return real_rmdir_fn(rewrite_path(path, buf, sizeof(buf)));
+          }
+
           int open(const char *path, int flags, ...) {
               if (!real_open_fn) real_open_fn = get_next_sym("open");
               char buf[PATH_MAX];
@@ -297,6 +324,19 @@ jobs:
                   return real_open64_fn(rp, flags, mode);
               }
               return real_open64_fn(rp, flags);
+          }
+
+          int __open_2(const char *path, int flags) {
+              if (!real___open_2_fn) real___open_2_fn = get_next_sym("__open_2");
+              char buf[PATH_MAX];
+              return real___open_2_fn(rewrite_path(path, buf, sizeof(buf)), flags);
+          }
+
+          int __open64_2(const char *path, int flags) {
+              if (!real___open64_2_fn) real___open64_2_fn = get_next_sym("__open64_2");
+              if (!real___open64_2_fn) real___open64_2_fn = get_next_sym("__open_2");
+              char buf[PATH_MAX];
+              return real___open64_2_fn(rewrite_path(path, buf, sizeof(buf)), flags);
           }
 
           int openat(int dirfd, const char *path, int flags, ...) {
@@ -328,16 +368,43 @@ jobs:
               return real_openat64_fn(dirfd, rp, flags);
           }
 
+          int creat(const char *path, mode_t mode) {
+              if (!real_creat_fn) real_creat_fn = get_next_sym("creat");
+              char buf[PATH_MAX];
+              return real_creat_fn(rewrite_path(path, buf, sizeof(buf)), mode);
+          }
+
+          int creat64(const char *path, mode_t mode) {
+              if (!real_creat64_fn) real_creat64_fn = get_next_sym("creat64");
+              if (!real_creat64_fn) real_creat64_fn = get_next_sym("creat");
+              char buf[PATH_MAX];
+              return real_creat64_fn(rewrite_path(path, buf, sizeof(buf)), mode);
+          }
+
           int stat(const char *path, struct stat *st) {
               if (!real_stat_fn) real_stat_fn = get_next_sym("stat");
               char buf[PATH_MAX];
               return real_stat_fn(rewrite_path(path, buf, sizeof(buf)), st);
           }
 
+          int stat64(const char *path, struct stat64 *st) {
+              if (!real_stat64_fn) real_stat64_fn = get_next_sym("stat64");
+              if (!real_stat64_fn) real_stat64_fn = get_next_sym("stat");
+              char buf[PATH_MAX];
+              return real_stat64_fn(rewrite_path(path, buf, sizeof(buf)), st);
+          }
+
           int lstat(const char *path, struct stat *st) {
               if (!real_lstat_fn) real_lstat_fn = get_next_sym("lstat");
               char buf[PATH_MAX];
               return real_lstat_fn(rewrite_path(path, buf, sizeof(buf)), st);
+          }
+
+          int lstat64(const char *path, struct stat64 *st) {
+              if (!real_lstat64_fn) real_lstat64_fn = get_next_sym("lstat64");
+              if (!real_lstat64_fn) real_lstat64_fn = get_next_sym("lstat");
+              char buf[PATH_MAX];
+              return real_lstat64_fn(rewrite_path(path, buf, sizeof(buf)), st);
           }
 
           int fstatat(int dirfd, const char *path, struct stat *st, int flags) {
@@ -351,6 +418,12 @@ jobs:
               if (!real_fstatat64_fn) real_fstatat64_fn = get_next_sym("fstatat");
               char buf[PATH_MAX];
               return real_fstatat64_fn(dirfd, rewrite_path(path, buf, sizeof(buf)), st, flags);
+          }
+
+          int statx(int dirfd, const char *path, int flags, unsigned int mask, struct statx *stx) {
+              if (!real_statx_fn) real_statx_fn = get_next_sym("statx");
+              char buf[PATH_MAX];
+              return real_statx_fn(dirfd, rewrite_path(path, buf, sizeof(buf)), flags, mask, stx);
           }
 
           int access(const char *path, int mode) {
@@ -399,6 +472,24 @@ jobs:
               return real_execve_fn(rewrite_path(path, buf, sizeof(buf)), argv, envp);
           }
 
+          int execv(const char *path, char *const argv[]) {
+              if (!real_execv_fn) real_execv_fn = get_next_sym("execv");
+              char buf[PATH_MAX];
+              return real_execv_fn(rewrite_path(path, buf, sizeof(buf)), argv);
+          }
+
+          int execvp(const char *file, char *const argv[]) {
+              if (!real_execvp_fn) real_execvp_fn = get_next_sym("execvp");
+              char buf[PATH_MAX];
+              return real_execvp_fn(rewrite_path(file, buf, sizeof(buf)), argv);
+          }
+
+          int execvpe(const char *file, char *const argv[], char *const envp[]) {
+              if (!real_execvpe_fn) real_execvpe_fn = get_next_sym("execvpe");
+              char buf[PATH_MAX];
+              return real_execvpe_fn(rewrite_path(file, buf, sizeof(buf)), argv, envp);
+          }
+
           DIR *opendir(const char *path) {
               if (!real_opendir_fn) real_opendir_fn = get_next_sym("opendir");
               char buf[PATH_MAX];
@@ -432,6 +523,20 @@ jobs:
                                       newdirfd, rewrite_path(newpath, b2, sizeof(b2)));
           }
 
+          int link(const char *oldpath, const char *newpath) {
+              if (!real_link_fn) real_link_fn = get_next_sym("link");
+              char b1[PATH_MAX], b2[PATH_MAX];
+              return real_link_fn(rewrite_path(oldpath, b1, sizeof(b1)),
+                                  rewrite_path(newpath, b2, sizeof(b2)));
+          }
+
+          int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags) {
+              if (!real_linkat_fn) real_linkat_fn = get_next_sym("linkat");
+              char b1[PATH_MAX], b2[PATH_MAX];
+              return real_linkat_fn(olddirfd, rewrite_path(oldpath, b1, sizeof(b1)),
+                                    newdirfd, rewrite_path(newpath, b2, sizeof(b2)), flags);
+          }
+
           int symlink(const char *target, const char *linkpath) {
               if (!real_symlink_fn) real_symlink_fn = get_next_sym("symlink");
               char b1[PATH_MAX], b2[PATH_MAX];
@@ -457,10 +562,59 @@ jobs:
               return real_chmod_fn(rewrite_path(path, buf, sizeof(buf)), mode);
           }
 
+          int fchmodat(int dirfd, const char *path, mode_t mode, int flags) {
+              if (!real_fchmodat_fn) real_fchmodat_fn = get_next_sym("fchmodat");
+              char buf[PATH_MAX];
+              return real_fchmodat_fn(dirfd, rewrite_path(path, buf, sizeof(buf)), mode, flags);
+          }
+
+          int chown(const char *path, uid_t owner, gid_t group) {
+              if (!real_chown_fn) real_chown_fn = get_next_sym("chown");
+              char buf[PATH_MAX];
+              return real_chown_fn(rewrite_path(path, buf, sizeof(buf)), owner, group);
+          }
+
+          int lchown(const char *path, uid_t owner, gid_t group) {
+              if (!real_lchown_fn) real_lchown_fn = get_next_sym("lchown");
+              char buf[PATH_MAX];
+              return real_lchown_fn(rewrite_path(path, buf, sizeof(buf)), owner, group);
+          }
+
+          int fchownat(int dirfd, const char *path, uid_t owner, gid_t group, int flags) {
+              if (!real_fchownat_fn) real_fchownat_fn = get_next_sym("fchownat");
+              char buf[PATH_MAX];
+              return real_fchownat_fn(dirfd, rewrite_path(path, buf, sizeof(buf)), owner, group, flags);
+          }
+
+          int truncate(const char *path, off_t length) {
+              if (!real_truncate_fn) real_truncate_fn = get_next_sym("truncate");
+              char buf[PATH_MAX];
+              return real_truncate_fn(rewrite_path(path, buf, sizeof(buf)), length);
+          }
+
+          int truncate64(const char *path, off64_t length) {
+              if (!real_truncate64_fn) real_truncate64_fn = get_next_sym("truncate64");
+              if (!real_truncate64_fn) real_truncate64_fn = get_next_sym("truncate");
+              char buf[PATH_MAX];
+              return real_truncate64_fn(rewrite_path(path, buf, sizeof(buf)), length);
+          }
+
+          int utimensat(int dirfd, const char *path, const struct timespec times[2], int flags) {
+              if (!real_utimensat_fn) real_utimensat_fn = get_next_sym("utimensat");
+              char buf[PATH_MAX];
+              return real_utimensat_fn(dirfd, rewrite_path(path, buf, sizeof(buf)), times, flags);
+          }
+
           char *realpath(const char *path, char *resolved_path) {
               if (!real_realpath_fn) real_realpath_fn = get_next_sym("realpath");
               char buf[PATH_MAX];
               return real_realpath_fn(rewrite_path(path, buf, sizeof(buf)), resolved_path);
+          }
+
+          char *__realpath_chk(const char *path, char *resolved_path, size_t resolved_len) {
+              if (!real___realpath_chk_fn) real___realpath_chk_fn = get_next_sym("__realpath_chk");
+              char buf[PATH_MAX];
+              return real___realpath_chk_fn(rewrite_path(path, buf, sizeof(buf)), resolved_path, resolved_len);
           }
 
           long syscall(long number, ...) {
@@ -478,6 +632,7 @@ jobs:
               char b1[PATH_MAX], b2[PATH_MAX];
               switch (number) {
                   case SYS_chdir:
+                  case SYS_execve:
                       a1 = (long)rewrite_path((const char *)a1, b1, sizeof(b1));
                       break;
                   case SYS_openat:
@@ -486,11 +641,23 @@ jobs:
                   case SYS_faccessat:
                   case SYS_unlinkat:
                   case SYS_readlinkat:
+                  case SYS_fchmodat:
+                  case SYS_fchownat:
+                  case SYS_utimensat:
+          #ifdef SYS_statx
+                  case SYS_statx:
+          #endif
                       a2 = (long)rewrite_path((const char *)a2, b1, sizeof(b1));
                       break;
-                  case SYS_execve:
+          #ifdef SYS_symlinkat
+                  case SYS_symlinkat:
                       a1 = (long)rewrite_path((const char *)a1, b1, sizeof(b1));
+                      a3 = (long)rewrite_path((const char *)a3, b2, sizeof(b2));
                       break;
+          #endif
+          #ifdef SYS_linkat
+                  case SYS_linkat:
+          #endif
           #ifdef SYS_renameat
                   case SYS_renameat:
           #endif
@@ -513,14 +680,22 @@ jobs:
                   if (strcmp(symbol, "chdir") == 0) return (void *)chdir;
                   if (strcmp(symbol, "mkdir") == 0) return (void *)mkdir;
                   if (strcmp(symbol, "mkdirat") == 0) return (void *)mkdirat;
+                  if (strcmp(symbol, "rmdir") == 0) return (void *)rmdir;
                   if (strcmp(symbol, "open") == 0) return (void *)open;
                   if (strcmp(symbol, "open64") == 0) return (void *)open64;
+                  if (strcmp(symbol, "__open_2") == 0) return (void *)__open_2;
+                  if (strcmp(symbol, "__open64_2") == 0) return (void *)__open64_2;
                   if (strcmp(symbol, "openat") == 0) return (void *)openat;
                   if (strcmp(symbol, "openat64") == 0) return (void *)openat64;
+                  if (strcmp(symbol, "creat") == 0) return (void *)creat;
+                  if (strcmp(symbol, "creat64") == 0) return (void *)creat64;
                   if (strcmp(symbol, "stat") == 0) return (void *)stat;
+                  if (strcmp(symbol, "stat64") == 0) return (void *)stat64;
                   if (strcmp(symbol, "lstat") == 0) return (void *)lstat;
+                  if (strcmp(symbol, "lstat64") == 0) return (void *)lstat64;
                   if (strcmp(symbol, "fstatat") == 0) return (void *)fstatat;
                   if (strcmp(symbol, "fstatat64") == 0) return (void *)fstatat64;
+                  if (strcmp(symbol, "statx") == 0) return (void *)statx;
                   if (strcmp(symbol, "access") == 0) return (void *)access;
                   if (strcmp(symbol, "faccessat") == 0) return (void *)faccessat;
                   if (strcmp(symbol, "unlink") == 0) return (void *)unlink;
@@ -528,16 +703,29 @@ jobs:
                   if (strcmp(symbol, "bind") == 0) return (void *)bind;
                   if (strcmp(symbol, "connect") == 0) return (void *)connect;
                   if (strcmp(symbol, "execve") == 0) return (void *)execve;
+                  if (strcmp(symbol, "execv") == 0) return (void *)execv;
+                  if (strcmp(symbol, "execvp") == 0) return (void *)execvp;
+                  if (strcmp(symbol, "execvpe") == 0) return (void *)execvpe;
                   if (strcmp(symbol, "opendir") == 0) return (void *)opendir;
                   if (strcmp(symbol, "fopen") == 0) return (void *)fopen;
                   if (strcmp(symbol, "fopen64") == 0) return (void *)fopen64;
                   if (strcmp(symbol, "rename") == 0) return (void *)rename;
                   if (strcmp(symbol, "renameat") == 0) return (void *)renameat;
+                  if (strcmp(symbol, "link") == 0) return (void *)link;
+                  if (strcmp(symbol, "linkat") == 0) return (void *)linkat;
                   if (strcmp(symbol, "symlink") == 0) return (void *)symlink;
                   if (strcmp(symbol, "readlink") == 0) return (void *)readlink;
                   if (strcmp(symbol, "readlinkat") == 0) return (void *)readlinkat;
                   if (strcmp(symbol, "chmod") == 0) return (void *)chmod;
+                  if (strcmp(symbol, "fchmodat") == 0) return (void *)fchmodat;
+                  if (strcmp(symbol, "chown") == 0) return (void *)chown;
+                  if (strcmp(symbol, "lchown") == 0) return (void *)lchown;
+                  if (strcmp(symbol, "fchownat") == 0) return (void *)fchownat;
+                  if (strcmp(symbol, "truncate") == 0) return (void *)truncate;
+                  if (strcmp(symbol, "truncate64") == 0) return (void *)truncate64;
+                  if (strcmp(symbol, "utimensat") == 0) return (void *)utimensat;
                   if (strcmp(symbol, "realpath") == 0) return (void *)realpath;
+                  if (strcmp(symbol, "__realpath_chk") == 0) return (void *)__realpath_chk;
                   if (strcmp(symbol, "syscall") == 0) return (void *)syscall;
               }
               return real_dlsym_fn ? real_dlsym_fn(handle, symbol) : NULL;
