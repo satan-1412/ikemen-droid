@@ -442,9 +442,15 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                     mUiHandler.postDelayed(new Runnable() {
                         @Override
                         public void run() {
-                            if (mStatusBanner != null) mStatusBanner.setVisibility(View.GONE);
+                            if (mShuttingDown || isFinishing() || mStatusBanner == null || mXServer == null) return;
+                            if (mXServer.getTotalFrames() > 0) {
+                                mStatusBanner.setVisibility(View.GONE);
+                                return;
+                            }
+                            mStatusBanner.setText(MugenCoreEngine.L("🚀 MUGEN 初始化中... ") + mXServer.getLiveStatusText());
+                            mUiHandler.postDelayed(this, 1000L);
                         }
-                    }, 3500L);
+                    }, 1000L);
 
                     File logFile = new File(getCacheDir(), "mugen_runtime.log");
                     FileOutputStream logFos = new FileOutputStream(logFile, false);

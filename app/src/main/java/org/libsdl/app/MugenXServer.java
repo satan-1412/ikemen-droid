@@ -64,10 +64,17 @@ public class MugenXServer {
     private final int[] mKeycodeToKeysym = new int[256];
     private final Map<Integer, Integer> mKeysymToKeycode = new HashMap<>();
 
+    // 后台按键事件发送线程（彻底避免 UI 线程直接写 TCP Socket 触发 NetworkOnMainThreadException 闪退）
+    private final java.util.concurrent.ExecutorService mKeyEventExecutor =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+
     // 诊断日志环形缓冲
     private final List<String> mDiagLog = new ArrayList<>();
     private volatile int mTotalClients = 0;
     private volatile int mTotalFrames = 0;
+    private volatile int mLastUnhandledOpcode = -1;
+    private volatile int mActiveWinW = 0;
+    private volatile int mActiveWinH = 0;
 
     private static final class XDrawable {
         final int id;
@@ -144,6 +151,19 @@ public class MugenXServer {
 
     public int getTotalFrames() {
         return mTotalFrames;
+    }
+
+    public String getLiveStatusText() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("X11: ").append(mClients.size()).append("/").append(mTotalClients)
+          .append(" | FPS帧数: ").append(mTotalFrames);
+        if (mActiveWinW > 0 && mActiveWinH > 0) {
+            sb.append(" | 窗口: ").append(mActiveWinW).append("x").append(mActiveWinH);
+        }
+        if (mLastUnhandledOpcode >= 0) {
+            sb.append(" | op=").append(mLastUnhandledOpcode);
+        }
+        return sb.toString();
     }
 
     public synchronized String getDiagnosticSummary() {
@@ -227,13 +247,16 @@ public class MugenXServer {
             c.closeQuietly();
         }
         mClients.clear();
+        try {
+            mKeyEventExecutor.shutdownNow();
+        } catch (Throwable ignored) {}
     }
 
     /**
      * 向当前活跃的 MUGEN / Wine 窗口注入 X11 键盘事件
      */
     public void injectKeyEvent(int x11KeySym, int winScanCode, boolean pressed) {
-        if (!mRunning.get() || x11KeySym == 0) return;
+        if (!mRunning.get() || x11KeySym == 0 || mClients.isEmpty()) return;
         Integer kcObj = mKeysymToKeycode.get(x11KeySym);
         if (kcObj == null) {
             // 尝试大小写回退
@@ -242,13 +265,26 @@ public class MugenXServer {
             }
         }
         if (kcObj == null) return;
-        int keycode = kcObj;
-        int targetWin = (mActiveRenderWindowId != ROOT_WINDOW_ID) ? mActiveRenderWindowId : mFocusedWindowId;
-        int ts = (int) (System.currentTimeMillis() & 0x7FFFFFFFL);
+        final int eventType = pressed ? 2 : 3;
+        final int keycode = kcObj;
+        final int targetWin = (mActiveRenderWindowId != ROOT_WINDOW_ID) ? mActiveRenderWindowId : mFocusedWindowId;
+        final int ts = (int) (System.currentTimeMillis() & 0x7FFFFFFFL);
 
-        for (ClientSession c : mClients) {
-            c.sendKeyEvent(pressed ? 2 : 3, keycode, ts, targetWin);
-        }
+        try {
+            if (!mKeyEventExecutor.isShutdown()) {
+                mKeyEventExecutor.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!mRunning.get()) return;
+                        for (ClientSession c : mClients) {
+                            try {
+                                c.sendKeyEvent(eventType, keycode, ts, targetWin);
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                });
+            }
+        } catch (Throwable ignored) {}
     }
 
     private void initPredefinedAtoms() {
@@ -584,6 +620,8 @@ public class MugenXServer {
                     int wid = getU32(p, 0);
                     int mask = getU16(p, 4);
                     int off = 8;
+                    boolean sendNotify = false;
+                    int nx = 0, ny = 0, nw = 0, nh = 0;
                     synchronized (mStateLock) {
                         XDrawable d = mDrawables.get(wid);
                         if (d != null) {
@@ -591,11 +629,18 @@ public class MugenXServer {
                             if ((mask & 0x02) != 0 && off + 4 <= p.length) { d.y = getI16(p, off); off += 4; }
                             if ((mask & 0x04) != 0 && off + 4 <= p.length) { d.width = Math.max(1, getU16(p, off)); off += 4; }
                             if ((mask & 0x08) != 0 && off + 4 <= p.length) { d.height = Math.max(1, getU16(p, off)); off += 4; }
+                            nx = d.x; ny = d.y; nw = d.width; nh = d.height;
+                            sendNotify = d.isWindow;
                             if (d.isWindow && d.mapped && d.width >= 320 && d.height >= 200) {
                                 mActiveRenderWindowId = wid;
                                 mFocusedWindowId = wid;
+                                mActiveWinW = d.width;
+                                mActiveWinH = d.height;
                             }
                         }
+                    }
+                    if (sendNotify) {
+                        sendConfigureNotify(wid, nx, ny, nw, nh);
                     }
                     break;
                 }
@@ -1034,6 +1079,102 @@ public class MugenXServer {
                     sendRaw(r.toByteArray());
                     break;
                 }
+                case 47: { // QueryFont（返回合法空字体度量，防止 _XReply 死等）
+                    ByteArrayOutputStream r = new ByteArrayOutputStream(60);
+                    r.write(1); r.write(0);
+                    writeU16(r, sequenceNumber);
+                    writeU32(r, 7); // (60 - 32) / 4
+                    writeZeros(r, 52);
+                    sendRaw(r.toByteArray());
+                    break;
+                }
+                case 49: // ListFonts
+                case 52: { // GetFontPath
+                    ByteArrayOutputStream r = new ByteArrayOutputStream(32);
+                    r.write(1); r.write(0);
+                    writeU16(r, sequenceNumber);
+                    writeU32(r, 0);
+                    writeU16(r, 0);
+                    writeZeros(r, 22);
+                    sendRaw(r.toByteArray());
+                    break;
+                }
+                case 85: { // AllocNamedColor
+                    ByteArrayOutputStream r = new ByteArrayOutputStream(32);
+                    r.write(1); r.write(0);
+                    writeU16(r, sequenceNumber);
+                    writeU32(r, 0);
+                    writeU32(r, 0x00FFFFFF); // pixel
+                    writeU16(r, 0xFFFF); writeU16(r, 0xFFFF); writeU16(r, 0xFFFF);
+                    writeU16(r, 0xFFFF); writeU16(r, 0xFFFF); writeU16(r, 0xFFFF);
+                    writeZeros(r, 8);
+                    sendRaw(r.toByteArray());
+                    break;
+                }
+                case 91: { // QueryColors
+                    int count = (p.length >= 4) ? ((p.length - 4) / 4) : 0;
+                    ByteArrayOutputStream r = new ByteArrayOutputStream(32 + count * 8);
+                    r.write(1); r.write(0);
+                    writeU16(r, sequenceNumber);
+                    writeU32(r, count * 2);
+                    writeU16(r, count);
+                    writeZeros(r, 22);
+                    for (int i = 0; i < count; i++) {
+                        int px = getU32(p, 4 + i * 4);
+                        int r8 = (px >>> 16) & 0xFF;
+                        int g8 = (px >>> 8) & 0xFF;
+                        int b8 = px & 0xFF;
+                        writeU16(r, r8 | (r8 << 8));
+                        writeU16(r, g8 | (g8 << 8));
+                        writeU16(r, b8 | (b8 << 8));
+                        writeU16(r, 0);
+                    }
+                    sendRaw(r.toByteArray());
+                    break;
+                }
+                case 92: { // LookupColor
+                    ByteArrayOutputStream r = new ByteArrayOutputStream(32);
+                    r.write(1); r.write(0);
+                    writeU16(r, sequenceNumber);
+                    writeU32(r, 0);
+                    writeU16(r, 0xFFFF); writeU16(r, 0xFFFF); writeU16(r, 0xFFFF);
+                    writeU16(r, 0xFFFF); writeU16(r, 0xFFFF); writeU16(r, 0xFFFF);
+                    writeZeros(r, 12);
+                    sendRaw(r.toByteArray());
+                    break;
+                }
+                case 97: { // QueryBestSize（winex11 光标初始化必调）
+                    int rw = Math.max(1, getU16(p, 4));
+                    int rh = Math.max(1, getU16(p, 6));
+                    ByteArrayOutputStream r = new ByteArrayOutputStream(32);
+                    r.write(1); r.write(0);
+                    writeU16(r, sequenceNumber);
+                    writeU32(r, 0);
+                    writeU16(r, rw);
+                    writeU16(r, rh);
+                    writeZeros(r, 20);
+                    sendRaw(r.toByteArray());
+                    break;
+                }
+                case 108: { // GetScreenSaver
+                    ByteArrayOutputStream r = new ByteArrayOutputStream(32);
+                    r.write(1); r.write(0);
+                    writeU16(r, sequenceNumber);
+                    writeU32(r, 0);
+                    writeZeros(r, 24);
+                    sendRaw(r.toByteArray());
+                    break;
+                }
+                case 110: { // ListHosts
+                    ByteArrayOutputStream r = new ByteArrayOutputStream(32);
+                    r.write(1); r.write(0); // Disabled
+                    writeU16(r, sequenceNumber);
+                    writeU32(r, 0);
+                    writeU16(r, 0);
+                    writeZeros(r, 22);
+                    sendRaw(r.toByteArray());
+                    break;
+                }
                 case BIG_REQUESTS_OPCODE: { // BigReqEnable
                     bigRequestsEnabled = true;
                     ByteArrayOutputStream r = new ByteArrayOutputStream(32);
@@ -1046,7 +1187,7 @@ public class MugenXServer {
                     break;
                 }
                 default:
-                    // 无回复指令（ChangeGC/ClearArea/PolyFillRectangle/NoOp/Reparent 等）静默放行
+                    mLastUnhandledOpcode = opcode;
                     break;
             }
         }
@@ -1085,6 +1226,26 @@ public class MugenXServer {
             } catch (IOException ignored) {}
         }
 
+        private void sendConfigureNotify(int wid, int x, int y, int w, int h) {
+            if (closed || out == null) return;
+            ByteArrayOutputStream ev = new ByteArrayOutputStream(32);
+            ev.write(22); ev.write(0); // ConfigureNotify
+            writeU16(ev, sequenceNumber);
+            writeU32(ev, wid);
+            writeU32(ev, wid);
+            writeU32(ev, 0); // above-sibling
+            writeU16(ev, x);
+            writeU16(ev, y);
+            writeU16(ev, w);
+            writeU16(ev, h);
+            writeU16(ev, 0); // border-width
+            ev.write(0); // override-redirect
+            writeZeros(ev, 5);
+            try {
+                sendRaw(ev.toByteArray());
+            } catch (Throwable ignored) {}
+        }
+
         void sendKeyEvent(int type, int keycode, int timestamp, int targetWin) {
             if (closed || out == null) return;
             ByteArrayOutputStream ev = new ByteArrayOutputStream(32);
@@ -1104,7 +1265,7 @@ public class MugenXServer {
             ev.write(0);
             try {
                 sendRaw(ev.toByteArray());
-            } catch (IOException ignored) {}
+            } catch (Throwable ignored) {}
         }
 
         private void sendRaw(byte[] data) throws IOException {
