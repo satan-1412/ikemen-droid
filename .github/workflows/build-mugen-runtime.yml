@@ -1410,7 +1410,8 @@ jobs:
 
           # 2. 交叉编译 ARM32 路径重定向库 (libmugen_path_redirect.so)
           echo "==> Compiling ARM32 libmugen_path_redirect.so..."
-          arm-linux-gnueabihf-gcc -shared -fPIC -O2 -Wall \
+          arm-linux-gnueabihf-gcc -shared -fPIC -O2 -Wall -std=gnu11 \
+            -U_FILE_OFFSET_BITS -U_TIME_BITS \
             work/libmugen_path_redirect.c -o "$STAGE32/usr/lib/libmugen_path_redirect.so" -ldl
           arm-linux-gnueabihf-strip --strip-unneeded "$STAGE32/usr/lib/libmugen_path_redirect.so"
           chmod 0755 "$STAGE32/usr/lib/libmugen_path_redirect.so"
