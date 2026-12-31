@@ -398,8 +398,8 @@ public class MugenXServer {
             Map<String, String> env = pb.environment();
             env.put("MUGEN_ROOTFS", shortRt);
             env.put("TMPDIR", tmpDir.getAbsolutePath());
-            env.put("LD_LIBRARY_PATH", libPath);
-            env.put("PATH", rt + "/usr/bin:" + rt + "/bin:/system/bin");
+            env.remove("LD_LIBRARY_PATH");
+            env.put("PATH", rt + "/usr/bin:" + rt + "/bin");
             File redirectSo = new File(mRuntimeDir, "usr/lib/libmugen_path_redirect.so");
             if (redirectSo.isFile()) {
                 redirectSo.setReadable(true, false);
