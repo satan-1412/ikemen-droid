@@ -349,9 +349,13 @@ public class MugenXServer {
             File tmpDir = new File(mRuntimeDir, "tmp");
             File fbDir = new File(tmpDir, "xvfb_fb");
             File x11Unix = new File(tmpDir, ".X11-unix");
+            File varXkbDir = new File(mRuntimeDir, "var/lib/xkb");
+            File varTmpDir = new File(mRuntimeDir, "var/tmp");
             tmpDir.mkdirs();
             fbDir.mkdirs();
             x11Unix.mkdirs();
+            varXkbDir.mkdirs();
+            varTmpDir.mkdirs();
             // 清理上次残留的 X11 锁文件，防止二次启动撞锁
             File[] tmpFiles = tmpDir.listFiles();
             if (tmpFiles != null) {
@@ -377,6 +381,8 @@ public class MugenXServer {
             cmd.add(mScreenWidth + "x" + mScreenHeight + "x24");
             cmd.add("-fbdir");
             cmd.add(fbDir.getAbsolutePath());
+            cmd.add("-xkbdir");
+            cmd.add(rt + "/usr/share/X11/xkb");
             cmd.add("-listen");
             cmd.add("tcp");
             cmd.add("-nolisten");
