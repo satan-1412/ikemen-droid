@@ -93,8 +93,9 @@ public class MugenXServer {
     private final java.util.concurrent.ExecutorService mKeyEventExecutor =
             java.util.concurrent.Executors.newSingleThreadExecutor();
 
-    // 诊断日志环形缓冲
+    // 诊断日志环形缓冲（mXvfbDiagLog 专门置顶保存原生 Xvfb 输出，避免被后续 X11 客户端连接刷掉）
     private final List<String> mDiagLog = new ArrayList<>();
+    private final List<String> mXvfbDiagLog = new ArrayList<>();
     private volatile int mTotalClients = 0;
     private volatile int mTotalFrames = 0;
     private volatile int mLastUnhandledOpcode = -1;
@@ -226,7 +227,13 @@ public class MugenXServer {
         if (mLastPutInfo != null && !mLastPutInfo.isEmpty()) {
             sb.append("  LastPut: ").append(mLastPutInfo).append("\n");
         }
-        int start = Math.max(0, mDiagLog.size() - 18);
+        if (!mXvfbDiagLog.isEmpty()) {
+            sb.append("  --- Xvfb Startup ---\n");
+            for (int i = 0; i < mXvfbDiagLog.size(); i++) {
+                sb.append("  ").append(mXvfbDiagLog.get(i)).append("\n");
+            }
+        }
+        int start = Math.max(0, mDiagLog.size() - 12);
         for (int i = start; i < mDiagLog.size(); i++) {
             sb.append("  ").append(mDiagLog.get(i)).append("\n");
         }
@@ -235,6 +242,11 @@ public class MugenXServer {
 
     private synchronized void logDiag(String msg) {
         Log.i(TAG, msg);
+        if (msg != null && (msg.contains("Xvfb") || msg.contains("startNativeXvfb"))) {
+            if (mXvfbDiagLog.size() < 25) {
+                mXvfbDiagLog.add(msg);
+            }
+        }
         if (mDiagLog.size() > 60) mDiagLog.remove(0);
         mDiagLog.add(msg);
     }
@@ -426,12 +438,13 @@ public class MugenXServer {
             mXvfbLogThread.setDaemon(true);
             mXvfbLogThread.start();
 
-            // 等待 Xvfb TCP 端口就绪（最长 4 秒）
+            // 等待 Xvfb TCP 端口就绪（最长 12 秒）
             boolean portReady = false;
-            long deadline = System.currentTimeMillis() + 4000L;
+            long deadline = System.currentTimeMillis() + 12000L;
             while (System.currentTimeMillis() < deadline) {
                 try {
                     int code = proc.exitValue();
+                    try { mXvfbLogThread.join(300L); } catch (InterruptedException ignored) {}
                     logDiag("Xvfb exited early with code=" + code);
                     return false;
                 } catch (IllegalThreadStateException stillRunning) {
@@ -450,8 +463,9 @@ public class MugenXServer {
             }
 
             if (!portReady) {
-                logDiag("Xvfb TCP port 127.0.0.1:" + (6000 + mDisplayNumber) + " timed out");
+                logDiag("Xvfb TCP port 127.0.0.1:" + (6000 + mDisplayNumber) + " timed out (12000ms)");
                 try { proc.destroy(); } catch (Throwable ignored) {}
+                try { mXvfbLogThread.join(300L); } catch (InterruptedException ignored) {}
                 mXvfbProcess = null;
                 return false;
             }
