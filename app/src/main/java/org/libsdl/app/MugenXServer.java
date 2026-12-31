@@ -340,12 +340,28 @@ public class MugenXServer {
             ldLinux.setExecutable(true, false);
             ldLinux.setReadable(true, false);
 
+            File shBin = new File(mRuntimeDir, "bin/sh");
+            if (shBin.isFile()) {
+                shBin.setExecutable(true, false);
+                shBin.setReadable(true, false);
+            }
+
             File tmpDir = new File(mRuntimeDir, "tmp");
             File fbDir = new File(tmpDir, "xvfb_fb");
             File x11Unix = new File(tmpDir, ".X11-unix");
             tmpDir.mkdirs();
             fbDir.mkdirs();
             x11Unix.mkdirs();
+            // 清理上次残留的 X11 锁文件，防止二次启动撞锁
+            File[] tmpFiles = tmpDir.listFiles();
+            if (tmpFiles != null) {
+                for (File tf : tmpFiles) {
+                    String n = tf.getName();
+                    if (n.endsWith("-lock") && (n.startsWith(".X") || n.startsWith(".tX"))) {
+                        tf.delete();
+                    }
+                }
+            }
             final File fbFile = new File(fbDir, "Xvfb_screen0");
             if (fbFile.exists()) fbFile.delete();
 
@@ -1349,11 +1365,9 @@ public class MugenXServer {
                     synchronized (mStateLock) { mGCs.remove(gid); }
                     break;
                 }
-                case 70: { // PolyFillRectangle
+                case 70: { // PolyFillRectangle（仅更新离屏缓冲，不把纯色清屏当有效游戏帧推上屏）
                     int did = getU32(p, 0);
                     int gid = getU32(p, 4);
-                    int[] notifyPixels = null;
-                    int notifyW = 0, notifyH = 0;
                     synchronized (mStateLock) {
                         XDrawable dst = mDrawables.get(did);
                         XGC gc = mGCs.get(gid);
@@ -1375,14 +1389,8 @@ public class MugenXServer {
                                     }
                                 }
                             }
-                            if (dst.isWindow && dst.width >= 64 && dst.height >= 64) {
-                                notifyPixels = dst.pixels;
-                                notifyW = dst.width;
-                                notifyH = dst.height;
-                            }
                         }
                     }
-                    if (notifyPixels != null) notifyFrame(notifyPixels, notifyW, notifyH);
                     break;
                 }
                 case 62: { // CopyArea
