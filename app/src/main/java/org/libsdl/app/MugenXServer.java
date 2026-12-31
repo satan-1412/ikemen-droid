@@ -4,13 +4,20 @@ import android.util.Log;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.EOFException;
+import java.io.File;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.RandomAccessFile;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.MappedByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -41,6 +48,10 @@ public class MugenXServer {
         void onFrameUpdated(int[] pixels, int width, int height);
     }
 
+    public interface DirectFrameListener {
+        void onDirectFrameUpdated(ByteBuffer buffer, int width, int height);
+    }
+
     private final int mScreenWidth;
     private final int mScreenHeight;
     private final AtomicBoolean mRunning = new AtomicBoolean(false);
@@ -48,6 +59,20 @@ public class MugenXServer {
     private int mDisplayNumber = 0;
     private Thread mAcceptThread;
     private volatile FrameListener mFrameListener;
+    private volatile DirectFrameListener mDirectFrameListener;
+
+    // 原生 ARM64 X.Org Xvfb 后端（mmap 零拷贝读帧 + XTEST 按键注入）
+    private File mRuntimeDir;
+    private String mShortRootfs;
+    private volatile boolean mUsingNativeXvfb = false;
+    private Process mXvfbProcess;
+    private Thread mXvfbFbThread;
+    private Thread mXvfbLogThread;
+    private RandomAccessFile mXvfbFbRaf;
+    private Socket mXtestSocket;
+    private BufferedOutputStream mXtestOut;
+    private volatile int mXtestMajorOpcode = -1;
+    private final Object mXtestLock = new Object();
 
     // 共享 X11 状态表
     private final Object mStateLock = new Object();
@@ -145,6 +170,19 @@ public class MugenXServer {
         this.mFrameListener = listener;
     }
 
+    public void setDirectFrameListener(DirectFrameListener listener) {
+        this.mDirectFrameListener = listener;
+    }
+
+    public void setRuntimeContext(File rtDir, String shortRootfs) {
+        this.mRuntimeDir = rtDir;
+        this.mShortRootfs = shortRootfs;
+    }
+
+    public boolean isUsingNativeXvfb() {
+        return mUsingNativeXvfb;
+    }
+
     public int getDisplayNumber() {
         return mDisplayNumber;
     }
@@ -158,6 +196,10 @@ public class MugenXServer {
     }
 
     public String getLiveStatusText() {
+        if (mUsingNativeXvfb) {
+            return "Xvfb(:" + mDisplayNumber + ") " + mScreenWidth + "x" + mScreenHeight
+                    + " | frames:" + mTotalFrames;
+        }
         StringBuilder sb = new StringBuilder();
         sb.append("X11:").append(mClients.size()).append("/").append(mTotalClients)
           .append(" | map:").append(mMapWindowCount)
@@ -174,7 +216,7 @@ public class MugenXServer {
 
     public synchronized String getDiagnosticSummary() {
         StringBuilder sb = new StringBuilder();
-        sb.append("XServer DISPLAY=").append(getDisplayEnvValue())
+        sb.append(mUsingNativeXvfb ? "Xvfb(Native) DISPLAY=" : "XServer DISPLAY=").append(getDisplayEnvValue())
           .append(" | clients=").append(mClients.size()).append("/").append(mTotalClients)
           .append(" | frames=").append(mTotalFrames)
           .append(" | map=").append(mMapWindowCount)
@@ -199,6 +241,15 @@ public class MugenXServer {
 
     public boolean start() {
         if (mRunning.get()) return true;
+
+        // 优先启用完整原生 ARM64 X.Org Xvfb（与 Wine 10.x winex11.drv 100% 协议兼容）
+        if (mRuntimeDir != null && new File(mRuntimeDir, "usr/bin/Xvfb").isFile()) {
+            if (startNativeXvfb()) {
+                return true;
+            }
+            logDiag("Native Xvfb startup failed, falling back to built-in Java X11 server");
+        }
+
         InetAddress loopback;
         try {
             loopback = InetAddress.getByName("127.0.0.1");
@@ -250,8 +301,349 @@ public class MugenXServer {
         return true;
     }
 
+    private boolean startNativeXvfb() {
+        try {
+            InetAddress loopback = InetAddress.getByName("127.0.0.1");
+            int freeDisp = -1;
+            for (int disp = 0; disp < 16; disp++) {
+                try {
+                    ServerSocket probe = new ServerSocket(6000 + disp, 1, loopback);
+                    probe.close();
+                    freeDisp = disp;
+                    break;
+                } catch (IOException ignored) {}
+            }
+            if (freeDisp < 0) {
+                logDiag("Xvfb: no free TCP port in 6000..6015");
+                return false;
+            }
+            mDisplayNumber = freeDisp;
+
+            String rt = mRuntimeDir.getAbsolutePath();
+            String shortRt = (mShortRootfs != null && !mShortRootfs.isEmpty()) ? mShortRootfs : rt;
+
+            File xvfbBin = new File(mRuntimeDir, "usr/bin/Xvfb");
+            File xkbcompBin = new File(mRuntimeDir, "usr/bin/xkbcomp");
+            File ldLinux = new File(mRuntimeDir, "lib/ld-linux-aarch64.so.1");
+            if (!ldLinux.isFile()) ldLinux = new File(mRuntimeDir, "usr/lib/ld-linux-aarch64.so.1");
+            if (!ldLinux.isFile()) {
+                logDiag("Xvfb: ld-linux-aarch64.so.1 missing");
+                return false;
+            }
+
+            xvfbBin.setExecutable(true, false);
+            xvfbBin.setReadable(true, false);
+            if (xkbcompBin.isFile()) {
+                xkbcompBin.setExecutable(true, false);
+                xkbcompBin.setReadable(true, false);
+            }
+            ldLinux.setExecutable(true, false);
+            ldLinux.setReadable(true, false);
+
+            File tmpDir = new File(mRuntimeDir, "tmp");
+            File fbDir = new File(tmpDir, "xvfb_fb");
+            File x11Unix = new File(tmpDir, ".X11-unix");
+            tmpDir.mkdirs();
+            fbDir.mkdirs();
+            x11Unix.mkdirs();
+            final File fbFile = new File(fbDir, "Xvfb_screen0");
+            if (fbFile.exists()) fbFile.delete();
+
+            String libPath = rt + "/usr/lib/xvfb:" + rt + "/usr/lib:" + rt + "/lib";
+            List<String> cmd = new ArrayList<>();
+            cmd.add(ldLinux.getAbsolutePath());
+            cmd.add("--library-path");
+            cmd.add(libPath);
+            cmd.add(xvfbBin.getAbsolutePath());
+            cmd.add(":" + mDisplayNumber);
+            cmd.add("-screen");
+            cmd.add("0");
+            cmd.add(mScreenWidth + "x" + mScreenHeight + "x24");
+            cmd.add("-fbdir");
+            cmd.add(fbDir.getAbsolutePath());
+            cmd.add("-listen");
+            cmd.add("tcp");
+            cmd.add("-nolisten");
+            cmd.add("unix");
+            cmd.add("-ac");
+            cmd.add("-noreset");
+            cmd.add("-nocursor");
+            cmd.add("-extension");
+            cmd.add("GLX");
+
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.redirectErrorStream(true);
+            Map<String, String> env = pb.environment();
+            env.put("MUGEN_ROOTFS", shortRt);
+            env.put("TMPDIR", tmpDir.getAbsolutePath());
+            env.put("LD_LIBRARY_PATH", libPath);
+            env.put("PATH", rt + "/usr/bin:" + rt + "/bin:/system/bin");
+            File redirectSo = new File(mRuntimeDir, "usr/lib/libmugen_path_redirect.so");
+            if (redirectSo.isFile()) {
+                redirectSo.setReadable(true, false);
+                redirectSo.setExecutable(true, false);
+                env.put("LD_PRELOAD", redirectSo.getAbsolutePath());
+            }
+
+            final Process proc = pb.start();
+            mXvfbProcess = proc;
+            logDiag("Starting native Xvfb :" + mDisplayNumber + " (" + mScreenWidth + "x" + mScreenHeight + "x24)");
+
+            mXvfbLogThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
+                        String line;
+                        while ((line = br.readLine()) != null) {
+                            logDiag("Xvfb: " + line);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }, "MugenXvfbLog");
+            mXvfbLogThread.setDaemon(true);
+            mXvfbLogThread.start();
+
+            // 等待 Xvfb TCP 端口就绪（最长 4 秒）
+            boolean portReady = false;
+            long deadline = System.currentTimeMillis() + 4000L;
+            while (System.currentTimeMillis() < deadline) {
+                try {
+                    int code = proc.exitValue();
+                    logDiag("Xvfb exited early with code=" + code);
+                    return false;
+                } catch (IllegalThreadStateException stillRunning) {
+                    // normal
+                }
+                Socket testSock = null;
+                try {
+                    testSock = new Socket(loopback, 6000 + mDisplayNumber);
+                    portReady = true;
+                    break;
+                } catch (IOException ignored) {
+                    try { Thread.sleep(50L); } catch (InterruptedException ie) { break; }
+                } finally {
+                    if (testSock != null) { try { testSock.close(); } catch (Throwable ignored) {} }
+                }
+            }
+
+            if (!portReady) {
+                logDiag("Xvfb TCP port 127.0.0.1:" + (6000 + mDisplayNumber) + " timed out");
+                try { proc.destroy(); } catch (Throwable ignored) {}
+                mXvfbProcess = null;
+                return false;
+            }
+
+            mUsingNativeXvfb = true;
+            mRunning.set(true);
+            logDiag("Native Xvfb ready on 127.0.0.1:" + (6000 + mDisplayNumber));
+
+            mXvfbFbThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    xvfbFramebufferLoop(fbFile);
+                }
+            }, "MugenXvfbFbReader");
+            mXvfbFbThread.setPriority(Thread.MAX_PRIORITY - 1);
+            mXvfbFbThread.start();
+            return true;
+        } catch (Throwable t) {
+            logDiag("startNativeXvfb exception: " + t.getClass().getSimpleName() + ": " + t.getMessage());
+            return false;
+        }
+    }
+
+    private static int readIntBE(byte[] b, int off) {
+        return ((b[off] & 0xFF) << 24)
+                | ((b[off + 1] & 0xFF) << 16)
+                | ((b[off + 2] & 0xFF) << 8)
+                | (b[off + 3] & 0xFF);
+    }
+
+    private void xvfbFramebufferLoop(File fbFile) {
+        try {
+            long waitDeadline = System.currentTimeMillis() + 8000L;
+            while (mRunning.get() && (!fbFile.exists() || fbFile.length() < 100L)) {
+                if (System.currentTimeMillis() > waitDeadline) {
+                    logDiag("Xvfb framebuffer file not created: " + fbFile.getAbsolutePath());
+                    return;
+                }
+                try { Thread.sleep(30L); } catch (InterruptedException ignored) { return; }
+            }
+            if (!mRunning.get()) return;
+
+            RandomAccessFile raf = new RandomAccessFile(fbFile, "r");
+            mXvfbFbRaf = raf;
+            byte[] hdr = new byte[100];
+            raf.seek(0);
+            raf.readFully(hdr);
+
+            int headerSize = readIntBE(hdr, 0);
+            int width = readIntBE(hdr, 16);
+            int height = readIntBE(hdr, 20);
+            int bpp = readIntBE(hdr, 44);
+            int bytesPerLine = readIntBE(hdr, 48);
+            int ncolors = readIntBE(hdr, 76);
+            long pixelOffset = (long) headerSize + (long) ncolors * 12L;
+            long frameBytes = (long) bytesPerLine * (long) height;
+
+            logDiag("Xvfb XWD mapped: " + width + "x" + height + " bpp=" + bpp
+                    + " stride=" + bytesPerLine + " offset=" + pixelOffset);
+
+            if (width <= 0 || height <= 0 || bpp != 32 || frameBytes <= 0) {
+                logDiag("Xvfb unexpected XWD header");
+                return;
+            }
+
+            long sizeDeadline = System.currentTimeMillis() + 4000L;
+            while (mRunning.get() && fbFile.length() < pixelOffset + frameBytes) {
+                if (System.currentTimeMillis() > sizeDeadline) break;
+                try { Thread.sleep(20L); } catch (InterruptedException ignored) { return; }
+            }
+
+            MappedByteBuffer mapped = raf.getChannel().map(FileChannel.MapMode.READ_ONLY, pixelOffset, frameBytes);
+            int totalBytes = (int) frameBytes;
+            int sampleStep = Math.max(4, (totalBytes / 64) & ~3);
+            boolean sawNonBlack = false;
+
+            while (mRunning.get()) {
+                long frameStart = System.nanoTime();
+                if (!sawNonBlack) {
+                    for (int pos = 0; pos + 3 < totalBytes; pos += sampleStep) {
+                        int b = mapped.get(pos) & 0xFF;
+                        int g = mapped.get(pos + 1) & 0xFF;
+                        int r = mapped.get(pos + 2) & 0xFF;
+                        if ((r | g | b) != 0) {
+                            sawNonBlack = true;
+                            logDiag("Xvfb first non-black frame detected!");
+                            break;
+                        }
+                    }
+                }
+                if (sawNonBlack) {
+                    mTotalFrames++;
+                }
+                DirectFrameListener dfl = mDirectFrameListener;
+                if (dfl != null) {
+                    dfl.onDirectFrameUpdated(mapped, width, height);
+                }
+                long elapsedMs = (System.nanoTime() - frameStart) / 1_000_000L;
+                long sleepMs = 16L - elapsedMs;
+                if (sleepMs > 1L) {
+                    try { Thread.sleep(sleepMs); } catch (InterruptedException ignored) { break; }
+                }
+            }
+        } catch (Throwable t) {
+            if (mRunning.get()) {
+                logDiag("Xvfb fb loop error: " + t.getClass().getSimpleName() + ": " + t.getMessage());
+            }
+        }
+    }
+
+    private boolean ensureXtestConnectionLocked() {
+        if (mXtestSocket != null && !mXtestSocket.isClosed() && mXtestMajorOpcode > 0) {
+            return true;
+        }
+        closeXtestLocked();
+        try {
+            Socket sock = new Socket("127.0.0.1", 6000 + mDisplayNumber);
+            sock.setTcpNoDelay(true);
+            sock.setSoTimeout(2000);
+            BufferedOutputStream out = new BufferedOutputStream(sock.getOutputStream(), 1024);
+            DataInputStream in = new DataInputStream(new BufferedInputStream(sock.getInputStream(), 4096));
+
+            // 1. X11 little-endian 握手请求（12 字节）
+            byte[] setupReq = new byte[]{ 'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+            out.write(setupReq);
+            out.flush();
+
+            byte[] hdr = new byte[8];
+            in.readFully(hdr);
+            if (hdr[0] != 1) {
+                sock.close();
+                return false;
+            }
+            int extraWords = (hdr[6] & 0xFF) | ((hdr[7] & 0xFF) << 8);
+            int skipBytes = extraWords * 4;
+            while (skipBytes > 0) {
+                int s = in.skipBytes(skipBytes);
+                if (s <= 0) break;
+                skipBytes -= s;
+            }
+
+            // 2. QueryExtension(98) 查询 "XTEST" 主操作码
+            byte[] qExt = new byte[]{
+                98, 0, 4, 0, 5, 0, 0, 0,
+                'X', 'T', 'E', 'S', 'T', 0, 0, 0
+            };
+            out.write(qExt);
+            out.flush();
+
+            byte[] rep = new byte[32];
+            for (int tries = 0; tries < 8; tries++) {
+                in.readFully(rep);
+                if (rep[0] == 1) break;
+            }
+            if (rep[0] != 1 || rep[8] == 0) {
+                logDiag("Xvfb XTEST extension not available");
+                sock.close();
+                return false;
+            }
+            mXtestMajorOpcode = rep[9] & 0xFF;
+            mXtestSocket = sock;
+            mXtestOut = out;
+            logDiag("Xvfb XTEST connected (opcode=" + mXtestMajorOpcode + ")");
+            return true;
+        } catch (Throwable t) {
+            closeXtestLocked();
+            return false;
+        }
+    }
+
+    private void closeXtestLocked() {
+        mXtestMajorOpcode = -1;
+        mXtestOut = null;
+        if (mXtestSocket != null) {
+            try { mXtestSocket.close(); } catch (Throwable ignored) {}
+            mXtestSocket = null;
+        }
+    }
+
+    private void sendXtestKey(int eventType, int keycode) {
+        synchronized (mXtestLock) {
+            if (!mRunning.get()) return;
+            if (!ensureXtestConnectionLocked()) return;
+            try {
+                // XTestFakeInput: 36 bytes (9 words), minorOpcode=2
+                byte[] pkt = new byte[36];
+                pkt[0] = (byte) mXtestMajorOpcode;
+                pkt[1] = 2;
+                pkt[2] = 9;
+                pkt[3] = 0;
+                pkt[4] = (byte) eventType; // 2=KeyPress, 3=KeyRelease
+                pkt[5] = (byte) keycode;
+                mXtestOut.write(pkt);
+                mXtestOut.flush();
+            } catch (Throwable t) {
+                closeXtestLocked();
+            }
+        }
+    }
+
     public void stop() {
         mRunning.set(false);
+        synchronized (mXtestLock) {
+            closeXtestLocked();
+        }
+        try {
+            if (mXvfbFbRaf != null) mXvfbFbRaf.close();
+        } catch (Throwable ignored) {}
+        mXvfbFbRaf = null;
+        try {
+            if (mXvfbProcess != null) mXvfbProcess.destroy();
+        } catch (Throwable ignored) {}
+        mXvfbProcess = null;
+        mUsingNativeXvfb = false;
         try {
             if (mServerSocket != null) mServerSocket.close();
         } catch (Throwable ignored) {}
@@ -269,7 +661,8 @@ public class MugenXServer {
      * 向当前活跃的 MUGEN / Wine 窗口注入 X11 键盘事件
      */
     public void injectKeyEvent(int x11KeySym, int winScanCode, boolean pressed) {
-        if (!mRunning.get() || x11KeySym == 0 || mClients.isEmpty()) return;
+        if (!mRunning.get() || x11KeySym == 0) return;
+        if (!mUsingNativeXvfb && mClients.isEmpty()) return;
         Integer kcObj = mKeysymToKeycode.get(x11KeySym);
         if (kcObj == null) {
             // 尝试大小写回退
@@ -280,22 +673,31 @@ public class MugenXServer {
         if (kcObj == null) return;
         final int eventType = pressed ? 2 : 3;
         final int keycode = kcObj;
-        final int targetWin = (mActiveRenderWindowId != ROOT_WINDOW_ID) ? mActiveRenderWindowId : mFocusedWindowId;
-        final int ts = (int) (System.currentTimeMillis() & 0x7FFFFFFFL);
 
         try {
             if (!mKeyEventExecutor.isShutdown()) {
-                mKeyEventExecutor.execute(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (!mRunning.get()) return;
-                        for (ClientSession c : mClients) {
-                            try {
-                                c.sendKeyEvent(eventType, keycode, ts, targetWin);
-                            } catch (Throwable ignored) {}
+                if (mUsingNativeXvfb) {
+                    mKeyEventExecutor.execute(new Runnable() {
+                        @Override
+                        public void run() {
+                            sendXtestKey(eventType, keycode);
                         }
-                    }
-                });
+                    });
+                } else {
+                    final int targetWin = (mActiveRenderWindowId != ROOT_WINDOW_ID) ? mActiveRenderWindowId : mFocusedWindowId;
+                    final int ts = (int) (System.currentTimeMillis() & 0x7FFFFFFFL);
+                    mKeyEventExecutor.execute(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!mRunning.get()) return;
+                            for (ClientSession c : mClients) {
+                                try {
+                                    c.sendKeyEvent(eventType, keycode, ts, targetWin);
+                                } catch (Throwable ignored) {}
+                            }
+                        }
+                    });
+                }
             }
         } catch (Throwable ignored) {}
     }

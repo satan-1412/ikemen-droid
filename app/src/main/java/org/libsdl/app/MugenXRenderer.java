@@ -55,6 +55,7 @@ public class MugenXRenderer {
     private volatile boolean mSurfaceChanged = false;
 
     private int[] mPendingPixels = null;
+    private ByteBuffer mPendingDirectBuf = null;
     private int mFrameWidth = 0;
     private int mFrameHeight = 0;
     private boolean mFrameDirty = false;
@@ -115,6 +116,21 @@ public class MugenXRenderer {
                 mPendingPixels = new int[need];
             }
             System.arraycopy(pixels, 0, mPendingPixels, 0, Math.min(need, pixels.length));
+            mPendingDirectBuf = null;
+            mFrameWidth = width;
+            mFrameHeight = height;
+            mFrameDirty = true;
+            mFrameLock.notifyAll();
+        }
+    }
+
+    /**
+     * 零拷贝直传原生 Xvfb mmap 帧缓冲（BGRX 32-bit，直接由片段着色器完成 RGB 通道映射）
+     */
+    public void submitDirectBuffer(ByteBuffer directBuf, int width, int height) {
+        if (directBuf == null || width <= 0 || height <= 0) return;
+        synchronized (mFrameLock) {
+            mPendingDirectBuf = directBuf;
             mFrameWidth = width;
             mFrameHeight = height;
             mFrameDirty = true;
@@ -159,6 +175,7 @@ public class MugenXRenderer {
                 while (mRunning.get()) {
                     Surface surf;
                     int[] pixelsCopy = null;
+                    ByteBuffer directBufCopy = null;
                     int fw = 0, fh = 0;
                     int sw, sh;
                     boolean surfDirty;
@@ -173,10 +190,14 @@ public class MugenXRenderer {
                         sh = mSurfaceHeight;
                         surfDirty = mSurfaceChanged;
                         mSurfaceChanged = false;
-                        if (mFrameDirty && mPendingPixels != null) {
+                        if (mFrameDirty) {
                             fw = mFrameWidth;
                             fh = mFrameHeight;
-                            pixelsCopy = mPendingPixels;
+                            if (mPendingDirectBuf != null) {
+                                directBufCopy = mPendingDirectBuf;
+                            } else if (mPendingPixels != null) {
+                                pixelsCopy = mPendingPixels;
+                            }
                             mFrameDirty = false;
                         }
                     }
@@ -191,7 +212,9 @@ public class MugenXRenderer {
 
                     if (eglSurface == EGL14.EGL_NO_SURFACE) continue;
 
-                    if (pixelsCopy != null && fw > 0 && fh > 0) {
+                    if (directBufCopy != null && fw > 0 && fh > 0) {
+                        uploadDirectBuffer(directBufCopy, fw, fh);
+                    } else if (pixelsCopy != null && fw > 0 && fh > 0) {
                         uploadTexture(pixelsCopy, fw, fh);
                     }
 
@@ -302,6 +325,21 @@ public class MugenXRenderer {
             } else {
                 GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, w, h,
                         GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, uploadBuf);
+            }
+        }
+
+        private void uploadDirectBuffer(ByteBuffer directBuf, int w, int h) {
+            ByteBuffer view = directBuf.duplicate();
+            view.position(0);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId);
+            if (w != texW || h != texH) {
+                texW = w;
+                texH = h;
+                GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0,
+                        GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, view);
+            } else {
+                GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, w, h,
+                        GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, view);
             }
         }
 

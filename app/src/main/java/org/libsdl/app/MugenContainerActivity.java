@@ -181,8 +181,53 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         mXServerWidth = xW;
         mXServerHeight = xH;
 
+        // 右上角极小诊断入口（画面亮起隐藏顶部横幅后仍可随时查看日志）
+        TextView logBtn = new TextView(this);
+        logBtn.setText(MugenCoreEngine.L("日志"));
+        logBtn.setTextColor(0x99E0F2FE);
+        logBtn.setTextSize(10.5f);
+        logBtn.setPadding(16, 8, 16, 8);
+        GradientDrawable logBg = new GradientDrawable();
+        logBg.setColor(0x660F172A);
+        logBg.setCornerRadius(12f);
+        logBtn.setBackground(logBg);
+        logBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showLiveDiagnosticDialog();
+            }
+        });
+        FrameLayout.LayoutParams logLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
+        logLp.topMargin = 18;
+        logLp.rightMargin = 18;
+        mRootLayout.addView(logBtn, logLp);
+
+        File initRtDir = MugenCoreEngine.RuntimeManager.getRuntimeDir(this);
+        String initShortRt = initRtDir.getAbsolutePath();
+        File initDataDataRt = new File("/data/data/" + getPackageName() + "/files/mugen_runtime");
+        if (initDataDataRt.exists()) {
+            initShortRt = initDataDataRt.getAbsolutePath();
+        }
+
         mXRenderer = new MugenXRenderer(false);
         mXServer = new MugenXServer(xW, xH);
+        mXServer.setRuntimeContext(initRtDir, initShortRt);
+        mXServer.setDirectFrameListener(new MugenXServer.DirectFrameListener() {
+            private boolean firstFrameHiddenBanner = false;
+            @Override
+            public void onDirectFrameUpdated(java.nio.ByteBuffer buffer, int width, int height) {
+                if (mXRenderer != null) mXRenderer.submitDirectBuffer(buffer, width, height);
+                if (!firstFrameHiddenBanner && mXServer != null && mXServer.getTotalFrames() > 0) {
+                    firstFrameHiddenBanner = true;
+                    mUiHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (mStatusBanner != null) mStatusBanner.setVisibility(View.GONE);
+                        }
+                    });
+                }
+            }
+        });
         mXServer.setFrameListener(new MugenXServer.FrameListener() {
             private boolean firstFrameHiddenBanner = false;
             @Override
