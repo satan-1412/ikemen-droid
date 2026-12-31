@@ -235,7 +235,12 @@ public class MugenXServer {
         }
         int start = Math.max(0, mDiagLog.size() - 12);
         for (int i = start; i < mDiagLog.size(); i++) {
-            sb.append("  ").append(mDiagLog.get(i)).append("\n");
+            String line = mDiagLog.get(i);
+            if (!mXvfbDiagLog.isEmpty() && line != null
+                    && (line.contains("Xvfb") || line.contains("startNativeXvfb"))) {
+                continue;
+            }
+            sb.append("  ").append(line).append("\n");
         }
         return sb.toString();
     }

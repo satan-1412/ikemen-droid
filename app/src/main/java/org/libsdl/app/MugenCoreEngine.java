@@ -1189,6 +1189,21 @@ public final class MugenCoreEngine {
         toolBtnRow.addView(btnAddPack, half1);
         toolBtnRow.addView(btnBatchPatch, half2);
         toolCard.addView(toolBtnRow, tbLp);
+
+        Button btnCloseMugenToIk = makeBtn(ctx, L("🛑 关闭 MUGEN 并返回 IK"), 0xFFB91C1C, 0xFFFFFFFF, density);
+        LinearLayout.LayoutParams cmLp = new LinearLayout.LayoutParams(-1, -2);
+        cmLp.topMargin = (int) (8 * density);
+        btnCloseMugenToIk.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (SDLActivity.mSingleton != null) {
+                    SDLActivity.mSingleton.closeMugenAndReturnToIk();
+                } else {
+                    MugenContainerActivity.closeSilently();
+                }
+            }
+        });
+        toolCard.addView(btnCloseMugenToIk, cmLp);
         root.addView(toolCard, tcLp);
 
         // --- 卡片 3：已添加的 MUGEN 整合包列表 ---

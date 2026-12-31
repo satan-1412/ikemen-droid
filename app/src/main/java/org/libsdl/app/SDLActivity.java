@@ -2905,12 +2905,31 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         mDesktopResumeHandler.postDelayed(mPendingResumeRunnable, delayMs);
     }
 
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (intent != null && intent.getBooleanExtra("mugen_open_desktop", false)) {
+            intent.removeExtra("mugen_open_desktop");
+            toggleDesktopMode(true);
+        }
+    }
+
+    public void closeMugenAndReturnToIk() {
+        MugenContainerActivity.closeSilently();
+        toggleDesktopMode(false);
+    }
+
     public void launchMugenContainer(final String exePath, final String gameRoot,
                                      final String rendererMode, final String boxPreset,
                                      final String cjkLocale) {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                isDesktopModeActive = false;
+                if (org.libsdl.app.DesktopSystemView.mSingleton != null) {
+                    org.libsdl.app.DesktopSystemView.mSingleton.dismiss();
+                }
                 SDLActivity.mHasFocus = false;
                 SDLActivity.mIsResumedCalled = false;
                 try { nativeFocusChanged(false); } catch (Throwable ignored) {}
@@ -2961,6 +2980,17 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
                     org.libsdl.app.DesktopSystemView.mSingleton.applySavedDesktopOrientation();
 
                 } else {
+                    // 若 MUGEN 正在同栈后台运行，点「返回游戏」直接拉回 MUGEN
+                    if (MugenContainerActivity.isAliveInstance()) {
+                        if (org.libsdl.app.DesktopSystemView.mSingleton != null) {
+                            org.libsdl.app.DesktopSystemView.mSingleton.dismiss();
+                        }
+                        try {
+                            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+                        } catch (Exception ignored) {}
+                        MugenContainerActivity.bringToFront(SDLActivity.this);
+                        return;
+                    }
                     // 若玩家在桌面模式已通过「后台切换」挂载了新主程序，切回游戏时自动无缝加载新主程序
                     if (mPendingPackSwitch) {
                         mPendingPackSwitch = false;

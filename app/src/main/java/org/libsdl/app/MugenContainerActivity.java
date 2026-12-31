@@ -84,8 +84,37 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
     private MugenXRenderer mXRenderer = null;
     private int mXServerWidth = 1280;
     private int mXServerHeight = 720;
+    private static volatile MugenContainerActivity sActiveInstance = null;
     private volatile long mLaunchTimestampMs = 0L;
     private volatile File mLiveLogFile = null;
+    private volatile boolean mUserRequestedClose = false;
+    private volatile long mLastExitKeyMs = 0L;
+    private int mConsecutiveFastCrashes = 0;
+    private int mSessionSeq = 0;
+    private TextView mLogBtnView = null;
+
+    public static boolean isAliveInstance() {
+        MugenContainerActivity act = sActiveInstance;
+        return act != null && !act.isFinishing() && !act.mShuttingDown;
+    }
+
+    public static void bringToFront(Context ctx) {
+        Intent it = new Intent(ctx, MugenContainerActivity.class);
+        it.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+        if (!(ctx instanceof Activity)) it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        ctx.startActivity(it);
+    }
+
+    public static void closeSilently() {
+        final MugenContainerActivity act = sActiveInstance;
+        if (act != null) {
+            act.mUserRequestedClose = true;
+            act.mShuttingDown = true;
+            act.runOnUiThread(new Runnable() {
+                @Override public void run() { act.finish(); }
+            });
+        }
+    }
 
     public static void start(Context ctx, String exePath, String gameRoot,
                              String rendererMode, String boxPreset, String cjkLocale) {
@@ -181,26 +210,8 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         mXServerWidth = xW;
         mXServerHeight = xH;
 
-        // 右上角极小诊断入口（画面亮起隐藏顶部横幅后仍可随时查看日志）
-        TextView logBtn = new TextView(this);
-        logBtn.setText(MugenCoreEngine.L("日志"));
-        logBtn.setTextColor(0x99E0F2FE);
-        logBtn.setTextSize(10.5f);
-        logBtn.setPadding(16, 8, 16, 8);
-        GradientDrawable logBg = new GradientDrawable();
-        logBg.setColor(0x660F172A);
-        logBg.setCornerRadius(12f);
-        logBtn.setBackground(logBg);
-        logBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                showLiveDiagnosticDialog();
-            }
-        });
-        FrameLayout.LayoutParams logLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
-        logLp.topMargin = 18;
-        logLp.rightMargin = 18;
-        mRootLayout.addView(logBtn, logLp);
+        sActiveInstance = this;
+        setupFloatingLogButton();
 
         File initRtDir = MugenCoreEngine.RuntimeManager.getRuntimeDir(this);
         String initShortRt = initRtDir.getAbsolutePath();
@@ -487,11 +498,15 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
 
                 cmd.add(boxBin.getAbsolutePath());
                 cmd.add(wineBin.getAbsolutePath());
-                cmd.add("explorer");
-                cmd.add("/desktop=shell," + mXServerWidth + "x" + mXServerHeight);
                 cmd.add(wineLaunchTarget);
 
                 try {
+                    mLaunchTimestampMs = System.currentTimeMillis();
+                    final int curSession = ++mSessionSeq;
+                    appendHistoryLog("\n==============================\n[Session #" + curSession + " | "
+                            + new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new java.util.Date())
+                            + "] Launch: " + mExePath + " (" + mRendererMode + ")\n==============================\n");
+
                     ProcessBuilder pb = new ProcessBuilder(cmd);
                     pb.directory(new File(mGameRoot));
                     pb.redirectErrorStream(true);
@@ -531,22 +546,41 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                     Log.i(TAG, "MUGEN container exited with code " + exitCode);
                     final long elapsedMs = System.currentTimeMillis() - mLaunchTimestampMs;
                     final int frames = (mXServer != null) ? mXServer.getTotalFrames() : 0;
-                    if (!mShuttingDown) {
-                        if (exitCode != 0 || (elapsedMs < 6000L && frames == 0)) {
-                            final String diagText = buildCrashDiagnosticText(exitCode, logFile);
+                    if (!mShuttingDown && !mUserRequestedClose) {
+                        File mLog = (mGameRoot != null && !mGameRoot.isEmpty()) ? new File(mGameRoot, "mugen.log") : null;
+                        boolean normalExit = isNormalManualExit(exitCode, elapsedMs, frames, mLog);
+                        appendHistoryLog(buildFullSessionSnapshot(exitCode, elapsedMs, normalExit ? "MANUAL_EXIT" : "CRASH_AUTO_RESTART", logFile));
+                        if (normalExit) {
+                            mConsecutiveFastCrashes = 0;
                             mUiHandler.post(new Runnable() {
                                 @Override
                                 public void run() {
-                                    showExitDiagnosticDialog(exitCode, diagText);
+                                    returnToDesktopAndFinish();
                                 }
                             });
                         } else {
-                            mUiHandler.post(new Runnable() {
-                                @Override
-                                public void run() {
-                                    finish();
-                                }
-                            });
+                            if (elapsedMs < 8000L) mConsecutiveFastCrashes++;
+                            else mConsecutiveFastCrashes = 0;
+                            if (mConsecutiveFastCrashes >= 3) {
+                                final String fullLog = buildFullHistoryReport(exitCode);
+                                mUiHandler.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        showExitDiagnosticDialog(exitCode, fullLog);
+                                    }
+                                });
+                            } else {
+                                showBannerAndToast(MugenCoreEngine.L("⚠️ 检测到 MUGEN 闪退 (code=") + exitCode
+                                        + MugenCoreEngine.L(")，2 秒后自动重启（闪退日志已保留）"));
+                                mUiHandler.postDelayed(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        if (!mShuttingDown && !mUserRequestedClose && !isFinishing()) {
+                                            startMugenContainerProcess();
+                                        }
+                                    }
+                                }, 2000L);
+                            }
                         }
                     }
                 } catch (final Exception e) {
@@ -623,52 +657,102 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                 .show();
     }
 
+    private File getHistoryLogFile() {
+        return new File(getFilesDir(), "mugen_full_history.log");
+    }
+
+    private synchronized void appendHistoryLog(String text) {
+        if (text == null || text.isEmpty()) return;
+        try {
+            File hf = getHistoryLogFile();
+            if (hf.exists() && hf.length() > 2 * 1024 * 1024) {
+                byte[] all = new byte[(int) hf.length()];
+                java.io.FileInputStream fis = new java.io.FileInputStream(hf);
+                int r = fis.read(all);
+                fis.close();
+                int keepOff = Math.max(0, r / 2);
+                FileOutputStream fos = new FileOutputStream(hf, false);
+                fos.write(all, keepOff, Math.max(0, r - keepOff));
+                fos.close();
+            }
+            FileOutputStream fos = new FileOutputStream(hf, true);
+            fos.write(text.getBytes(StandardCharsets.UTF_8));
+            fos.flush();
+            fos.close();
+        } catch (Throwable ignored) {}
+    }
+
+    private String readFullTextFile(File f, int maxBytes) {
+        if (f == null || !f.exists() || !f.isFile()) return "(file not found)\n";
+        try {
+            long len = f.length();
+            if (len <= 0) return "(empty)\n";
+            long skip = Math.max(0L, len - maxBytes);
+            java.io.FileInputStream fis = new java.io.FileInputStream(f);
+            if (skip > 0) fis.skip(skip);
+            byte[] buf = new byte[(int) Math.min(len - skip, maxBytes)];
+            int n = fis.read(buf);
+            fis.close();
+            String s = new String(buf, 0, Math.max(0, n), StandardCharsets.UTF_8);
+            return skip > 0 ? ("...(older bytes trimmed)...\n" + s) : s;
+        } catch (Throwable t) {
+            return "(read error: " + t.getMessage() + ")\n";
+        }
+    }
+
+    private boolean isNormalManualExit(int exitCode, long elapsedMs, int frames, File mugenLogFile) {
+        if (exitCode != 0 || elapsedMs < 5000L || frames <= 0) return false;
+        boolean recentExitKey = (System.currentTimeMillis() - mLastExitKeyMs) <= 6000L;
+        String tail = "";
+        if (mugenLogFile != null && mugenLogFile.exists()) {
+            tail = readFullTextFile(mugenLogFile, 4096).toLowerCase(Locale.US);
+        }
+        boolean hasError = tail.contains("error message:") || tail.contains("can't load")
+                || tail.contains("assert") || tail.contains("out of memory")
+                || tail.contains("exception") || tail.contains("crash");
+        if (hasError) return false;
+        boolean hasCleanEnd = tail.contains("freeing") || tail.contains("closing")
+                || tail.contains("shutting down") || tail.contains("end of");
+        return hasCleanEnd || recentExitKey;
+    }
+
+    private String buildFullSessionSnapshot(int exitCode, long elapsedMs, String tag, File runtimeLog) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("[").append(tag).append("] ExitCode=").append(exitCode)
+          .append(" | Elapsed=").append(elapsedMs).append("ms\n");
+        if (mXServer != null) sb.append(mXServer.getDiagnosticSummary());
+        sb.append("--- mugen_runtime.log (FULL) ---\n").append(readFullTextFile(runtimeLog, 256 * 1024));
+        if (mGameRoot != null && !mGameRoot.isEmpty()) {
+            sb.append("--- mugen.log (FULL) ---\n").append(readFullTextFile(new File(mGameRoot, "mugen.log"), 256 * 1024));
+        }
+        return sb.toString();
+    }
+
+    private String buildFullHistoryReport(int curExitCode) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("=== CURRENT LIVE STATE ===\n");
+        sb.append("EXE: ").append(mExePath).append(" | Renderer: ").append(mRendererMode)
+          .append(" | ExitCode: ").append(curExitCode).append("\n");
+        if (mXServer != null) sb.append(mXServer.getDiagnosticSummary());
+        sb.append("--- Current mugen_runtime.log ---\n").append(readFullTextFile(mLiveLogFile, 256 * 1024));
+        if (mGameRoot != null && !mGameRoot.isEmpty()) {
+            sb.append("--- Current mugen.log ---\n").append(readFullTextFile(new File(mGameRoot, "mugen.log"), 256 * 1024));
+        }
+        File hf = getHistoryLogFile();
+        if (hf.exists() && hf.length() > 0) {
+            sb.append("\n=== HISTORY & CRASH LOGS ===\n").append(readFullTextFile(hf, 512 * 1024));
+        }
+        return sb.toString();
+    }
+
     private void showLiveDiagnosticDialog() {
         if (isFinishing()) return;
-        StringBuilder sb = new StringBuilder();
-        sb.append(buildCrashDiagnosticText(0, mLiveLogFile));
-        if (mGameRoot != null && !mGameRoot.isEmpty()) {
-            File cfgFile = new File(mGameRoot, "data/mugen.cfg");
-            if (cfgFile.exists() && cfgFile.isFile()) {
-                sb.append("--- mugen.cfg [Video] ---\n");
-                try {
-                    BufferedReader cr = new BufferedReader(new InputStreamReader(new java.io.FileInputStream(cfgFile), StandardCharsets.UTF_8));
-                    String cl;
-                    while ((cl = cr.readLine()) != null) {
-                        String low = cl.trim().toLowerCase(Locale.US);
-                        if (low.startsWith("rendermode") || low.startsWith("fullscreen")
-                                || low.startsWith("gamewidth") || low.startsWith("gameheight")) {
-                            sb.append("  ").append(cl.trim()).append("\n");
-                        }
-                    }
-                    cr.close();
-                } catch (Throwable ignored) {}
-            }
-            File mugenLog = new File(mGameRoot, "mugen.log");
-            sb.append("--- mugen.log ---\n");
-            if (mugenLog.exists() && mugenLog.isFile()) {
-                try {
-                    List<String> lines = new ArrayList<>();
-                    BufferedReader r = new BufferedReader(new InputStreamReader(new java.io.FileInputStream(mugenLog), StandardCharsets.UTF_8));
-                    String l;
-                    while ((l = r.readLine()) != null) lines.add(l);
-                    r.close();
-                    int start = Math.max(0, lines.size() - 30);
-                    for (int i = start; i < lines.size(); i++) sb.append(lines.get(i)).append("\n");
-                    if (lines.isEmpty()) sb.append("(empty)\n");
-                } catch (Throwable t) {
-                    sb.append("(read failed: ").append(t.getMessage()).append(")\n");
-                }
-            } else {
-                sb.append("(not created yet)\n");
-            }
-        }
-        final String diagText = sb.toString();
+        final String fullText = buildFullHistoryReport(0);
         ScrollView sv = new ScrollView(this);
         TextView tv = new TextView(this);
-        tv.setText(diagText);
+        tv.setText(fullText);
         tv.setTextColor(0xFFE2E8F0);
-        tv.setTextSize(10.5f);
+        tv.setTextSize(10f);
         tv.setTypeface(Typeface.MONOSPACE);
         tv.setBackgroundColor(0xFF0F172A);
         tv.setPadding(24, 20, 24, 20);
@@ -676,18 +760,171 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         sv.addView(tv);
 
         new AlertDialog.Builder(this)
-                .setTitle(MugenCoreEngine.L("🔍 MUGEN 实时诊断日志"))
+                .setTitle(MugenCoreEngine.L("🔍 MUGEN 全量日志（含闪退历史）"))
                 .setView(sv)
-                .setNeutralButton(MugenCoreEngine.L("📋 复制日志"), (d, w) -> {
+                .setNeutralButton(MugenCoreEngine.L("📋 复制全部"), (d, w) -> {
                     try {
                         ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-                        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("mugen_live_log", diagText));
-                        Toast.makeText(this, MugenCoreEngine.L("诊断日志已复制到剪贴板"), Toast.LENGTH_SHORT).show();
+                        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("mugen_full_log", fullText));
+                        Toast.makeText(this, MugenCoreEngine.L("全量日志已复制到剪贴板"), Toast.LENGTH_SHORT).show();
                     } catch (Throwable ignored) {}
                 })
-                .setNegativeButton(MugenCoreEngine.L("返回桌面"), (d, w) -> finish())
+                .setNegativeButton(MugenCoreEngine.L("💾 导出/清空"), (d, w) -> {
+                    new AlertDialog.Builder(this)
+                            .setTitle(MugenCoreEngine.L("日志管理"))
+                            .setItems(new String[]{
+                                    MugenCoreEngine.L("💾 导出到 Download/ikemen_mugen_full.log"),
+                                    MugenCoreEngine.L("🗑️ 手动清空历史日志")
+                            }, (d2, which) -> {
+                                if (which == 0) {
+                                    try {
+                                        File dl = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS);
+                                        if (!dl.exists()) dl.mkdirs();
+                                        File out = new File(dl, "ikemen_mugen_full.log");
+                                        FileOutputStream fos = new FileOutputStream(out, false);
+                                        fos.write(fullText.getBytes(StandardCharsets.UTF_8));
+                                        fos.close();
+                                        Toast.makeText(this, MugenCoreEngine.L("已导出至 ") + out.getAbsolutePath(), Toast.LENGTH_LONG).show();
+                                    } catch (Throwable t) {
+                                        Toast.makeText(this, MugenCoreEngine.L("导出失败: ") + t.getMessage(), Toast.LENGTH_LONG).show();
+                                    }
+                                } else {
+                                    getHistoryLogFile().delete();
+                                    Toast.makeText(this, MugenCoreEngine.L("历史日志已清空"), Toast.LENGTH_SHORT).show();
+                                }
+                            }).show();
+                })
                 .setPositiveButton(MugenCoreEngine.L("继续运行"), null)
                 .show();
+    }
+
+    private void setupFloatingLogButton() {
+        final android.content.SharedPreferences sp = getSharedPreferences("mugen_log_btn_prefs", MODE_PRIVATE);
+        final float[] scaleRef = new float[]{ sp.getFloat("scale", 1.0f) };
+        final float[] alphaRef = new float[]{ sp.getFloat("alpha", 0.75f) };
+
+        final TextView btn = new TextView(this);
+        mLogBtnView = btn;
+        btn.setText(MugenCoreEngine.L("日志"));
+        btn.setTextColor(0xFFE0F2FE);
+        btn.setTextSize(11f * scaleRef[0]);
+        btn.setAlpha(alphaRef[0]);
+        int pH = (int) (16 * scaleRef[0]);
+        int pV = (int) (8 * scaleRef[0]);
+        btn.setPadding(pH, pV, pH, pV);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xAA0F172A);
+        bg.setCornerRadius(12f);
+        bg.setStroke(1, 0x8838BDF8);
+        btn.setBackground(bg);
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
+        lp.topMargin = 18;
+        lp.rightMargin = 18;
+        mRootLayout.addView(btn, lp);
+
+        final float savedX = sp.getFloat("x", -1f);
+        final float savedY = sp.getFloat("y", -1f);
+        if (savedX >= 0f && savedY >= 0f) {
+            btn.post(new Runnable() {
+                @Override public void run() {
+                    btn.setX(savedX);
+                    btn.setY(savedY);
+                }
+            });
+        }
+
+        btn.setOnTouchListener(new View.OnTouchListener() {
+            float downRawX, downRawY, startX, startY;
+            boolean dragging = false;
+            long downTime = 0L;
+            @Override
+            public boolean onTouch(View v, MotionEvent e) {
+                switch (e.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downRawX = e.getRawX(); downRawY = e.getRawY();
+                        startX = v.getX(); startY = v.getY();
+                        downTime = System.currentTimeMillis();
+                        dragging = false;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        float dx = e.getRawX() - downRawX;
+                        float dy = e.getRawY() - downRawY;
+                        if (!dragging && (Math.abs(dx) > 14f || Math.abs(dy) > 14f)) dragging = true;
+                        if (dragging) {
+                            v.setX(Math.max(0f, Math.min(mRootLayout.getWidth() - v.getWidth(), startX + dx)));
+                            v.setY(Math.max(0f, Math.min(mRootLayout.getHeight() - v.getHeight(), startY + dy)));
+                        }
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        if (dragging) {
+                            sp.edit().putFloat("x", v.getX()).putFloat("y", v.getY()).apply();
+                        } else if (System.currentTimeMillis() - downTime >= 500L) {
+                            showLogBtnStyleDialog(btn, sp, scaleRef, alphaRef);
+                        } else {
+                            showLiveDiagnosticDialog();
+                        }
+                        return true;
+                }
+                return false;
+            }
+        });
+    }
+
+    private void showLogBtnStyleDialog(final TextView btn, final android.content.SharedPreferences sp,
+                                       final float[] scaleRef, final float[] alphaRef) {
+        android.widget.LinearLayout box = new android.widget.LinearLayout(this);
+        box.setOrientation(android.widget.LinearLayout.VERTICAL);
+        box.setPadding(36, 24, 36, 16);
+
+        final TextView tvSize = new TextView(this);
+        tvSize.setText(MugenCoreEngine.L("按键大小: ") + Math.round(scaleRef[0] * 100) + "%");
+        android.widget.SeekBar sbSize = new android.widget.SeekBar(this);
+        sbSize.setMax(130);
+        sbSize.setProgress(Math.max(0, Math.min(130, Math.round((scaleRef[0] - 0.7f) * 100f))));
+        sbSize.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar s, int p, boolean u) {
+                scaleRef[0] = 0.7f + p / 100f;
+                tvSize.setText(MugenCoreEngine.L("按键大小: ") + Math.round(scaleRef[0] * 100) + "%");
+                btn.setTextSize(11f * scaleRef[0]);
+                btn.setPadding((int) (16 * scaleRef[0]), (int) (8 * scaleRef[0]), (int) (16 * scaleRef[0]), (int) (8 * scaleRef[0]));
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar s) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar s) {}
+        });
+
+        final TextView tvAlpha = new TextView(this);
+        tvAlpha.setText(MugenCoreEngine.L("透明度: ") + Math.round(alphaRef[0] * 100) + "%");
+        android.widget.SeekBar sbAlpha = new android.widget.SeekBar(this);
+        sbAlpha.setMax(85);
+        sbAlpha.setProgress(Math.max(0, Math.min(85, Math.round((alphaRef[0] - 0.15f) * 100f))));
+        sbAlpha.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar s, int p, boolean u) {
+                alphaRef[0] = 0.15f + p / 100f;
+                tvAlpha.setText(MugenCoreEngine.L("透明度: ") + Math.round(alphaRef[0] * 100) + "%");
+                btn.setAlpha(alphaRef[0]);
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar s) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar s) {}
+        });
+
+        box.addView(tvSize); box.addView(sbSize);
+        box.addView(tvAlpha); box.addView(sbAlpha);
+        new AlertDialog.Builder(this)
+                .setTitle(MugenCoreEngine.L("⚙️ MUGEN 专属日志键设置（拖动可移位）"))
+                .setView(box)
+                .setPositiveButton(MugenCoreEngine.L("保存"), (d, w) ->
+                        sp.edit().putFloat("scale", scaleRef[0]).putFloat("alpha", alphaRef[0]).apply())
+                .show();
+    }
+
+    private void returnToDesktopAndFinish() {
+        mShuttingDown = true;
+        Intent it = new Intent(this, SDLActivity.class);
+        it.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+        it.putExtra("mugen_open_desktop", true);
+        startActivity(it);
+        finish();
     }
 
     private void configureContainerEnv(Map<String, String> env, File rtDir, File winePrefix) {
@@ -709,7 +946,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         env.put("WINEFSYNC", "0");
         env.put("WINE_DO_NOT_CREATE_DXGI_DEVICE_MANAGER", "1");
         env.put("SDL_VIDEODRIVER", "windib");
-        env.put("WINEDEBUG", "-all,err+module,err+x11drv,warn+x11drv,err+ddraw,err+d3d,err+wgl");
+        env.put("WINEDEBUG", "-all,err+module,err+x11drv,warn+x11drv,fixme+x11drv,err+ddraw,err+d3d,err+wgl,err+gdi");
         env.put("WINEDLLOVERRIDES", "mscoree,mshtml=;winepulse.drv=d");
         env.put("LC_ALL", mCjkLocale != null ? mCjkLocale : "zh_CN.UTF-8");
         env.put("LANG", mCjkLocale != null ? mCjkLocale : "zh_CN.UTF-8");
@@ -753,6 +990,11 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
     }
 
     private void forwardKeyToContainer(int androidKeyCode, int x11KeySym, int winScanCode, boolean pressed) {
+        if (pressed && (androidKeyCode == KeyEvent.KEYCODE_ESCAPE || androidKeyCode == KeyEvent.KEYCODE_BACK
+                || androidKeyCode == KeyEvent.KEYCODE_ENTER || androidKeyCode == KeyEvent.KEYCODE_DPAD_CENTER
+                || x11KeySym == 0xFF1B || x11KeySym == 0xFF0D)) {
+            mLastExitKeyMs = System.currentTimeMillis();
+        }
         if (mXServer != null && x11KeySym != 0) {
             mXServer.injectKeyEvent(x11KeySym, winScanCode, pressed);
         }
@@ -854,8 +1096,11 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
     @Override
     public void toggleDesktopMode(final boolean active) {
         if (active) {
-            // 关闭当前 MUGEN 容器并退回 SDLActivity 桌面模式
-            finish();
+            // 保持 MUGEN 在同栈后台存活，调起 SDLActivity 桌面模式
+            Intent it = new Intent(this, SDLActivity.class);
+            it.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+            it.putExtra("mugen_open_desktop", true);
+            startActivity(it);
         }
     }
 
@@ -952,6 +1197,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
 
     @Override
     protected void onDestroy() {
+        if (sActiveInstance == this) sActiveInstance = null;
         mShuttingDown = true;
         mUiHandler.removeCallbacksAndMessages(null);
         MugenCoreEngine.KeyBridge.unregisterActiveSession();
