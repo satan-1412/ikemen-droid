@@ -18,11 +18,11 @@ on:
       wine64_tag:
         description: '上游 Kron4ek 64位 WoW64 Wine Release Tag（标准 X11 winex11.drv）'
         required: true
-        default: '12.0-rc2'
+        default: '10.0'
       wine32_tag:
         description: '上游 Kron4ek 32位 Wine Release Tag'
         required: true
-        default: '12.0-rc2'
+        default: '10.0'
 
 permissions:
   contents: write
@@ -53,8 +53,8 @@ jobs:
           mkdir -p work/dl work/winlator work/ddraw work/wine64 work/wine32
           WINLATOR_TAG="${{ github.event.inputs.winlator_tag || 'v11.3.0' }}"
           WINLATOR_VER="${{ github.event.inputs.winlator_version || '11.3' }}"
-          WINE64_TAG="${{ github.event.inputs.wine64_tag || '12.0-rc2' }}"
-          WINE32_TAG="${{ github.event.inputs.wine32_tag || '12.0-rc2' }}"
+          WINE64_TAG="${{ github.event.inputs.wine64_tag || '10.0' }}"
+          WINE32_TAG="${{ github.event.inputs.wine32_tag || '10.0' }}"
 
           echo "==> Downloading official Winlator ${WINLATOR_VER} (${WINLATOR_TAG})..."
           curl -fL --retry 3 \
@@ -152,6 +152,33 @@ jobs:
           rm -rf "$STAGE/opt/wine"
           mkdir -p "$STAGE/opt/wine"
           cp -a work/wine64/. "$STAGE/opt/wine/"
+          echo "==> Inspecting Kron4ek Wine bin/ layout:"
+          ls -la "$STAGE/opt/wine/bin" || true
+          WINE_BIN="$STAGE/opt/wine/bin/wine"
+          WINE64_BIN="$STAGE/opt/wine/bin/wine64"
+          echo "  bin/wine   -> $(file -bL "$WINE_BIN" 2>/dev/null || echo missing)"
+          echo "  bin/wine64 -> $(file -bL "$WINE64_BIN" 2>/dev/null || echo missing)"
+          # Wine 10.0 WoW64 的 bin/wine 可能是 shell 包装脚本或 32 位入口，Box64 无法直接读取 ELF 头；
+          # 强制将其指向真正的 64 位 x86-64 ELF (bin/wine64)
+          if ! file -bL "$WINE_BIN" 2>/dev/null | grep -q "ELF 64-bit LSB.*x86-64"; then
+            if [[ -e "$WINE64_BIN" ]] && file -bL "$WINE64_BIN" 2>/dev/null | grep -q "ELF 64-bit LSB.*x86-64"; then
+              echo "==> bin/wine is not a 64-bit x86-64 ELF; linking bin/wine -> wine64..."
+              rm -f "$WINE_BIN"
+              ln -sf "wine64" "$WINE_BIN"
+            else
+              echo "::error::Neither opt/wine/bin/wine nor opt/wine/bin/wine64 is a 64-bit x86-64 ELF!"
+              exit 1
+            fi
+          fi
+          echo "  Verified opt/wine/bin/wine -> $(file -bL "$WINE_BIN")"
+          # 清理 Winlator rootfs 中残留的编译期 GNU ld 文本链接脚本（如 /* GNU ld script */ libc.so），
+          # 防止 Android Bionic 进程受 LD_LIBRARY_PATH 影响误读导致 bad ELF magic: 2f2a2047
+          for lds in "$STAGE/usr/lib/libc.so" "$STAGE/lib/libc.so" "$STAGE/usr/lib/libm.so" "$STAGE/usr/lib/libpthread.so"; do
+            if [[ -f "$lds" && ! -L "$lds" ]] && head -c 32 "$lds" 2>/dev/null | grep -q "GNU ld script"; then
+              echo "==> Removing compile-time GNU ld linker script: $lds"
+              rm -f "$lds"
+            fi
+          done
 
           # 4. 装入原生 ARM64 X.Org Xvfb + xkbcomp + xkb-data + Mesa llvmpipe OpenGL 3.3+ 驱动 + 独立隔离共享库
           #    绝不覆盖 Winlator 自带的 glibc 核心库 (libc/libm/libdl/libpthread/ld-linux)
@@ -1227,6 +1254,12 @@ jobs:
           echo "--- Xvfb QEMU smoke log ---"
           cat work/xvfb_smoke.log || true
           echo "---------------------------"
+          echo "==> Running QEMU ARM64 Box64 + Wine --version smoke check..."
+          MUGEN_ROOTFS="$NEW_PREFIX"           TMPDIR="$NEW_PREFIX/tmp"           LD_PRELOAD="$NEW_PREFIX/usr/lib/libmugen_path_redirect.so"           LD_LIBRARY_PATH="$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib"           BOX64_LD_LIBRARY_PATH="$NEW_PREFIX/opt/wine/lib/wine/x86_64-unix:$NEW_PREFIX/usr/lib/x86_64-linux-gnu:$NEW_PREFIX/lib/x86_64-linux-gnu"           BOX64_DYNAREC="0"           BOX64_NOBANNER="1"           PATH="$NEW_PREFIX/opt/wine/bin:$NEW_PREFIX/usr/local/bin:$NEW_PREFIX/usr/bin:$NEW_PREFIX/bin:/usr/bin:/bin"           timeout 20s "$QEMU_BIN" "$NEW_PREFIX/$LD_REL"             --library-path "$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib"             "$NEW_PREFIX/usr/local/bin/box64" "$NEW_PREFIX/opt/wine/bin/wine" --version             > work/wine_smoke.log 2>&1 || true
+          echo "--- Box64 + Wine QEMU smoke log ---"
+          cat work/wine_smoke.log || true
+          echo "-----------------------------------"
+
           rm -rf "$STAGE/tmp/xvfb_smoke" "$STAGE/tmp/.X99-lock" "$STAGE/tmp/.tX99-lock" "$STAGE/var/lib/xkb/server-99.xkm"
           sudo rm -rf "$NEW_PREFIX"
 
