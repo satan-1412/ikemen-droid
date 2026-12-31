@@ -514,6 +514,25 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                             + new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new java.util.Date())
                             + "] Launch: " + mExePath + " (" + mRendererMode + ")\n==============================\n");
 
+                    StringBuilder binDiag = new StringBuilder();
+                    binDiag.append("[BIN_DIAG] box=").append(boxBin.getAbsolutePath())
+                            .append(" size=").append(boxBin.length())
+                            .append(" | wine=").append(wineBin.getAbsolutePath())
+                            .append(" size=").append(wineBin.length())
+                            .append(" head=");
+                    try {
+                        java.io.FileInputStream hfis = new java.io.FileInputStream(wineBin);
+                        byte[] hdr = new byte[16];
+                        int hread = hfis.read(hdr);
+                        hfis.close();
+                        for (int hi = 0; hi < hread; hi++) {
+                            binDiag.append(String.format(Locale.US, "%02x ", hdr[hi] & 0xFF));
+                        }
+                    } catch (Throwable ht) {
+                        binDiag.append("ERR:").append(ht.getMessage());
+                    }
+                    appendHistoryLog(binDiag.append("\n").toString());
+
                     ProcessBuilder pb = new ProcessBuilder(cmd);
                     pb.directory(new File(mGameRoot));
                     pb.redirectErrorStream(true);
@@ -1009,7 +1028,8 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         env.put("BOX64_DYNAREC_SAFEFLAGS", "1");
         env.put("BOX64_DYNAREC_CALLRET", "1");
         env.put("BOX64_DYNAREC_WAIT", "1");
-        env.put("BOX64_NOBANNER", "1");
+        env.put("BOX64_NOBANNER", "0");
+        env.put("BOX64_LOG", "1");
         env.put("BOX86_DYNAREC", "1");
         env.put("BOX86_DYNAREC_FASTNAN", "1");
         env.put("BOX86_DYNAREC_FASTROUND", "1");
