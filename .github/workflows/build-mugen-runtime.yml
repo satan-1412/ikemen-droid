@@ -99,6 +99,32 @@ jobs:
             dpkg-deb -x "$deb" work/xvfb-root
           done
 
+          echo "==> Downloading native ARM32 (armhf) glibc + X.Org Xvfb + Mesa llvmpipe (Debian Bookworm)..."
+          mkdir -p work/arm32-apt/lists/partial work/arm32-apt/cache/archives/partial work/arm32-root
+          cat << 'APTEOF32' > work/arm32-apt/sources.list
+          deb [arch=armhf trusted=yes] http://deb.debian.org/debian bookworm main
+          deb [arch=armhf trusted=yes] http://deb.debian.org/debian-security bookworm-security main
+          APTEOF32
+          : > work/arm32-apt/status
+          APT32_OPTS=(
+            -o APT::Architecture=armhf
+            -o Dir::Etc::sourcelist="$PWD/work/arm32-apt/sources.list"
+            -o Dir::Etc::sourceparts="-"
+            -o Dir::State::lists="$PWD/work/arm32-apt/lists"
+            -o Dir::State::status="$PWD/work/arm32-apt/status"
+            -o Dir::Cache::archives="$PWD/work/arm32-apt/cache/archives"
+          )
+          apt-get "${APT32_OPTS[@]}" update
+          apt-get "${APT32_OPTS[@]}" install -y --download-only --no-install-recommends \
+            libc6 libgcc-s1 libstdc++6 zlib1g \
+            xvfb x11-xkb-utils xkb-data dash \
+            libgl1-mesa-dri libglx-mesa0 libgl1 libglu1-mesa \
+            libx11-6 libxext6 libxrender1 libxrandr2 libxfixes3 libxcursor1 \
+            libxi6 libxcomposite1 libxdamage1 libxinerama1 libfreetype6 libfontconfig1
+          for deb in work/arm32-apt/cache/archives/*.deb; do
+            dpkg-deb -x "$deb" work/arm32-root
+          done
+
           unzip -q work/dl/winlator.apk -d work/winlator
           unzip -q work/dl/cnc-ddraw.zip -d work/ddraw
           tar -xJf work/dl/wine64.tar.xz -C work/wine64 --strip-components=1
@@ -962,15 +988,36 @@ jobs:
                   case SYS_execve:
                       a1 = (long)rewrite_path((const char *)a1, b1, sizeof(b1));
                       break;
+          #ifdef SYS_openat
                   case SYS_openat:
+          #endif
+          #ifdef SYS_mkdirat
                   case SYS_mkdirat:
+          #endif
+          #ifdef SYS_newfstatat
                   case SYS_newfstatat:
+          #endif
+          #ifdef SYS_fstatat64
+                  case SYS_fstatat64:
+          #endif
+          #ifdef SYS_faccessat
                   case SYS_faccessat:
+          #endif
+          #ifdef SYS_unlinkat
                   case SYS_unlinkat:
+          #endif
+          #ifdef SYS_readlinkat
                   case SYS_readlinkat:
+          #endif
+          #ifdef SYS_fchmodat
                   case SYS_fchmodat:
+          #endif
+          #ifdef SYS_fchownat
                   case SYS_fchownat:
+          #endif
+          #ifdef SYS_utimensat
                   case SYS_utimensat:
+          #endif
           #ifdef SYS_statx
                   case SYS_statx:
           #endif
@@ -1177,6 +1224,20 @@ jobs:
             echo "::error::ARM64 runtime incomplete! box64=$STAGE/usr/local/bin/box64 wine=$WINE64_CHECK ld=$LD_CHECK redirect=$REDIRECT_SO xvfb=$STAGE/usr/bin/Xvfb"
             exit 1
           fi
+          echo "==> Verifying Kron4ek Wine WoW64 32-bit & 64-bit core DLLs..."
+          for dll in \
+            "$STAGE/opt/wine/lib/wine/x86_64-windows/kernel32.dll" \
+            "$STAGE/opt/wine/lib/wine/x86_64-windows/wow64.dll" \
+            "$STAGE/opt/wine/lib/wine/x86_64-windows/wow64cpu.dll" \
+            "$STAGE/opt/wine/lib/wine/x86_64-windows/wow64win.dll" \
+            "$STAGE/opt/wine/lib/wine/i386-windows/kernel32.dll" \
+            "$STAGE/opt/wine/lib/wine/i386-windows/ntdll.dll"; do
+            if [[ ! -s "$dll" ]]; then
+              echo "::error::Missing or empty Wine WoW64 core DLL: $dll"
+              exit 1
+            fi
+          done
+          echo "All Wine WoW64 core DLLs verified OK (non-empty)." 
           echo "==> Verifying Xvfb direct DT_NEEDED libraries..."
           for need in $(aarch64-linux-gnu-readelf -d "$STAGE/usr/bin/Xvfb" | awk -F'[][]' '/NEEDED/{print $2}'); do
             if [[ ! -e "$STAGE/usr/lib/xvfb/$need" && ! -e "$STAGE/usr/lib/$need" && ! -e "$STAGE/lib/$need" ]]; then
@@ -1285,10 +1346,76 @@ jobs:
         run: |
           set -euo pipefail
           STAGE32="work/stage-arm32"
+          NEW_PREFIX="/data/data/org.ikemen_engine.ikemen_go/files/mugen_runtime"
           rm -rf "$STAGE32"
-          mkdir -p "$STAGE32/bin" "$STAGE32/lib" "$STAGE32/wine" "$STAGE32/ddraw" "$STAGE32/home/xuser/.wine" "$STAGE32/tmp"
+          mkdir -p "$STAGE32/usr/bin" "$STAGE32/usr/lib" "$STAGE32/usr/lib/xvfb" "$STAGE32/usr/lib/dri" \
+                   "$STAGE32/usr/share/X11" "$STAGE32/usr/share/glvnd" \
+                   "$STAGE32/bin" "$STAGE32/lib" "$STAGE32/wine" "$STAGE32/ddraw" \
+                   "$STAGE32/home/xuser/.wine" "$STAGE32/tmp/shm" "$STAGE32/tmp/xvfb_fb" \
+                   "$STAGE32/var/lib/xkb" "$STAGE32/var/tmp"
 
-          # 1. 交叉编译极致性能版 Box86 (MIT, 开启 ARM32 NEON DynaRec + -O3)
+          # 1. 装入 ARM32 (armhf) glibc 核心运行库与 X11/Mesa/Xvfb 共享库
+          echo "==> Installing ARM32 (armhf) glibc, Xvfb, xkbcomp & Mesa llvmpipe..."
+          cp -a work/arm32-root/usr/bin/Xvfb "$STAGE32/usr/bin/Xvfb"
+          cp -a work/arm32-root/usr/bin/xkbcomp "$STAGE32/usr/bin/xkbcomp"
+          rm -rf "$STAGE32/usr/share/X11/xkb"
+          cp -a work/arm32-root/usr/share/X11/xkb "$STAGE32/usr/share/X11/xkb"
+
+          for libdir in work/arm32-root/lib/arm-linux-gnueabihf work/arm32-root/usr/lib/arm-linux-gnueabihf; do
+            if [[ -d "$libdir" ]]; then
+              while IFS= read -r -d '' item; do
+                base=$(basename "$item")
+                case "$base" in
+                  ld-linux-armhf.so*|libc.so*|libm.so*|libdl.so*|libpthread.so*|librt.so*|libresolv.so*|libnss_*|libanl.so*|libutil.so*|libgcc_s.so*|libstdc++.so*|libz.so*)
+                    cp -a "$item" "$STAGE32/lib/"
+                    cp -a "$item" "$STAGE32/usr/lib/"
+                    ;;
+                  *)
+                    cp -a "$item" "$STAGE32/usr/lib/xvfb/"
+                    ;;
+                esac
+              done < <(find "$libdir" -maxdepth 1 \( -type f -o -type l \) -name "*.so*" -print0)
+            fi
+          done
+          if [[ ! -e "$STAGE32/lib/ld-linux-armhf.so.3" ]]; then
+            LD32_SRC=$(find work/arm32-root -name "ld-linux-armhf.so.3" | head -n 1 || true)
+            if [[ -n "$LD32_SRC" ]]; then
+              cp -aL "$LD32_SRC" "$STAGE32/lib/ld-linux-armhf.so.3"
+            fi
+          fi
+          for lds in "$STAGE32/usr/lib/libc.so" "$STAGE32/lib/libc.so" "$STAGE32/usr/lib/libm.so" "$STAGE32/lib/libm.so"; do
+            if [[ -f "$lds" && ! -L "$lds" ]] && head -c 32 "$lds" 2>/dev/null | grep -q "GNU ld script"; then
+              rm -f "$lds"
+            fi
+          done
+
+          DASH32=""
+          for cand in work/arm32-root/bin/dash work/arm32-root/usr/bin/dash; do
+            if [[ -f "$cand" ]] && file -b "$cand" | grep -q "ELF 32-bit LSB"; then
+              DASH32="$cand"
+              break
+            fi
+          done
+          if [[ -n "$DASH32" ]]; then
+            cp -a "$DASH32" "$STAGE32/bin/sh"
+            chmod 0755 "$STAGE32/bin/sh"
+          fi
+
+          if [[ -d work/arm32-root/usr/lib/arm-linux-gnueabihf/dri ]]; then
+            cp -a work/arm32-root/usr/lib/arm-linux-gnueabihf/dri/. "$STAGE32/usr/lib/dri/"
+          fi
+          if [[ -d work/arm32-root/usr/share/glvnd ]]; then
+            cp -a work/arm32-root/usr/share/glvnd/. "$STAGE32/usr/share/glvnd/"
+          fi
+
+          # 2. 交叉编译 ARM32 路径重定向库 (libmugen_path_redirect.so)
+          echo "==> Compiling ARM32 libmugen_path_redirect.so..."
+          arm-linux-gnueabihf-gcc -shared -fPIC -O2 -Wall \
+            work/libmugen_path_redirect.c -o "$STAGE32/usr/lib/libmugen_path_redirect.so" -ldl
+          arm-linux-gnueabihf-strip --strip-unneeded "$STAGE32/usr/lib/libmugen_path_redirect.so"
+          chmod 0755 "$STAGE32/usr/lib/libmugen_path_redirect.so"
+
+          # 3. 交叉编译极致性能版 Box86 (MIT, 开启 ARM32 NEON DynaRec + -O3)
           git clone --depth=1 https://github.com/ptitSeb/box86.git work/box86-src
           mkdir -p work/box86-src/build-arm32
           pushd work/box86-src/build-arm32 >/dev/null
@@ -1301,7 +1428,7 @@ jobs:
           cp -a box86 "../../../$STAGE32/bin/box86"
           popd >/dev/null
 
-          # 2. 放入 32 位 Wine (Kron4ek x86, LGPL-2.1) 并执行同款 MUGEN 深度安全瘦身
+          # 4. 放入 32 位 Wine (Kron4ek x86, LGPL-2.1) 并执行同款 MUGEN 深度安全瘦身
           cp -a work/wine32/. "$STAGE32/wine/"
           rm -rf "$STAGE32/wine/share/man" "$STAGE32/wine/include" "$STAGE32/wine/share/applications" 2>/dev/null || true
           find "$STAGE32/wine" -type f \( \
@@ -1311,25 +1438,105 @@ jobs:
             -o -iname "mshtml.*" -o -iname "ieframe.*" -o -iname "jscript.*" -o -iname "vbscript.*" \
             -o -iname "msxml*.*" -o -iname "wmp*.*" -o -iname "wmplayer.*" -o -iname "quartz.*" \
             -o -iname "mfplat.*" -o -iname "mfreadwrite.*" -o -iname "mf.dll" -o -iname "evr.dll" \
+            -o -iname "winegstreamer.*" -o -iname "winevulkan.*" \
             -o -iname "msi.dll" -o -iname "msiexec.exe" -o -iname "wordpad.exe" -o -iname "iexplore.exe" \
             -o -iname "winedbg.exe" -o -iname "winemine.exe" -o -iname "clock.exe" -o -iname "oleview.exe" \
             -o -iname "sane.ds" -o -iname "gphoto2.ds" -o -iname "twain_32.dll" \
           \) -delete 2>/dev/null || true
 
-          # 3. 放入 cnc-ddraw
+          # 5. 放入 cnc-ddraw 与修正 ARM32 ELF PT_INTERP / RPATH
           cp -a work/ddraw/ddraw.dll "$STAGE32/ddraw/ddraw.dll" 2>/dev/null || true
-          chmod 0755 "$STAGE32/bin/box86" "$STAGE32/wine/bin/wine" 2>/dev/null || true
+          LD32_REL="lib/ld-linux-armhf.so.3"
+          patchelf --set-interpreter "$NEW_PREFIX/$LD32_REL" "$STAGE32/bin/box86"
+          patchelf --set-rpath "$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb" "$STAGE32/bin/box86"
+          patchelf --set-interpreter "$NEW_PREFIX/$LD32_REL" "$STAGE32/usr/bin/Xvfb"
+          patchelf --set-rpath "$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" "$STAGE32/usr/bin/Xvfb"
+          patchelf --set-interpreter "$NEW_PREFIX/$LD32_REL" "$STAGE32/usr/bin/xkbcomp"
+          patchelf --set-rpath "$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" "$STAGE32/usr/bin/xkbcomp"
+          if [[ -f "$STAGE32/bin/sh" ]]; then
+            patchelf --set-interpreter "$NEW_PREFIX/$LD32_REL" "$STAGE32/bin/sh"
+            patchelf --set-rpath "$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" "$STAGE32/bin/sh"
+          fi
+
+          chmod 0755 "$STAGE32/bin/box86" "$STAGE32/usr/bin/Xvfb" "$STAGE32/usr/bin/xkbcomp" \
+                     "$STAGE32/bin/sh" "$STAGE32/$LD32_REL" "$STAGE32/wine/bin/wine" 2>/dev/null || true
           if [[ -d "$STAGE32/wine/bin" ]]; then
             chmod 0755 "$STAGE32/wine/bin/"* 2>/dev/null || true
           fi
 
-          # 4. 严格完整性自检
-          if [[ ! -f "$STAGE32/bin/box86" || ! -f "$STAGE32/wine/bin/wine" ]]; then
-            echo "::error::ARM32 runtime incomplete!"
-            exit 1
-          fi
-          du -sh "$STAGE32"
+          # 6. 严格完整性自检（含 32 位 Wine 核心 DLL）
+          for req in \
+            "$STAGE32/bin/box86" \
+            "$STAGE32/lib/ld-linux-armhf.so.3" \
+            "$STAGE32/usr/bin/Xvfb" \
+            "$STAGE32/usr/lib/libmugen_path_redirect.so" \
+            "$STAGE32/wine/bin/wine" \
+            "$STAGE32/wine/lib/wine/i386-windows/kernel32.dll"; do
+            if [[ ! -s "$req" ]]; then
+              echo "::error::ARM32 runtime incomplete! Missing or empty: $req"
+              exit 1
+            fi
+          done
 
+          # 7. QEMU ARM32 实机冒烟测试（验证 ARM32 Xvfb :98 + Box86 + Wine32）
+          echo "==> Running QEMU ARM32 Xvfb & Box86 smoke test..."
+          sudo mkdir -p "$(dirname "$NEW_PREFIX")"
+          sudo ln -sfn "$PWD/$STAGE32" "$NEW_PREFIX"
+          mkdir -p "$STAGE32/tmp/xvfb_smoke32" "$STAGE32/var/lib/xkb" "$STAGE32/var/tmp"
+          QEMU32_BIN=$(command -v qemu-arm-static || command -v qemu-arm || true)
+          if [[ -n "$QEMU32_BIN" ]]; then
+            MUGEN_ROOTFS="$NEW_PREFIX" \
+            TMPDIR="$NEW_PREFIX/tmp" \
+            LD_PRELOAD="$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
+            LD_LIBRARY_PATH="$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" \
+            LIBGL_DRIVERS_PATH="$NEW_PREFIX/usr/lib/dri" \
+            LIBGL_ALWAYS_SOFTWARE="1" \
+            PATH="$NEW_PREFIX/usr/bin:$NEW_PREFIX/bin:/usr/bin:/bin" \
+            "$QEMU32_BIN" "$NEW_PREFIX/$LD32_REL" \
+              --library-path "$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" \
+              "$NEW_PREFIX/usr/bin/Xvfb" :98 -screen 0 640x480x24 \
+              -fbdir "$NEW_PREFIX/tmp/xvfb_smoke32" \
+              -xkbdir "$NEW_PREFIX/usr/share/X11/xkb" \
+              -listen tcp -nolisten unix -ac -noreset -nocursor +extension GLX -extension MIT-SHM \
+              > work/xvfb32_smoke.log 2>&1 &
+            XVFB32_PID=$!
+            SMOKE32_OK=0
+            for i in $(seq 1 40); do
+              if ! kill -0 "$XVFB32_PID" 2>/dev/null; then break; fi
+              if python3 -c "import socket; s=socket.create_connection(('127.0.0.1', 6098), 0.2); s.close()" 2>/dev/null \
+                 && [[ -s "$STAGE32/tmp/xvfb_smoke32/Xvfb_screen0" ]]; then
+                SMOKE32_OK=1
+                break
+              fi
+              sleep 0.2
+            done
+            kill "$XVFB32_PID" 2>/dev/null || true
+            wait "$XVFB32_PID" 2>/dev/null || true
+            cat work/xvfb32_smoke.log || true
+            if [[ "$SMOKE32_OK" != "1" ]]; then
+              echo "::error::QEMU ARM32 Xvfb smoke test FAILED!"
+              sudo rm -rf "$NEW_PREFIX"
+              exit 1
+            fi
+            echo "==> QEMU ARM32 Xvfb smoke test PASSED!"
+            MUGEN_ROOTFS="$NEW_PREFIX" \
+            TMPDIR="$NEW_PREFIX/tmp" \
+            LD_PRELOAD="$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
+            LD_LIBRARY_PATH="$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" \
+            BOX86_LD_LIBRARY_PATH="$NEW_PREFIX/wine/lib/wine/i386-unix:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" \
+            BOX86_DYNAREC="0" \
+            BOX86_NOBANNER="1" \
+            timeout 20s "$QEMU32_BIN" "$NEW_PREFIX/$LD32_REL" \
+              --library-path "$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" \
+              "$NEW_PREFIX/bin/box86" "$NEW_PREFIX/wine/bin/wine" --version \
+              > work/wine32_smoke.log 2>&1 || true
+            echo "--- Box86 + Wine32 QEMU smoke log ---"
+            cat work/wine32_smoke.log || true
+          fi
+          rm -rf "$STAGE32/tmp/xvfb_smoke32" "$STAGE32/tmp/.X98-lock" "$STAGE32/tmp/.tX98-lock" "$STAGE32/var/lib/xkb/server-98.xkm"
+          sudo rm -rf "$NEW_PREFIX"
+
+          du -sh "$STAGE32"
           mkdir -p dist
           echo "==> Compressing mugen-runtime-arm32.tar.xz (--hard-dereference + xz -9e)..."
           tar --hard-dereference -C "$STAGE32" -cf - . | xz -9e -T0 > dist/mugen-runtime-arm32.tar.xz
