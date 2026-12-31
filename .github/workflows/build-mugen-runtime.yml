@@ -1270,9 +1270,16 @@ jobs:
           echo "==> QEMU ARM64 Xvfb smoke test PASSED (TCP 6099 + XKB + Xvfb_screen0 OK)!"
 
           mkdir -p dist
-          echo "==> Compressing mugen-runtime-arm64.tar.xz (xz -9e)..."
-          tar -C "$STAGE" -cf - . | xz -9e -T0 > dist/mugen-runtime-arm64.tar.xz
+          echo "==> Compressing mugen-runtime-arm64.tar.xz (--hard-dereference + xz -9e)..."
+          tar --hard-dereference -C "$STAGE" -cf - . | xz -9e -T0 > dist/mugen-runtime-arm64.tar.xz
           ls -lh dist/mugen-runtime-arm64.tar.xz
+          echo "==> Auditing archive for zero tar hard links (LNKTYPE)..."
+          HARDLINK_CNT=$(tar -tJvf dist/mugen-runtime-arm64.tar.xz | grep -c '^h' || true)
+          if [[ "$HARDLINK_CNT" != "0" ]]; then
+            echo "::error::Archive still contains $HARDLINK_CNT tar hard links!"
+            exit 1
+          fi
+          tar -tJvf dist/mugen-runtime-arm64.tar.xz | grep -E 'opt/wine/bin/wine(64)?$' || true
 
       - name: Build & Assemble Ultra-Slim High-Performance ARM32 Runtime (mugen-runtime-arm32.tar.xz)
         run: |
@@ -1324,9 +1331,14 @@ jobs:
           du -sh "$STAGE32"
 
           mkdir -p dist
-          echo "==> Compressing mugen-runtime-arm32.tar.xz (xz -9e)..."
-          tar -C "$STAGE32" -cf - . | xz -9e -T0 > dist/mugen-runtime-arm32.tar.xz
+          echo "==> Compressing mugen-runtime-arm32.tar.xz (--hard-dereference + xz -9e)..."
+          tar --hard-dereference -C "$STAGE32" -cf - . | xz -9e -T0 > dist/mugen-runtime-arm32.tar.xz
           ls -lh dist/mugen-runtime-arm32.tar.xz
+          HARDLINK_CNT32=$(tar -tJvf dist/mugen-runtime-arm32.tar.xz | grep -c '^h' || true)
+          if [[ "$HARDLINK_CNT32" != "0" ]]; then
+            echo "::error::ARM32 archive still contains $HARDLINK_CNT32 tar hard links!"
+            exit 1
+          fi
 
       - name: Generate Checksums
         run: |
