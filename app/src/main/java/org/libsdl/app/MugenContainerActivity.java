@@ -600,9 +600,9 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                     ldLinux.setReadable(true, false);
                     cmd.add(ldLinux.getAbsolutePath());
                     cmd.add("--library-path");
-                    cmd.add(rtDir.getAbsolutePath() + "/usr/lib:" + rtDir.getAbsolutePath() + "/lib");
+                    cmd.add(rtDir.getAbsolutePath() + "/usr/lib:" + rtDir.getAbsolutePath() + "/lib:" + rtDir.getAbsolutePath() + "/usr/lib/xvfb");
                 }
-                // 在全局锁下同步清理上次残留的 wineserver / explorer，彻底避免重启撞车或第 2 次打开直接 ExitCode: 0
+                // 在全局锁下同步清理上次残留的 wineserver，彻底避免重启撞车或第 2 次打开直接 ExitCode: 0
                 synchronized (sProcessLifecycleLock) {
                     if (mShuttingDown || mMySessionGen != sGlobalSessionGen) return;
                     killLingeringWineServer(rtDir, winePrefix);
@@ -611,8 +611,6 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
 
                 cmd.add(boxBin.getAbsolutePath());
                 cmd.add(wineBin.getAbsolutePath());
-                cmd.add("explorer");
-                cmd.add("/desktop=Mugen," + mXServerWidth + "x" + mXServerHeight);
                 cmd.add(wineLaunchTarget);
 
                 try {
@@ -1504,9 +1502,9 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             File boxBin = is64
                     ? findFirstExistingFile(new File(rtDir, "usr/local/bin/box64"), new File(rtDir, "bin/box64"))
                     : findFirstExistingFile(new File(rtDir, "bin/box86"));
-            File wsBin = findFirstExistingFile(
-                    new File(rtDir, "opt/wine/bin/wineserver"),
-                    new File(rtDir, "wine/bin/wineserver"));
+            File wsBin = is64
+                    ? findFirstExistingFile(new File(rtDir, "opt/wine/bin/wineserver"), new File(rtDir, "wine/bin/wineserver"))
+                    : findFirstExistingFile(new File(rtDir, "wine/bin/wineserver"));
             if (boxBin == null || wsBin == null) return;
             wsBin.setExecutable(true, false);
             wsBin.setReadable(true, false);
@@ -1522,7 +1520,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             if (ldLinux != null) {
                 kcmd.add(ldLinux.getAbsolutePath());
                 kcmd.add("--library-path");
-                kcmd.add(rtDir.getAbsolutePath() + "/usr/lib:" + rtDir.getAbsolutePath() + "/lib");
+                kcmd.add(rtDir.getAbsolutePath() + "/usr/lib:" + rtDir.getAbsolutePath() + "/lib:" + rtDir.getAbsolutePath() + "/usr/lib/xvfb");
             }
             kcmd.add(boxBin.getAbsolutePath());
             kcmd.add(wsBin.getAbsolutePath());

@@ -440,6 +440,8 @@ public class MugenXServer {
             cmd.add("GLX");
             cmd.add("-extension");
             cmd.add("MIT-SHM");
+            cmd.add("-extension");
+            cmd.add("Composite");
 
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.redirectErrorStream(true);
@@ -598,6 +600,7 @@ public class MugenXServer {
                         if ((r | g | b) != 0) {
                             sawNonBlack = true;
                             logDiag("Xvfb first non-black frame detected!");
+                            probeAndFixXvfbWindows();
                             break;
                         }
                     }
