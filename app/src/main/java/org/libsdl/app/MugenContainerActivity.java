@@ -489,6 +489,40 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                         d.setReadable(true, false);
                     }
                 }
+                // 若 64 位环境下 opt/wine/bin/wine 是 #!/bin/sh 脚本而非 ELF，自动用同目录真实 ELF wine64 覆盖修复
+                if (is64) {
+                    File optWine = new File(rtDir, "opt/wine/bin/wine");
+                    File optWine64 = new File(rtDir, "opt/wine/bin/wine64");
+                    if (optWine64.isFile() && optWine64.length() > 4096) {
+                        boolean needRepair = !optWine.isFile() || optWine.length() != optWine64.length();
+                        if (!needRepair) {
+                            try (FileInputStream fis = new FileInputStream(optWine)) {
+                                byte[] m = new byte[4];
+                                if (fis.read(m) < 4 || m[0] != 0x7f || m[1] != 'E' || m[2] != 'L' || m[3] != 'F') {
+                                    needRepair = true;
+                                }
+                            } catch (Throwable ignored) {
+                                needRepair = true;
+                            }
+                        }
+                        if (needRepair) {
+                            try {
+                                optWine.delete();
+                                try (FileInputStream in = new FileInputStream(optWine64);
+                                     FileOutputStream out = new FileOutputStream(optWine)) {
+                                    byte[] buf = new byte[16384];
+                                    int n;
+                                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                                }
+                                optWine.setExecutable(true, false);
+                                optWine.setReadable(true, false);
+                                wineBin = optWine;
+                            } catch (Throwable t) {
+                                Log.w(TAG, "Auto-repair opt/wine/bin/wine failed: " + t.getMessage());
+                            }
+                        }
+                    }
+                }
                 boxBin.setExecutable(true, false);
                 boxBin.setReadable(true, false);
                 wineBin.setExecutable(true, false);
@@ -1038,7 +1072,15 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         } else {
             env.remove("SDL_VIDEODRIVER");
         }
-        env.put("WINEDEBUG", "-all,err+module,err+x11drv,warn+x11drv,fixme+x11drv,trace+x11drv,err+ddraw,err+d3d,err+wgl,err+gdi");
+        File wineLoaderElf = new File(rtDir, "opt/wine/bin/wine64");
+        if (wineLoaderElf.isFile() && wineLoaderElf.length() > 4096) {
+            env.put("WINELOADER", wineLoaderElf.getAbsolutePath());
+        }
+        File wineServerElf = new File(rtDir, "opt/wine/bin/wineserver");
+        if (wineServerElf.isFile() && wineServerElf.length() > 4096) {
+            env.put("WINESERVER", wineServerElf.getAbsolutePath());
+        }
+        env.put("WINEDEBUG", "-all,err+module,err+process,err+exec,err+wow,err+ntdll,err+loaddll,err+x11drv,warn+x11drv,fixme+x11drv,trace+x11drv,err+ddraw,err+d3d,err+wgl,err+gdi");
         env.put("WINEDLLOVERRIDES", isDirectxDdrawMode()
                 ? "mscoree,mshtml=;winepulse.drv=d;ddraw=n,b"
                 : "mscoree,mshtml=;winepulse.drv=d");
