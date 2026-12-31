@@ -314,6 +314,19 @@ public class MugenXServer {
     }
 
     private boolean startNativeXvfb() {
+        final AtomicBoolean ok = new AtomicBoolean(false);
+        Thread starter = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                ok.set(startNativeXvfbInternal());
+            }
+        }, "MugenXvfbStarter");
+        starter.start();
+        try { starter.join(14000L); } catch (InterruptedException ignored) {}
+        return ok.get();
+    }
+
+    private boolean startNativeXvfbInternal() {
         try {
             InetAddress loopback = InetAddress.getByName("127.0.0.1");
             int freeDisp = -1;
@@ -356,6 +369,18 @@ public class MugenXServer {
             if (shBin.isFile()) {
                 shBin.setExecutable(true, false);
                 shBin.setReadable(true, false);
+            }
+            File xvfbLibDir = new File(mRuntimeDir, "usr/lib/xvfb");
+            if (xvfbLibDir.isDirectory()) {
+                xvfbLibDir.setReadable(true, false);
+                xvfbLibDir.setExecutable(true, false);
+                File[] soFiles = xvfbLibDir.listFiles();
+                if (soFiles != null) {
+                    for (File sf : soFiles) {
+                        sf.setReadable(true, false);
+                        sf.setExecutable(true, false);
+                    }
+                }
             }
 
             File tmpDir = new File(mRuntimeDir, "tmp");
@@ -410,7 +435,7 @@ public class MugenXServer {
             Map<String, String> env = pb.environment();
             env.put("MUGEN_ROOTFS", shortRt);
             env.put("TMPDIR", tmpDir.getAbsolutePath());
-            env.remove("LD_LIBRARY_PATH");
+            env.put("LD_LIBRARY_PATH", libPath);
             env.put("PATH", rt + "/usr/bin:" + rt + "/bin");
             File redirectSo = new File(mRuntimeDir, "usr/lib/libmugen_path_redirect.so");
             if (redirectSo.isFile()) {
@@ -485,6 +510,10 @@ public class MugenXServer {
             return true;
         } catch (Throwable t) {
             logDiag("startNativeXvfb exception: " + t.getClass().getSimpleName() + ": " + t.getMessage());
+            if (mXvfbProcess != null) {
+                try { mXvfbProcess.destroy(); } catch (Throwable ignored) {}
+                mXvfbProcess = null;
+            }
             return false;
         }
     }
