@@ -37,9 +37,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            curl unzip xz-utils zstd tar cmake ninja-build patchelf file dpkg qemu-user-static \
+            curl unzip xz-utils zstd tar cmake ninja-build patchelf file dpkg \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
             gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf libc6-dev-armhf-cross
+          sudo apt-get install -y --no-install-recommends qemu-user-binfmt || \
+            sudo apt-get install -y --no-install-recommends qemu-user-static
 
       - name: Download Verified Upstream Components (64-bit & 32-bit + Native ARM64 Xvfb)
         run: |
@@ -1168,7 +1170,8 @@ jobs:
           LD_PRELOAD="$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
           LD_LIBRARY_PATH="$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" \
           PATH="$NEW_PREFIX/usr/bin:$NEW_PREFIX/bin:/usr/bin:/bin" \
-          qemu-aarch64-static "$NEW_PREFIX/$LD_REL" \
+          QEMU_BIN=$(command -v qemu-aarch64-static || command -v qemu-aarch64)
+          "$QEMU_BIN" "$NEW_PREFIX/$LD_REL" \
             --library-path "$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" \
             "$NEW_PREFIX/usr/bin/Xvfb" :99 -screen 0 640x480x24 \
             -fbdir "$NEW_PREFIX/tmp/xvfb_smoke" \
