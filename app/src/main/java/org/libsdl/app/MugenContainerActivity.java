@@ -86,6 +86,9 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
     private int mXServerWidth = 1280;
     private int mXServerHeight = 720;
     private static volatile MugenContainerActivity sActiveInstance = null;
+    private static final Object sProcessLifecycleLock = new Object();
+    private static volatile int sGlobalSessionGen = 0;
+    private volatile int mMySessionGen = 0;
     private volatile long mLaunchTimestampMs = 0L;
     private volatile File mLiveLogFile = null;
     private volatile boolean mUserRequestedClose = false;
@@ -211,6 +214,17 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         mXServerWidth = xW;
         mXServerHeight = xH;
 
+        MugenContainerActivity prevInst = sActiveInstance;
+        if (prevInst != null && prevInst != this) {
+            prevInst.mShuttingDown = true;
+            try {
+                if (prevInst.mContainerProcess != null) prevInst.mContainerProcess.destroy();
+            } catch (Throwable ignored) {}
+            try {
+                if (prevInst.mXServer != null) prevInst.mXServer.stop();
+            } catch (Throwable ignored) {}
+        }
+        mMySessionGen = ++sGlobalSessionGen;
         sActiveInstance = this;
         setupFloatingLogButton();
 
@@ -588,11 +602,17 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                     cmd.add("--library-path");
                     cmd.add(rtDir.getAbsolutePath() + "/usr/lib:" + rtDir.getAbsolutePath() + "/lib");
                 }
-                // 启动前先清理上次残留的 wineserver / explorer，彻底避免第 2 次打开直接 ExitCode: 0
-                killLingeringWineServer(rtDir, winePrefix);
+                // 在全局锁下同步清理上次残留的 wineserver / explorer，彻底避免重启撞车或第 2 次打开直接 ExitCode: 0
+                synchronized (sProcessLifecycleLock) {
+                    if (mShuttingDown || mMySessionGen != sGlobalSessionGen) return;
+                    killLingeringWineServer(rtDir, winePrefix);
+                }
+                if (mShuttingDown || mMySessionGen != sGlobalSessionGen) return;
 
                 cmd.add(boxBin.getAbsolutePath());
                 cmd.add(wineBin.getAbsolutePath());
+                cmd.add("explorer");
+                cmd.add("/desktop=Mugen," + mXServerWidth + "x" + mXServerHeight);
                 cmd.add(wineLaunchTarget);
 
                 try {
@@ -1438,22 +1458,22 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
 
     @Override
     protected void onDestroy() {
-        if (sActiveInstance == this) sActiveInstance = null;
+        final boolean isCurrentActive = (sActiveInstance == this);
+        final int myGen = mMySessionGen;
+        if (isCurrentActive) {
+            sActiveInstance = null;
+            MugenCoreEngine.KeyBridge.unregisterActiveSession();
+        }
         mShuttingDown = true;
         mUiHandler.removeCallbacksAndMessages(null);
-        MugenCoreEngine.KeyBridge.unregisterActiveSession();
-        if (mContainerProcess != null) {
-            try { mContainerProcess.destroy(); } catch (Throwable ignored) {}
-            mContainerProcess = null;
-        }
-        final File rtDirForKill = MugenCoreEngine.RuntimeManager.getRuntimeDir(this);
-        final File prefixForKill = MugenCoreEngine.RuntimeManager.getWinePrefixDir(this);
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                killLingeringWineServer(rtDirForKill, prefixForKill);
+        Process procToKill = mContainerProcess;
+        mContainerProcess = null;
+        if (procToKill != null) {
+            try { procToKill.destroy(); } catch (Throwable ignored) {}
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try { procToKill.destroyForcibly(); } catch (Throwable ignored) {}
             }
-        }, "MugenWineCleanup").start();
+        }
         if (mXServer != null) {
             mXServer.stop();
             mXServer = null;
@@ -1462,6 +1482,18 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             mXRenderer.shutdown();
             mXRenderer = null;
         }
+        final File rtDirForKill = MugenCoreEngine.RuntimeManager.getRuntimeDir(this);
+        final File prefixForKill = MugenCoreEngine.RuntimeManager.getWinePrefixDir(this);
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                synchronized (sProcessLifecycleLock) {
+                    // 若已有新会话启动，交由新会话启动前同步清理，绝不误杀新 wineserver
+                    if (myGen != sGlobalSessionGen) return;
+                    killLingeringWineServer(rtDirForKill, prefixForKill);
+                }
+            }
+        }, "MugenWineCleanup").start();
         mKeyPipeOut = null;
         super.onDestroy();
     }
@@ -1500,7 +1532,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             kpb.redirectErrorStream(true);
             configureContainerEnv(kpb.environment(), rtDir, winePrefix);
             Process kp = kpb.start();
-            for (int i = 0; i < 15; i++) {
+            for (int i = 0; i < 40; i++) {
                 try {
                     kp.exitValue();
                     break;
@@ -1509,6 +1541,10 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                 }
             }
             try { kp.destroy(); } catch (Throwable ignored) {}
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try { kp.destroyForcibly(); } catch (Throwable ignored) {}
+            }
+            try { Thread.sleep(250L); } catch (InterruptedException ignored) {}
         } catch (Throwable ignored) {}
     }
 

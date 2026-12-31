@@ -248,9 +248,10 @@ public class MugenXServer {
     private synchronized void logDiag(String msg) {
         Log.i(TAG, msg);
         if (msg != null && (msg.contains("Xvfb") || msg.contains("startNativeXvfb"))) {
-            if (mXvfbDiagLog.size() < 25) {
-                mXvfbDiagLog.add(msg);
+            if (mXvfbDiagLog.size() >= 120) {
+                mXvfbDiagLog.remove(0);
             }
+            mXvfbDiagLog.add(msg);
         }
         if (mDiagLog.size() > 60) mDiagLog.remove(0);
         mDiagLog.add(msg);
@@ -601,7 +602,7 @@ public class MugenXServer {
                         }
                     }
                     long nowMs = System.currentTimeMillis();
-                    if (!sawNonBlack && probeCount < 6 && nowMs - lastProbeMs >= 2500L) {
+                    if (!sawNonBlack && probeCount < 60 && nowMs - lastProbeMs >= 2000L) {
                         lastProbeMs = nowMs;
                         probeCount++;
                         probeAndFixXvfbWindows();
@@ -687,11 +688,15 @@ public class MugenXServer {
             out.flush();
             byte[] qtRep = readX11Reply(in);
             if (qtRep == null) return;
-            int nChildren = Math.min(12, readLE16(qtRep, 16));
+            int totalChildren = readLE16(qtRep, 16);
+            int nChildren = Math.min(64, totalChildren);
             if (nChildren == 0) {
                 logDiag("Xvfb Probe: root=0x" + Integer.toHexString(rootWid) + " children=0");
                 return;
             }
+            int bestCid = 0;
+            int bestArea = 0;
+            int hiddenTinyCount = 0;
             for (int i = 0; i < nChildren && 32 + i * 4 + 4 <= qtRep.length; i++) {
                 int cid = readLE32(qtRep, 32 + i * 4);
                 byte[] gg = new byte[]{ 14, 0, 2, 0, 0, 0, 0, 0 };
@@ -711,24 +716,39 @@ public class MugenXServer {
                 out.flush();
                 byte[] gaRep = readX11Reply(in);
                 int mapState = (gaRep != null) ? (gaRep[26] & 0xFF) : -1;
-                logDiag("Xvfb Win 0x" + Integer.toHexString(cid) + " " + ww + "x" + wh
-                        + " @" + wx + "," + wy + " map=" + mapState);
-
-                if (ww >= 320 && wh >= 200 && (mapState != 2 || wx != 0 || wy != 0)) {
-                    byte[] cfg = new byte[20];
-                    cfg[0] = 12; cfg[2] = 5;
-                    writeLE32(cfg, 4, cid);
-                    cfg[8] = 0x03; // X=0, Y=0
-                    out.write(cfg);
-                    byte[] mp = new byte[]{ 8, 0, 2, 0, 0, 0, 0, 0 };
-                    writeLE32(mp, 4, cid);
-                    out.write(mp);
-                    byte[] foc = new byte[]{ 42, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-                    writeLE32(foc, 4, cid);
-                    out.write(foc);
-                    out.flush();
-                    logDiag("Xvfb AutoMap+Focus 0x" + Integer.toHexString(cid));
+                if (ww >= 16 || wh >= 16 || mapState != 0) {
+                    logDiag("Xvfb Win 0x" + Integer.toHexString(cid) + " " + ww + "x" + wh
+                            + " @" + wx + "," + wy + " map=" + mapState);
+                } else {
+                    hiddenTinyCount++;
                 }
+
+                if (ww >= 320 && wh >= 200) {
+                    int area = ww * wh;
+                    if (area >= bestArea) {
+                        bestArea = area;
+                        bestCid = cid;
+                    }
+                }
+            }
+            if (hiddenTinyCount > 0) {
+                logDiag("Xvfb Probe: total=" + totalChildren + " tinyHidden=" + hiddenTinyCount);
+            }
+            if (bestCid != 0) {
+                // ConfigureWindow: X=0, Y=0, StackMode=Above(0) -> mask=0x0043 (24 bytes = 6 words)
+                byte[] cfg = new byte[24];
+                cfg[0] = 12; cfg[2] = 6;
+                writeLE32(cfg, 4, bestCid);
+                cfg[8] = 0x43;
+                out.write(cfg);
+                byte[] mp = new byte[]{ 8, 0, 2, 0, 0, 0, 0, 0 };
+                writeLE32(mp, 4, bestCid);
+                out.write(mp);
+                byte[] foc = new byte[]{ 42, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+                writeLE32(foc, 4, bestCid);
+                out.write(foc);
+                out.flush();
+                logDiag("Xvfb AutoMap+Raise+Focus 0x" + Integer.toHexString(bestCid));
             }
         } catch (Throwable ignored) {
         } finally {
@@ -835,10 +855,46 @@ public class MugenXServer {
             if (mXvfbFbRaf != null) mXvfbFbRaf.close();
         } catch (Throwable ignored) {}
         mXvfbFbRaf = null;
-        try {
-            if (mXvfbProcess != null) mXvfbProcess.destroy();
-        } catch (Throwable ignored) {}
+        Process xvfbProc = mXvfbProcess;
         mXvfbProcess = null;
+        if (xvfbProc != null) {
+            try { xvfbProc.destroy(); } catch (Throwable ignored) {}
+            boolean exited = false;
+            for (int i = 0; i < 10; i++) {
+                try {
+                    xvfbProc.exitValue();
+                    exited = true;
+                    break;
+                } catch (IllegalThreadStateException stillRunning) {
+                    try { Thread.sleep(50L); } catch (InterruptedException ignored) { break; }
+                }
+            }
+            if (!exited && android.os.Build.VERSION.SDK_INT >= 26) {
+                try { xvfbProc.destroyForcibly(); } catch (Throwable ignored) {}
+                for (int i = 0; i < 10; i++) {
+                    try {
+                        xvfbProc.exitValue();
+                        break;
+                    } catch (IllegalThreadStateException stillRunning) {
+                        try { Thread.sleep(50L); } catch (InterruptedException ignored) { break; }
+                    }
+                }
+            }
+        }
+        if (mRuntimeDir != null) {
+            try {
+                File tmpDir = new File(mRuntimeDir, "tmp");
+                File[] tmpFiles = tmpDir.listFiles();
+                if (tmpFiles != null) {
+                    for (File tf : tmpFiles) {
+                        String n = tf.getName();
+                        if (n.endsWith("-lock") && (n.startsWith(".X") || n.startsWith(".tX"))) {
+                            tf.delete();
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
         mUsingNativeXvfb = false;
         try {
             if (mServerSocket != null) mServerSocket.close();
