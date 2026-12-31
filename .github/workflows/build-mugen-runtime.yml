@@ -81,7 +81,7 @@ jobs:
           )
           apt-get "${APT_OPTS[@]}" update
           apt-get "${APT_OPTS[@]}" install -y --download-only --no-install-recommends \
-            xvfb x11-xkb-utils xkb-data
+            xvfb x11-xkb-utils xkb-data dash
           for deb in work/xvfb-apt/cache/archives/*.deb; do
             dpkg-deb -x "$deb" work/xvfb-root
           done
@@ -154,6 +154,11 @@ jobs:
               done < <(find "$libdir" -maxdepth 1 \( -type f -o -type l \) -name "*.so*" -print0)
             fi
           done
+          DASH_BIN=$(find work/xvfb-root -type f -name "dash" | head -n 1 || true)
+          if [[ -n "$DASH_BIN" ]]; then
+            cp -a "$DASH_BIN" "$STAGE/bin/sh"
+            chmod 0755 "$STAGE/bin/sh"
+          fi
           chmod 0755 "$STAGE/usr/bin/Xvfb" "$STAGE/usr/bin/xkbcomp"
 
           # 5. 编译 ARM64 glibc 路径重定向预加载库 (libmugen_path_redirect.so)
@@ -274,7 +279,8 @@ jobs:
               /* 重定向 Android 不可写的 /tmp 以及 Xvfb 所需的 /usr/share/X11/xkb、/usr/bin/xkbcomp */
               if ((strncmp(path, "/tmp", 4) == 0 && (path[4] == '\0' || path[4] == '/')) ||
                   (strncmp(path, "/usr/share/X11/xkb", 18) == 0 && (path[18] == '\0' || path[18] == '/')) ||
-                  strcmp(path, "/usr/bin/xkbcomp") == 0) {
+                  strcmp(path, "/usr/bin/xkbcomp") == 0 ||
+                  strcmp(path, "/bin/sh") == 0) {
                   int n = snprintf(buf, buf_sz, "%s%s", np, path);
                   return (n > 0 && (size_t)n < buf_sz) ? buf : path;
               }
@@ -572,18 +578,68 @@ jobs:
                                       newdirfd, rewrite_path(newpath, b2, sizeof(b2)));
           }
 
+          /* Android SELinux 禁止 untrusted_app 调用硬链接 link()/linkat()；遇到 EACCES/EPERM 时用 O_CREAT|O_EXCL 原子复制替代 */
+          static int copy_file_excl(const char *src, const char *dst) {
+              if (!real_open_fn) real_open_fn = get_next_sym("open");
+              if (!real_open_fn) { errno = EACCES; return -1; }
+              int in_fd = real_open_fn(src, O_RDONLY);
+              if (in_fd < 0) return -1;
+              struct stat st;
+              mode_t mode = 0644;
+              if (fstat(in_fd, &st) == 0) mode = st.st_mode & 0777;
+              int out_fd = real_open_fn(dst, O_WRONLY | O_CREAT | O_EXCL, mode);
+              if (out_fd < 0) {
+                  int saved = errno;
+                  close(in_fd);
+                  errno = saved;
+                  return -1;
+              }
+              char buf[4096];
+              ssize_t n;
+              while ((n = read(in_fd, buf, sizeof(buf))) > 0) {
+                  ssize_t off = 0;
+                  while (off < n) {
+                      ssize_t w = write(out_fd, buf + off, (size_t)(n - off));
+                      if (w <= 0) {
+                          int saved = errno;
+                          close(in_fd);
+                          close(out_fd);
+                          if (!real_unlink_fn) real_unlink_fn = get_next_sym("unlink");
+                          if (real_unlink_fn) real_unlink_fn(dst);
+                          errno = saved;
+                          return -1;
+                      }
+                      off += w;
+                  }
+              }
+              close(in_fd);
+              close(out_fd);
+              return 0;
+          }
+
           int link(const char *oldpath, const char *newpath) {
               if (!real_link_fn) real_link_fn = get_next_sym("link");
               char b1[PATH_MAX], b2[PATH_MAX];
-              return real_link_fn(rewrite_path(oldpath, b1, sizeof(b1)),
-                                  rewrite_path(newpath, b2, sizeof(b2)));
+              const char *r1 = rewrite_path(oldpath, b1, sizeof(b1));
+              const char *r2 = rewrite_path(newpath, b2, sizeof(b2));
+              int ret = real_link_fn(r1, r2);
+              if (ret != 0 && (errno == EACCES || errno == EPERM || errno == EMLINK || errno == ENOSYS)) {
+                  return copy_file_excl(r1, r2);
+              }
+              return ret;
           }
 
           int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags) {
               if (!real_linkat_fn) real_linkat_fn = get_next_sym("linkat");
               char b1[PATH_MAX], b2[PATH_MAX];
-              return real_linkat_fn(olddirfd, rewrite_path(oldpath, b1, sizeof(b1)),
-                                    newdirfd, rewrite_path(newpath, b2, sizeof(b2)), flags);
+              const char *r1 = rewrite_path(oldpath, b1, sizeof(b1));
+              const char *r2 = rewrite_path(newpath, b2, sizeof(b2));
+              int ret = real_linkat_fn(olddirfd, r1, newdirfd, r2, flags);
+              if (ret != 0 && (errno == EACCES || errno == EPERM || errno == EMLINK || errno == ENOSYS)
+                  && olddirfd == AT_FDCWD && newdirfd == AT_FDCWD) {
+                  return copy_file_excl(r1, r2);
+              }
+              return ret;
           }
 
           int symlink(const char *target, const char *linkpath) {
@@ -843,7 +899,7 @@ jobs:
             ! -name "libpthread*" ! -name "libdl*" ! -name "libresolv*" \
             -exec aarch64-linux-gnu-strip --strip-unneeded {} + 2>/dev/null || true
           aarch64-linux-gnu-strip --strip-unneeded \
-            "$STAGE/usr/local/bin/box64" "$STAGE/usr/bin/Xvfb" "$STAGE/usr/bin/xkbcomp" 2>/dev/null || true
+            "$STAGE/usr/local/bin/box64" "$STAGE/usr/bin/Xvfb" "$STAGE/usr/bin/xkbcomp" "$STAGE/bin/sh" 2>/dev/null || true
 
           # 7.5 修正 Xvfb / xkbcomp 以及全部 Winlator ARM64 ELF 的 PT_INTERP 与 RUNPATH
           echo "==> Patching ELF PT_INTERP & RUNPATH for org.ikemen_engine.ikemen_go..."
@@ -855,6 +911,10 @@ jobs:
           patchelf --set-rpath "$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" "$STAGE/usr/bin/Xvfb"
           patchelf --set-interpreter "$NEW_PREFIX/$LD_REL" "$STAGE/usr/bin/xkbcomp"
           patchelf --set-rpath "$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" "$STAGE/usr/bin/xkbcomp"
+          if [[ -f "$STAGE/bin/sh" ]]; then
+            patchelf --set-interpreter "$NEW_PREFIX/$LD_REL" "$STAGE/bin/sh"
+            patchelf --set-rpath "$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" "$STAGE/bin/sh"
+          fi
 
           PATCHED_COUNT=0
           while IFS= read -r -d '' f; do
