@@ -15,6 +15,10 @@ on:
         description: '上游 Winlator GitHub Release Tag'
         required: true
         default: 'v11.3.0'
+      wine64_tag:
+        description: '上游 Kron4ek 64位 WoW64 Wine Release Tag（标准 X11 winex11.drv）'
+        required: true
+        default: '12.0-rc2'
       wine32_tag:
         description: '上游 Kron4ek 32位 Wine Release Tag'
         required: true
@@ -46,15 +50,21 @@ jobs:
       - name: Download Verified Upstream Components (64-bit & 32-bit + Native ARM64 Xvfb)
         run: |
           set -euo pipefail
-          mkdir -p work/dl work/winlator work/ddraw work/wine32
+          mkdir -p work/dl work/winlator work/ddraw work/wine64 work/wine32
           WINLATOR_TAG="${{ github.event.inputs.winlator_tag || 'v11.3.0' }}"
           WINLATOR_VER="${{ github.event.inputs.winlator_version || '11.3' }}"
+          WINE64_TAG="${{ github.event.inputs.wine64_tag || '12.0-rc2' }}"
           WINE32_TAG="${{ github.event.inputs.wine32_tag || '12.0-rc2' }}"
 
           echo "==> Downloading official Winlator ${WINLATOR_VER} (${WINLATOR_TAG})..."
           curl -fL --retry 3 \
             "https://github.com/brunodev85/winlator/releases/download/${WINLATOR_TAG}/Winlator_${WINLATOR_VER}.apk" \
             -o work/dl/winlator.apk
+
+          echo "==> Downloading standard upstream 64-bit WoW64 Wine (${WINE64_TAG}, LGPL-2.1)..."
+          curl -fL --retry 3 \
+            "https://github.com/Kron4ek/Wine-Builds/releases/download/${WINE64_TAG}/wine-${WINE64_TAG}-amd64-wow64.tar.xz" \
+            -o work/dl/wine64.tar.xz
 
           echo "==> Downloading official 32-bit Wine (${WINE32_TAG}, LGPL-2.1)..."
           curl -fL --retry 3 \
@@ -83,13 +93,15 @@ jobs:
           )
           apt-get "${APT_OPTS[@]}" update
           apt-get "${APT_OPTS[@]}" install -y --download-only --no-install-recommends \
-            xvfb x11-xkb-utils xkb-data dash
+            xvfb x11-xkb-utils xkb-data dash \
+            libgl1-mesa-dri libglx-mesa0 libgl1 libglu1-mesa
           for deb in work/xvfb-apt/cache/archives/*.deb; do
             dpkg-deb -x "$deb" work/xvfb-root
           done
 
           unzip -q work/dl/winlator.apk -d work/winlator
           unzip -q work/dl/cnc-ddraw.zip -d work/ddraw
+          tar -xJf work/dl/wine64.tar.xz -C work/wine64 --strip-components=1
           tar -xJf work/dl/wine32.tar.xz -C work/wine32 --strip-components=1
 
       - name: Assemble Patched Ultra-Slim ARM64 Runtime with Native Xvfb (mugen-runtime-arm64.tar.xz)
@@ -135,7 +147,13 @@ jobs:
           fi
           ln -sf "../usr/local/bin/box64" "$STAGE/bin/box64"
 
-          # 4. 装入原生 ARM64 X.Org Xvfb + xkbcomp + xkb-data + 独立隔离的 Xvfb 共享库目录
+          # 3.5 将 Winlator 魔改 Wine 替换为标准上游 Kron4ek Wine WoW64（100% 标准 X11 winex11.drv，完美适配 Xvfb）
+          echo "==> Replacing Winlator Wine with standard upstream Kron4ek Wine WoW64..."
+          rm -rf "$STAGE/opt/wine"
+          mkdir -p "$STAGE/opt/wine"
+          cp -a work/wine64/. "$STAGE/opt/wine/"
+
+          # 4. 装入原生 ARM64 X.Org Xvfb + xkbcomp + xkb-data + Mesa llvmpipe OpenGL 3.3+ 驱动 + 独立隔离共享库
           #    绝不覆盖 Winlator 自带的 glibc 核心库 (libc/libm/libdl/libpthread/ld-linux)
           echo "==> Installing native ARM64 Xvfb & isolated X11 libraries..."
           cp -a work/xvfb-root/usr/bin/Xvfb "$STAGE/usr/bin/Xvfb"
@@ -167,6 +185,16 @@ jobs:
             rm -f "$STAGE/bin/sh"
             cp -a "$DASH_BIN" "$STAGE/bin/sh"
             chmod 0755 "$STAGE/bin/sh"
+          fi
+
+          # 4.5 装入 Mesa 软件 OpenGL 3.3+ (llvmpipe swrast_dri.so) 与 glvnd 配置，兼容 MUGEN 1.1 RenderMode=OpenGL
+          if [[ -d work/xvfb-root/usr/lib/aarch64-linux-gnu/dri ]]; then
+            mkdir -p "$STAGE/usr/lib/dri"
+            cp -a work/xvfb-root/usr/lib/aarch64-linux-gnu/dri/. "$STAGE/usr/lib/dri/"
+          fi
+          if [[ -d work/xvfb-root/usr/share/glvnd ]]; then
+            mkdir -p "$STAGE/usr/share/glvnd"
+            cp -a work/xvfb-root/usr/share/glvnd/. "$STAGE/usr/share/glvnd/"
           fi
           chmod 0755 "$STAGE/usr/bin/Xvfb" "$STAGE/usr/bin/xkbcomp"
 
@@ -1031,13 +1059,12 @@ jobs:
                  "$STAGE"/usr/include "$STAGE"/var/cache/* "$STAGE"/var/lib/apt/* \
                  "$STAGE"/etc/ld.so.cache \
                  "$STAGE"/usr/lib/gstreamer-1.0 "$STAGE"/usr/lib/aarch64-linux-gnu/gstreamer-1.0 \
-                 "$STAGE"/usr/share/vulkan "$STAGE"/usr/share/glvnd 2>/dev/null || true
+                 "$STAGE"/usr/share/vulkan 2>/dev/null || true
           find "$STAGE" -type f \( \
             -name "*.pdb" -o -name "*.a" -o -name "*.la" \
             -o -name "libgstreamer*.so*" -o -name "libgst*.so*" \
             -o -name "libvulkan_freedreno*.so*" -o -name "libvulkan_radeon*.so*" \
             -o -name "libvulkan_intel*.so*" -o -name "libvulkan_lvp*.so*" \
-            -o -name "libLLVM*.so*" \
           \) -delete 2>/dev/null || true
           if [[ -d "$STAGE/usr/share/locale" ]]; then
             find "$STAGE/usr/share/locale" -mindepth 1 -maxdepth 1 \
@@ -1165,18 +1192,20 @@ jobs:
           sudo ln -sfn "$PWD/$STAGE" "$NEW_PREFIX"
           mkdir -p "$STAGE/tmp/xvfb_smoke" "$STAGE/var/lib/xkb" "$STAGE/var/tmp"
           rm -f "$STAGE/tmp/.X99-lock" "$STAGE/tmp/.tX99-lock" "$STAGE/var/lib/xkb/server-99.xkm"
+          QEMU_BIN=$(command -v qemu-aarch64-static || command -v qemu-aarch64)
           MUGEN_ROOTFS="$NEW_PREFIX" \
           TMPDIR="$NEW_PREFIX/tmp" \
           LD_PRELOAD="$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
           LD_LIBRARY_PATH="$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" \
+          LIBGL_DRIVERS_PATH="$NEW_PREFIX/usr/lib/dri" \
+          LIBGL_ALWAYS_SOFTWARE="1" \
           PATH="$NEW_PREFIX/usr/bin:$NEW_PREFIX/bin:/usr/bin:/bin" \
-          QEMU_BIN=$(command -v qemu-aarch64-static || command -v qemu-aarch64)
           "$QEMU_BIN" "$NEW_PREFIX/$LD_REL" \
             --library-path "$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" \
             "$NEW_PREFIX/usr/bin/Xvfb" :99 -screen 0 640x480x24 \
             -fbdir "$NEW_PREFIX/tmp/xvfb_smoke" \
             -xkbdir "$NEW_PREFIX/usr/share/X11/xkb" \
-            -listen tcp -nolisten unix -ac -noreset -nocursor -extension GLX \
+            -listen tcp -nolisten unix -ac -noreset -nocursor +extension GLX -extension MIT-SHM \
             > work/xvfb_smoke.log 2>&1 &
           XVFB_PID=$!
 
@@ -1280,7 +1309,7 @@ jobs:
           body: |
             Patched ultra-slim high-performance MUGEN compatibility runtime archives for Ikemen-Droid (`MugenCoreEngine`).
             Auto-selected by device ABI:
-            - `mugen-runtime-arm64.tar.xz`: 64-bit ARM64 (Winlator 11.3 RootFS + Native X.Org `Xvfb` + Box64 DynaRec + Wine WoW64 + cnc-ddraw + `libmugen_path_redirect.so`, patchelf-fixed for `org.ikemen_engine.ikemen_go`, stripped & MUGEN-slimmed)
+            - `mugen-runtime-arm64.tar.xz`: 64-bit ARM64 (Winlator 11.3 glibc/Box64 + Standard Kron4ek Wine WoW64 + Native X.Org `Xvfb` + Mesa `llvmpipe` OpenGL 3.3+ + cnc-ddraw + `libmugen_path_redirect.so`, patchelf-fixed for `org.ikemen_engine.ikemen_go`)
             - `mugen-runtime-arm32.tar.xz`: 32-bit ARM32 (Box86 NEON DynaRec + Kron4ek 32-bit Wine + cnc-ddraw, stripped & MUGEN-slimmed)
             - All bundled upstream components are LGPL-2.1 / MIT compliant (see `THIRD_PARTY_NOTICES.txt`).
           files: |
