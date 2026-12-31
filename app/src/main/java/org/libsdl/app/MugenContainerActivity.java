@@ -96,6 +96,12 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
     private int mConsecutiveFastCrashes = 0;
     private int mSessionSeq = 0;
     private TextView mLogBtnView = null;
+    private volatile Process mPulseProcess = null;
+    private volatile Thread mAudioBridgeThread = null;
+    private volatile android.media.AudioTrack mAudioTrack = null;
+    private volatile int mPulseNativePort = 4713;
+    private volatile int mPulseSimplePort = 4712;
+    private volatile String mAudioDiagStatus = "not_started";
 
     public static boolean isAliveInstance() {
         MugenContainerActivity act = sActiveInstance;
@@ -609,6 +615,9 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                 }
                 if (mShuttingDown || mMySessionGen != sGlobalSessionGen) return;
 
+                // 启动原生 PulseAudio 音频服务与 Android AudioTrack 低延迟直出桥（64/32位通用）
+                startPulseAudioAndBridge(rtDir);
+
                 cmd.add(boxBin.getAbsolutePath());
                 cmd.add(wineBin.getAbsolutePath());
                 cmd.add(wineLaunchTarget);
@@ -924,7 +933,8 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         StringBuilder sb = new StringBuilder();
         sb.append("=== CURRENT LIVE STATE ===\n");
         sb.append("EXE: ").append(mExePath).append(" | Renderer: ").append(mRendererMode)
-          .append(" | ExitCode: ").append(curExitCode).append("\n");
+          .append(" | ExitCode: ").append(curExitCode)
+          .append(" | Audio: ").append(mAudioDiagStatus).append("\n");
         if (mXServer != null) sb.append(mXServer.getDiagnosticSummary());
         sb.append("--- Current mugen_runtime.log ---\n").append(readFullTextFile(mLiveLogFile, 256 * 1024));
         if (mGameRoot != null && !mGameRoot.isEmpty()) {
@@ -1156,10 +1166,12 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             env.put("WINESERVER", wineServerElf.getAbsolutePath());
         }
         env.put("WINEDLLPATH", is64 ? (rt + "/opt/wine/lib/wine") : (rt + "/wine/lib/wine"));
-        env.put("WINEDEBUG", "-all,err+module,err+process,err+exec,err+wow,err+ntdll,err+loaddll,err+x11drv,warn+x11drv,err+ddraw,err+d3d,err+wgl,err+gdi");
+        env.put("WINEDEBUG", "-all,err+module,err+process,err+exec,err+wow,err+ntdll,err+loaddll,err+x11drv,warn+x11drv,err+ddraw,err+d3d,err+wgl,err+gdi,err+pulse,warn+pulse,err+mmdevapi,err+dsound");
         env.put("WINEDLLOVERRIDES", isDirectxDdrawMode()
-                ? "mscoree,mshtml=;winepulse.drv=d;ddraw=n,b"
-                : "mscoree,mshtml=;winepulse.drv=d");
+                ? "mscoree,mshtml=;ddraw=n,b"
+                : "mscoree,mshtml=");
+        env.put("PULSE_SERVER", "tcp:127.0.0.1:" + mPulseNativePort);
+        env.put("PULSE_LATENCY_MSEC", "30");
         env.put("LC_ALL", mCjkLocale != null ? mCjkLocale : "zh_CN.UTF-8");
         env.put("LANG", mCjkLocale != null ? mCjkLocale : "zh_CN.UTF-8");
         String shortRt = rt;
@@ -1228,21 +1240,23 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             if (text.isEmpty()) {
                 text = "WINE REGISTRY Version 2\n;; All keys relative to \\\\User\\\\S-1-5-21-0-0-0-1000\n\n";
             }
-            if (text.contains("[Software\\\\Wine\\\\X11 Driver]")) {
-                String updated = text.replace("\"Managed\"=\"Y\"", "\"Managed\"=\"N\"")
+            String updated = text;
+            if (updated.contains("[Software\\\\Wine\\\\X11 Driver]")) {
+                updated = updated.replace("\"Managed\"=\"Y\"", "\"Managed\"=\"N\"")
                         .replace("\"Decorated\"=\"Y\"", "\"Decorated\"=\"N\"");
-                if (!updated.equals(text)) {
-                    FileOutputStream fos = new FileOutputStream(userReg, false);
-                    fos.write(updated.getBytes(StandardCharsets.UTF_8));
-                    fos.close();
-                }
             } else {
-                String block = "\n[Software\\\\Wine\\\\X11 Driver]\n"
+                updated = updated + "\n[Software\\\\Wine\\\\X11 Driver]\n"
                         + "\"Decorated\"=\"N\"\n"
                         + "\"Managed\"=\"N\"\n"
                         + "\"UseTakeFocus\"=\"N\"\n";
+            }
+            if (!updated.contains("[Software\\\\Wine\\\\Drivers]")) {
+                updated = updated + "\n[Software\\\\Wine\\\\Drivers]\n"
+                        + "\"Audio\"=\"pulse\"\n";
+            }
+            if (!updated.equals(text)) {
                 FileOutputStream fos = new FileOutputStream(userReg, false);
-                fos.write((text + block).getBytes(StandardCharsets.UTF_8));
+                fos.write(updated.getBytes(StandardCharsets.UTF_8));
                 fos.close();
             }
         } catch (Throwable ignored) {}
@@ -1472,6 +1486,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                 try { procToKill.destroyForcibly(); } catch (Throwable ignored) {}
             }
         }
+        stopPulseAudioAndBridge();
         if (mXServer != null) {
             mXServer.stop();
             mXServer = null;
@@ -1494,6 +1509,227 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         }, "MugenWineCleanup").start();
         mKeyPipeOut = null;
         super.onDestroy();
+    }
+
+    private int findFreeLocalPort(int preferred) {
+        for (int p = preferred; p < preferred + 20; p++) {
+            java.net.ServerSocket ss = null;
+            try {
+                ss = new java.net.ServerSocket(p, 1, java.net.InetAddress.getByName("127.0.0.1"));
+                return p;
+            } catch (Throwable ignored) {
+            } finally {
+                if (ss != null) { try { ss.close(); } catch (Throwable ignored) {} }
+            }
+        }
+        return preferred;
+    }
+
+    private void startPulseAudioAndBridge(File rtDir) {
+        stopPulseAudioAndBridge();
+        try {
+            File paBin = new File(rtDir, "usr/bin/pulseaudio");
+            File paModDir = new File(rtDir, "usr/lib/pulse-modules");
+            if (!paBin.isFile() || !paModDir.isDirectory()) {
+                mAudioDiagStatus = "pulse_missing_in_runtime";
+                return;
+            }
+            boolean is64 = MugenCoreEngine.RuntimeManager.isDevice64Bit();
+            File ldLinux = is64
+                    ? findFirstExistingFile(new File(rtDir, "lib/ld-linux-aarch64.so.1"), new File(rtDir, "usr/lib/ld-linux-aarch64.so.1"))
+                    : findFirstExistingFile(new File(rtDir, "lib/ld-linux-armhf.so.3"), new File(rtDir, "usr/lib/ld-linux-armhf.so.3"));
+            if (ldLinux == null) {
+                mAudioDiagStatus = "ld_missing";
+                return;
+            }
+            paBin.setExecutable(true, false);
+            paBin.setReadable(true, false);
+
+            int nativePort = findFreeLocalPort(4713);
+            int simplePort = findFreeLocalPort(nativePort == 4712 ? 4714 : 4712);
+            if (simplePort == nativePort) simplePort = nativePort + 1;
+            mPulseNativePort = nativePort;
+            mPulseSimplePort = simplePort;
+
+            String rt = rtDir.getAbsolutePath();
+            String shortRt = rt;
+            File dataDataRt = new File("/data/data/" + getPackageName() + "/files/mugen_runtime");
+            if (dataDataRt.exists()) shortRt = dataDataRt.getAbsolutePath();
+
+            File paRuntimeDir = new File(rtDir, "tmp/pulse_rt");
+            paRuntimeDir.mkdirs();
+
+            String libPath = rt + "/usr/lib/xvfb:" + rt + "/usr/lib/pulse-modules:" + rt + "/usr/lib:" + rt + "/lib";
+            List<String> pCmd = new ArrayList<>();
+            pCmd.add(ldLinux.getAbsolutePath());
+            pCmd.add("--library-path");
+            pCmd.add(libPath);
+            pCmd.add(paBin.getAbsolutePath());
+            pCmd.add("--daemonize=no");
+            pCmd.add("--exit-idle-time=-1");
+            pCmd.add("--disallow-exit");
+            pCmd.add("--log-target=stderr");
+            pCmd.add("-n");
+            pCmd.add("-p");
+            pCmd.add(paModDir.getAbsolutePath());
+            pCmd.add("-L");
+            pCmd.add("module-null-sink sink_name=mugen_sink rate=44100 channels=2 format=s16le");
+            pCmd.add("-L");
+            pCmd.add("module-native-protocol-tcp auth-anonymous=1 listen=127.0.0.1 port=" + nativePort);
+            pCmd.add("-L");
+            pCmd.add("module-simple-protocol-tcp rate=44100 format=s16le channels=2 source=mugen_sink.monitor record=true playback=false listen=127.0.0.1 port=" + simplePort);
+
+            ProcessBuilder pb = new ProcessBuilder(pCmd);
+            pb.redirectErrorStream(true);
+            Map<String, String> env = pb.environment();
+            env.put("MUGEN_ROOTFS", shortRt);
+            env.put("HOME", paRuntimeDir.getAbsolutePath());
+            env.put("TMPDIR", paRuntimeDir.getAbsolutePath());
+            env.put("XDG_RUNTIME_DIR", paRuntimeDir.getAbsolutePath());
+            env.put("PULSE_RUNTIME_PATH", paRuntimeDir.getAbsolutePath());
+            env.put("PULSE_STATE_PATH", paRuntimeDir.getAbsolutePath());
+            env.put("LD_LIBRARY_PATH", libPath);
+            File redirectSo = new File(rtDir, "usr/lib/libmugen_path_redirect.so");
+            if (redirectSo.isFile()) {
+                env.put("LD_PRELOAD", redirectSo.getAbsolutePath());
+            }
+
+            final Process paProc = pb.start();
+            mPulseProcess = paProc;
+            Thread paLogDrain = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try (BufferedReader r = new BufferedReader(new InputStreamReader(paProc.getInputStream(), StandardCharsets.UTF_8))) {
+                        String l;
+                        while ((l = r.readLine()) != null) {
+                            Log.d(TAG, "[PulseAudio] " + l);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }, "MugenPulseLog");
+            paLogDrain.setDaemon(true);
+            paLogDrain.start();
+
+            boolean ready = false;
+            long deadline = System.currentTimeMillis() + 4000L;
+            while (System.currentTimeMillis() < deadline && !mShuttingDown) {
+                try {
+                    paProc.exitValue();
+                    break;
+                } catch (IllegalThreadStateException stillRunning) {}
+                java.net.Socket ts = null;
+                try {
+                    ts = new java.net.Socket("127.0.0.1", nativePort);
+                    ready = true;
+                    break;
+                } catch (Throwable ignored) {
+                    try { Thread.sleep(50L); } catch (InterruptedException ie) { break; }
+                } finally {
+                    if (ts != null) { try { ts.close(); } catch (Throwable ignored) {} }
+                }
+            }
+            if (!ready) {
+                mAudioDiagStatus = "pulse_start_timeout(" + nativePort + ")";
+                return;
+            }
+
+            mAudioDiagStatus = "pulse_ready(native=" + nativePort + ",pcm=" + simplePort + ")";
+            final int pcmPort = simplePort;
+            Thread bridge = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    int sampleRate = 44100;
+                    int minBuf = android.media.AudioTrack.getMinBufferSize(
+                            sampleRate,
+                            android.media.AudioFormat.CHANNEL_OUT_STEREO,
+                            android.media.AudioFormat.ENCODING_PCM_16BIT);
+                    int trackBuf = Math.max(minBuf, 4096);
+                    android.media.AudioTrack track = null;
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            track = new android.media.AudioTrack.Builder()
+                                    .setAudioAttributes(new android.media.AudioAttributes.Builder()
+                                            .setUsage(android.media.AudioAttributes.USAGE_GAME)
+                                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                            .build())
+                                    .setAudioFormat(new android.media.AudioFormat.Builder()
+                                            .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+                                            .setSampleRate(sampleRate)
+                                            .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_STEREO)
+                                            .build())
+                                    .setBufferSizeInBytes(trackBuf)
+                                    .setTransferMode(android.media.AudioTrack.MODE_STREAM)
+                                    .setPerformanceMode(android.media.AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                                    .build();
+                        } else {
+                            track = new android.media.AudioTrack(
+                                    android.media.AudioManager.STREAM_MUSIC,
+                                    sampleRate,
+                                    android.media.AudioFormat.CHANNEL_OUT_STEREO,
+                                    android.media.AudioFormat.ENCODING_PCM_16BIT,
+                                    trackBuf,
+                                    android.media.AudioTrack.MODE_STREAM);
+                        }
+                        mAudioTrack = track;
+                        track.play();
+                        byte[] buf = new byte[2048];
+                        while (!mShuttingDown && !Thread.currentThread().isInterrupted()) {
+                            java.net.Socket s = null;
+                            try {
+                                s = new java.net.Socket("127.0.0.1", pcmPort);
+                                s.setTcpNoDelay(true);
+                                mAudioDiagStatus = "streaming(native=" + nativePort + ",pcm=" + pcmPort + ")";
+                                java.io.InputStream is = s.getInputStream();
+                                int n;
+                                while (!mShuttingDown && (n = is.read(buf)) > 0) {
+                                    track.write(buf, 0, n);
+                                }
+                            } catch (Throwable ignored) {
+                                try { Thread.sleep(200L); } catch (InterruptedException ie) { break; }
+                            } finally {
+                                if (s != null) { try { s.close(); } catch (Throwable ignored) {} }
+                            }
+                        }
+                    } catch (Throwable t) {
+                        mAudioDiagStatus = "audiotrack_err:" + t.getMessage();
+                    } finally {
+                        if (track != null) {
+                            try { track.stop(); } catch (Throwable ignored) {}
+                            try { track.release(); } catch (Throwable ignored) {}
+                        }
+                        if (mAudioTrack == track) mAudioTrack = null;
+                    }
+                }
+            }, "MugenAudioBridge");
+            bridge.setPriority(Thread.MAX_PRIORITY);
+            bridge.setDaemon(true);
+            mAudioBridgeThread = bridge;
+            bridge.start();
+        } catch (Throwable t) {
+            mAudioDiagStatus = "pulse_exc:" + t.getMessage();
+        }
+    }
+
+    private void stopPulseAudioAndBridge() {
+        Thread bt = mAudioBridgeThread;
+        mAudioBridgeThread = null;
+        if (bt != null) {
+            try { bt.interrupt(); } catch (Throwable ignored) {}
+        }
+        android.media.AudioTrack tr = mAudioTrack;
+        mAudioTrack = null;
+        if (tr != null) {
+            try { tr.stop(); } catch (Throwable ignored) {}
+            try { tr.release(); } catch (Throwable ignored) {}
+        }
+        Process pa = mPulseProcess;
+        mPulseProcess = null;
+        if (pa != null) {
+            try { pa.destroy(); } catch (Throwable ignored) {}
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try { pa.destroyForcibly(); } catch (Throwable ignored) {}
+            }
+        }
     }
 
     private void killLingeringWineServer(File rtDir, File winePrefix) {

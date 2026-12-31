@@ -105,6 +105,8 @@ public class MugenXServer {
     private volatile int mPutImageCount = 0;
     private volatile int mCopyAreaCount = 0;
     private volatile String mLastPutInfo = "";
+    private volatile String mLastProbeSignature = "";
+    private int mSameProbeRepeatCount = 0;
 
     private static final class XDrawable {
         final int id;
@@ -600,15 +602,15 @@ public class MugenXServer {
                         if ((r | g | b) != 0) {
                             sawNonBlack = true;
                             logDiag("Xvfb first non-black frame detected!");
-                            probeAndFixXvfbWindows();
+                            probeAndFixXvfbWindows(0);
                             break;
                         }
                     }
                     long nowMs = System.currentTimeMillis();
-                    if (!sawNonBlack && probeCount < 60 && nowMs - lastProbeMs >= 2000L) {
+                    if (!sawNonBlack && nowMs - lastProbeMs >= 2000L) {
                         lastProbeMs = nowMs;
                         probeCount++;
-                        probeAndFixXvfbWindows();
+                        probeAndFixXvfbWindows(probeCount);
                     }
                 }
                 if (sawNonBlack) {
@@ -664,7 +666,7 @@ public class MugenXServer {
         return null;
     }
 
-    private void probeAndFixXvfbWindows() {
+    private void probeAndFixXvfbWindows(int probeIndex) {
         Socket sock = null;
         try {
             sock = new Socket("127.0.0.1", 6000 + mDisplayNumber);
@@ -694,12 +696,20 @@ public class MugenXServer {
             int totalChildren = readLE16(qtRep, 16);
             int nChildren = Math.min(64, totalChildren);
             if (nChildren == 0) {
-                logDiag("Xvfb Probe: root=0x" + Integer.toHexString(rootWid) + " children=0");
+                String sig = "empty:" + rootWid;
+                if (!sig.equals(mLastProbeSignature) || (++mSameProbeRepeatCount % 10 == 0)) {
+                    mLastProbeSignature = sig;
+                    logDiag("Xvfb Probe #" + probeIndex + ": root=0x" + Integer.toHexString(rootWid) + " children=0");
+                }
                 return;
             }
             int bestCid = 0;
             int bestArea = 0;
+            int fallbackUnmappedCid = 0;
             int hiddenTinyCount = 0;
+            StringBuilder sigSb = new StringBuilder();
+            List<String> winLines = new ArrayList<>();
+
             for (int i = 0; i < nChildren && 32 + i * 4 + 4 <= qtRep.length; i++) {
                 int cid = readLE32(qtRep, 32 + i * 4);
                 byte[] gg = new byte[]{ 14, 0, 2, 0, 0, 0, 0, 0 };
@@ -719,9 +729,22 @@ public class MugenXServer {
                 out.flush();
                 byte[] gaRep = readX11Reply(in);
                 int mapState = (gaRep != null) ? (gaRep[26] & 0xFF) : -1;
-                if (ww >= 16 || wh >= 16 || mapState != 0) {
-                    logDiag("Xvfb Win 0x" + Integer.toHexString(cid) + " " + ww + "x" + wh
-                            + " @" + wx + "," + wy + " map=" + mapState);
+
+                if (ww >= 4 || wh >= 4 || mapState != 0) {
+                    int subCount = 0;
+                    byte[] subQt = new byte[]{ 15, 0, 2, 0, 0, 0, 0, 0 };
+                    writeLE32(subQt, 4, cid);
+                    out.write(subQt);
+                    out.flush();
+                    byte[] subRep = readX11Reply(in);
+                    if (subRep != null) subCount = readLE16(subRep, 16);
+
+                    String line = "Xvfb Win 0x" + Integer.toHexString(cid) + " " + ww + "x" + wh
+                            + " @" + wx + "," + wy + " map=" + mapState + " sub=" + subCount;
+                    winLines.add(line);
+                    sigSb.append(cid).append(':').append(ww).append('x').append(wh)
+                         .append('@').append(wx).append(',').append(wy)
+                         .append('m').append(mapState).append('s').append(subCount).append(';');
                 } else {
                     hiddenTinyCount++;
                 }
@@ -732,26 +755,44 @@ public class MugenXServer {
                         bestArea = area;
                         bestCid = cid;
                     }
+                } else if (ww >= 4 && wh >= 16 && mapState == 0) {
+                    fallbackUnmappedCid = cid;
                 }
             }
-            if (hiddenTinyCount > 0) {
-                logDiag("Xvfb Probe: total=" + totalChildren + " tinyHidden=" + hiddenTinyCount);
+            sigSb.append("tot=").append(totalChildren).append("tiny=").append(hiddenTinyCount);
+            String sig = sigSb.toString();
+            boolean changed = !sig.equals(mLastProbeSignature);
+            if (changed) {
+                mLastProbeSignature = sig;
+                mSameProbeRepeatCount = 0;
+            } else {
+                mSameProbeRepeatCount++;
             }
-            if (bestCid != 0) {
+            if (changed || (mSameProbeRepeatCount % 10 == 0)) {
+                for (String wl : winLines) logDiag(wl);
+                logDiag("Xvfb Probe #" + probeIndex + ": total=" + totalChildren + " tinyHidden=" + hiddenTinyCount);
+            }
+
+            int targetCid = bestCid;
+            if (targetCid == 0 && fallbackUnmappedCid != 0 && probeIndex >= 5 && (probeIndex % 5 == 0)) {
+                targetCid = fallbackUnmappedCid;
+            }
+            if (targetCid != 0) {
                 // ConfigureWindow: X=0, Y=0, StackMode=Above(0) -> mask=0x0043 (24 bytes = 6 words)
                 byte[] cfg = new byte[24];
                 cfg[0] = 12; cfg[2] = 6;
-                writeLE32(cfg, 4, bestCid);
+                writeLE32(cfg, 4, targetCid);
                 cfg[8] = 0x43;
                 out.write(cfg);
                 byte[] mp = new byte[]{ 8, 0, 2, 0, 0, 0, 0, 0 };
-                writeLE32(mp, 4, bestCid);
+                writeLE32(mp, 4, targetCid);
                 out.write(mp);
                 byte[] foc = new byte[]{ 42, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-                writeLE32(foc, 4, bestCid);
+                writeLE32(foc, 4, targetCid);
                 out.write(foc);
                 out.flush();
-                logDiag("Xvfb AutoMap+Raise+Focus 0x" + Integer.toHexString(bestCid));
+                logDiag("Xvfb AutoMap+Raise+Focus 0x" + Integer.toHexString(targetCid)
+                        + (targetCid == bestCid ? " (main)" : " (wake)"));
             }
         } catch (Throwable ignored) {
         } finally {
