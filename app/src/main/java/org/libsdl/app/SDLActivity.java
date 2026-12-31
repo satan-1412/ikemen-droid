@@ -291,6 +291,8 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
     protected static boolean mScreenKeyboardShown;
     protected static ViewGroup mLayout;
     private DesktopSystemView mDesktopSystemView; // 桌面模式的主视图
+    private DynamicGamepadView mOwnGamepadView;
+    private ArenaLiveEngineView mOwnArenaLiveView;
     private boolean isDesktopModeActive = false;
     private boolean mPendingPackSwitch = false; // 桌面模式后台挂载新主程序标记（切回游戏时无缝生效）
     private boolean mPendingLandscapeResume = false;
@@ -797,6 +799,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         mLayout.setClickable(false);
         mLayout.setFocusable(false);
         ArenaLiveEngineView arenaLiveView = new ArenaLiveEngineView(this);
+        mOwnArenaLiveView = arenaLiveView;
         rootLayout.addView(arenaLiveView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         ));
@@ -835,6 +838,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         mSDButton.setZ(100f); 
 
         DynamicGamepadView dynamicGamepad = new DynamicGamepadView(this);
+        mOwnGamepadView = dynamicGamepad;
         android.widget.RelativeLayout.LayoutParams lp = new android.widget.RelativeLayout.LayoutParams(
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT, 
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT);
@@ -1628,6 +1632,8 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
     protected void onResume() {
         Log.v(TAG, "onResume()");
         super.onResume();
+        if (mOwnGamepadView != null) DynamicGamepadView.instance = mOwnGamepadView;
+        if (mOwnArenaLiveView != null) ArenaLiveEngineView.instance = mOwnArenaLiveView;
 
         if (ArenaLiveEngineView.instance != null && !this.isDesktopModeActive) {
             ArenaLiveEngineView.instance.onHostResume();
@@ -2871,15 +2877,26 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
             public void run() {
                 if (isDesktopModeActive || isFinishing()) return;
                 mPendingLandscapeResume = false;
+                if (mOwnGamepadView != null) DynamicGamepadView.instance = mOwnGamepadView;
+                if (mOwnArenaLiveView != null) ArenaLiveEngineView.instance = mOwnArenaLiveView;
                 if (mSurface != null) {
                     mSurface.setVisibility(View.VISIBLE);
                     mSurface.requestFocus();
                 }
                 SDLActivity.mIsResumedCalled = true;
                 SDLActivity.mHasFocus = true;
+                if (SDLActivity.mCurrentNativeState == NativeState.RESUMED) {
+                    SDLActivity.mCurrentNativeState = NativeState.PAUSED;
+                }
                 SDLActivity.mNextNativeState = NativeState.RESUMED;
                 SDLActivity.handleNativeState();
-                try { nativeFocusChanged(true); } catch (Throwable ignored) {}
+                try {
+                    if (mSurface != null && mSurface.mIsSurfaceReady) {
+                        onNativeSurfaceChanged();
+                        onNativeResize();
+                    }
+                    nativeFocusChanged(true);
+                } catch (Throwable ignored) {}
                 if (ArenaLiveEngineView.instance != null) ArenaLiveEngineView.instance.onHostResume();
                 try {
                     if (SDLAudioManager.mAudioTrack != null &&
@@ -2926,7 +2943,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                isDesktopModeActive = false;
+                isDesktopModeActive = true;
                 if (org.libsdl.app.DesktopSystemView.mSingleton != null) {
                     org.libsdl.app.DesktopSystemView.mSingleton.dismiss();
                 }

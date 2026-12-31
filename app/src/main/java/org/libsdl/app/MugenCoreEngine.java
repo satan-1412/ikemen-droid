@@ -602,13 +602,13 @@ public final class MugenCoreEngine {
                                 out.append(line);
                             }
                         } else if (trimmed.startsWith("RenderMode")) {
-                            out.append("RenderMode = System");
+                            out.append(line);
                             setRender = true;
                         } else if (trimmed.startsWith("SpriteDecompressionBufferSize")) {
                             out.append("SpriteDecompressionBufferSize = ").append(bufKB);
                             setBuf = true;
                         } else if (trimmed.startsWith("FullScreen")) {
-                            out.append("FullScreen = 1");
+                            out.append(line);
                         } else if (trimmed.startsWith("VRetrace")) {
                             out.append("VRetrace = 0");
                         } else if (trimmed.startsWith("GameSpeed")) {
@@ -1421,9 +1421,14 @@ public final class MugenCoreEngine {
         String fpsLabel = (pack.targetFps <= 0) ? L("不限帧")
                 : (pack.targetFps == 60 ? L("60 原速") : (pack.targetFps + " FPS"));
 
+        String renLabel;
+        if ("system_gdi".equals(pack.rendererMode)) renLabel = L("System 软件 GDI");
+        else if ("opengl_11".equals(pack.rendererMode) || "vortek_vk".equals(pack.rendererMode)) renLabel = L("OpenGL 1.1 原生");
+        else if ("keep_cfg".equals(pack.rendererMode)) renLabel = L("保持原包 mugen.cfg");
+        else renLabel = L("DirectX + cnc-ddraw (推荐)");
+
         TextView tvPath = new TextView(ctx);
-        tvPath.setText(pack.exePath + "\n" + L("渲染器：")
-                + ("vortek_vk".equals(pack.rendererMode) ? L("OpenGL 1.1 多线程兼容") : L("X11 极速直出 + 显存三级代理"))
+        tvPath.setText(pack.exePath + "\n" + L("渲染器：") + renLabel
                 + "  ·  " + L("帧率：") + fpsLabel
                 + "  ·  Locale: " + pack.cjkLocale);
         tvPath.setTextColor(0xFF94A3B8);
@@ -1486,7 +1491,15 @@ public final class MugenCoreEngine {
         btnToggleRen.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                pack.rendererMode = "vortek_vk".equals(pack.rendererMode) ? "gladio_vram" : "vortek_vk";
+                if ("directx_ddraw".equals(pack.rendererMode) || "gladio_vram".equals(pack.rendererMode)) {
+                    pack.rendererMode = "system_gdi";
+                } else if ("system_gdi".equals(pack.rendererMode)) {
+                    pack.rendererMode = "opengl_11";
+                } else if ("opengl_11".equals(pack.rendererMode) || "vortek_vk".equals(pack.rendererMode)) {
+                    pack.rendererMode = "keep_cfg";
+                } else {
+                    pack.rendererMode = "directx_ddraw";
+                }
                 PackStore.upsert(ctx, pack);
                 onChanged.run();
             }
@@ -1811,7 +1824,7 @@ public final class MugenCoreEngine {
         entry.name = (root != null ? root.getName() : "MUGEN") + " (" + exeFile.getName() + ")";
         entry.gameRoot = root != null ? root.getAbsolutePath() : "";
         entry.exePath = exeFile.getAbsolutePath();
-        entry.rendererMode = "gladio_vram";
+        entry.rendererMode = "directx_ddraw";
         entry.boxPreset = "performance";
         entry.cjkLocale = "zh_CN.UTF-8";
         PackStore.upsert(ctx, entry);

@@ -434,6 +434,8 @@ public class MugenXServer {
             cmd.add("-nocursor");
             cmd.add("-extension");
             cmd.add("GLX");
+            cmd.add("-extension");
+            cmd.add("MIT-SHM");
 
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.redirectErrorStream(true);

@@ -302,50 +302,56 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         return null;
     }
 
+    private boolean isDirectxDdrawMode() {
+        return "directx_ddraw".equals(mRendererMode) || "gladio_vram".equals(mRendererMode)
+                || mRendererMode == null || mRendererMode.isEmpty();
+    }
+
     private void injectCncDdrawIfNeeded(File rtDir) {
         if (mGameRoot == null || mGameRoot.isEmpty()) return;
-        // 自动修正旧版配置残留的 OpenGL 渲染模式，确保直出到内置 MugenXServer (PutImage -> EGL14)
-        try {
-            File cfg = new File(mGameRoot, "data/mugen.cfg");
-            if (cfg.exists() && cfg.isFile()) {
-                byte[] rawBytes = new byte[(int) Math.min(cfg.length(), 1024 * 1024)];
-                java.io.FileInputStream fis = new java.io.FileInputStream(cfg);
-                int read = fis.read(rawBytes);
-                fis.close();
-                if (read > 0) {
-                    String text = new String(rawBytes, 0, read, StandardCharsets.UTF_8);
-                    String patched = text.replaceAll("(?im)^\\s*RenderMode\\s*=\\s*(?!System\\b)[^\\r\\n]*$", "RenderMode = System");
-                    patched = patched.replaceAll("(?im)^\\s*FullScreen\\s*=\\s*1\\b[^\\r\\n]*$", "FullScreen = 0");
-                    if (!patched.equals(text)) {
-                        FileOutputStream fos = new FileOutputStream(cfg, false);
-                        fos.write(patched.getBytes(StandardCharsets.UTF_8));
-                        fos.close();
-                    }
-                }
-            }
-        } catch (Throwable ignored) {}
+        boolean useDdraw = isDirectxDdrawMode();
+        boolean useSystem = "system_gdi".equals(mRendererMode);
+        boolean useOpenGL = "opengl_11".equals(mRendererMode) || "vortek_vk".equals(mRendererMode);
+        boolean keepCfg = "keep_cfg".equals(mRendererMode);
 
-        File src = new File(rtDir, "ddraw/ddraw.dll");
-        File ini = new File(mGameRoot, "ddraw.ini");
-        File dst = new File(mGameRoot, "ddraw.dll");
-        if (ini.exists() && ini.isFile()) {
+        if (!keepCfg) {
+            String targetRender = useDdraw ? "DirectX" : (useOpenGL ? "OpenGL" : "System");
             try {
-                byte[] rawBytes = new byte[(int) Math.min(ini.length(), 256 * 1024)];
-                java.io.FileInputStream fis = new java.io.FileInputStream(ini);
-                int read = fis.read(rawBytes);
-                fis.close();
-                if (read > 0) {
-                    String text = new String(rawBytes, 0, read, StandardCharsets.UTF_8);
-                    String patched = text.replaceAll("(?im)^\\s*renderer\\s*=\\s*(?!gdi\\b)[^\\r\\n]*$", "renderer=gdi");
-                    if (!patched.equals(text)) {
-                        FileOutputStream fos = new FileOutputStream(ini, false);
-                        fos.write(patched.getBytes(StandardCharsets.UTF_8));
-                        fos.close();
+                File cfg = new File(mGameRoot, "data/mugen.cfg");
+                if (cfg.exists() && cfg.isFile()) {
+                    byte[] rawBytes = new byte[(int) Math.min(cfg.length(), 1024 * 1024)];
+                    java.io.FileInputStream fis = new java.io.FileInputStream(cfg);
+                    int read = fis.read(rawBytes);
+                    fis.close();
+                    if (read > 0) {
+                        String text = new String(rawBytes, 0, read, StandardCharsets.UTF_8);
+                        String patched = text.replaceAll("(?im)^\\s*RenderMode\\s*=\\s*[^\\r\\n]*$", "RenderMode = " + targetRender);
+                        patched = patched.replaceAll("(?im)^\\s*FullScreen\\s*=\\s*1\\b[^\\r\\n]*$", "FullScreen = 0");
+                        if (!patched.equals(text)) {
+                            FileOutputStream fos = new FileOutputStream(cfg, false);
+                            fos.write(patched.getBytes(StandardCharsets.UTF_8));
+                            fos.close();
+                        }
                     }
                 }
             } catch (Throwable ignored) {}
         }
-        if (!src.exists() || !ini.exists() || dst.exists()) return;
+
+        File src = new File(rtDir, "ddraw/ddraw.dll");
+        File ini = new File(mGameRoot, "ddraw.ini");
+        File dst = new File(mGameRoot, "ddraw.dll");
+        if (useDdraw) {
+            int maxFps = (mTargetFps <= 0) ? 0 : Math.max(60, mTargetFps);
+            String iniContent = "[ddraw]\r\nrenderer=gdi\r\nwindowed=true\r\nfullscreen=false\r\n"
+                    + "border=false\r\nwidth=" + mXServerWidth + "\r\nheight=" + mXServerHeight + "\r\n"
+                    + "maintas=true\r\nvsync=false\r\nmaxfps=" + maxFps + "\r\nvhack=false\r\n";
+            try {
+                FileOutputStream fos = new FileOutputStream(ini, false);
+                fos.write(iniContent.getBytes(StandardCharsets.UTF_8));
+                fos.close();
+            } catch (Throwable ignored) {}
+        }
+        if (!src.exists() || (!useDdraw && !ini.exists()) || dst.exists()) return;
         java.io.FileInputStream in = null;
         FileOutputStream out = null;
         try {
@@ -535,7 +541,17 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                     FileOutputStream logFos = new FileOutputStream(logFile, false);
                     BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
                     String line;
+                    int x11TraceKept = 0;
                     while ((line = br.readLine()) != null) {
+                        if (line.contains(":trace:x11drv:")) {
+                            if (x11TraceKept >= 80) continue;
+                            boolean keyEvt = line.contains("create_whole_window") || line.contains("map_window")
+                                    || line.contains("MapWindow") || line.contains("window_surface")
+                                    || line.contains("PutImage") || line.contains("shm")
+                                    || line.contains("set_window_pos") || line.contains("glx");
+                            if (!keyEvt) continue;
+                            x11TraceKept++;
+                        }
                         logFos.write((line + "\n").getBytes(StandardCharsets.UTF_8));
                         logFos.flush();
                     }
@@ -945,9 +961,15 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         env.put("WINEESYNC", "0");
         env.put("WINEFSYNC", "0");
         env.put("WINE_DO_NOT_CREATE_DXGI_DEVICE_MANAGER", "1");
-        env.put("SDL_VIDEODRIVER", "windib");
-        env.put("WINEDEBUG", "-all,err+module,err+x11drv,warn+x11drv,fixme+x11drv,err+ddraw,err+d3d,err+wgl,err+gdi");
-        env.put("WINEDLLOVERRIDES", "mscoree,mshtml=;winepulse.drv=d");
+        if ("system_gdi".equals(mRendererMode)) {
+            env.put("SDL_VIDEODRIVER", "windib");
+        } else {
+            env.remove("SDL_VIDEODRIVER");
+        }
+        env.put("WINEDEBUG", "-all,err+module,err+x11drv,warn+x11drv,fixme+x11drv,trace+x11drv,err+ddraw,err+d3d,err+wgl,err+gdi");
+        env.put("WINEDLLOVERRIDES", isDirectxDdrawMode()
+                ? "mscoree,mshtml=;winepulse.drv=d;ddraw=n,b"
+                : "mscoree,mshtml=;winepulse.drv=d");
         env.put("LC_ALL", mCjkLocale != null ? mCjkLocale : "zh_CN.UTF-8");
         env.put("LANG", mCjkLocale != null ? mCjkLocale : "zh_CN.UTF-8");
         String shortRt = rt;
