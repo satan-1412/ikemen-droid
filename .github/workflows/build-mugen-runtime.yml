@@ -25,7 +25,7 @@ permissions:
 
 jobs:
   package-mugen-runtime:
-    name: Package & Release MUGEN 64/32-bit Runtime (Patched & Ultra-Slim)
+    name: Package & Release MUGEN 64/32-bit Runtime (Xvfb + Ultra-Slim)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -37,11 +37,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            curl unzip xz-utils zstd tar cmake ninja-build patchelf file \
+            curl unzip xz-utils zstd tar cmake ninja-build patchelf file dpkg \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
             gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf libc6-dev-armhf-cross
 
-      - name: Download Verified Upstream Components (64-bit & 32-bit)
+      - name: Download Verified Upstream Components (64-bit & 32-bit + Native ARM64 Xvfb)
         run: |
           set -euo pipefail
           mkdir -p work/dl work/winlator work/ddraw work/wine32
@@ -64,11 +64,33 @@ jobs:
             "https://github.com/FunkyFr3sh/cnc-ddraw/releases/download/v7.1.0.0/cnc-ddraw.zip" \
             -o work/dl/cnc-ddraw.zip
 
+          echo "==> Downloading native ARM64 X.Org Xvfb + xkbcomp + xkb-data (Debian Bookworm, glibc 2.36)..."
+          mkdir -p work/xvfb-apt/lists/partial work/xvfb-apt/cache/archives/partial work/xvfb-root
+          cat << 'APTEOF' > work/xvfb-apt/sources.list
+          deb [arch=arm64 trusted=yes] http://deb.debian.org/debian bookworm main
+          deb [arch=arm64 trusted=yes] http://deb.debian.org/debian-security bookworm-security main
+          APTEOF
+          : > work/xvfb-apt/status
+          APT_OPTS=(
+            -o APT::Architecture=arm64
+            -o Dir::Etc::sourcelist="$PWD/work/xvfb-apt/sources.list"
+            -o Dir::Etc::sourceparts="-"
+            -o Dir::State::lists="$PWD/work/xvfb-apt/lists"
+            -o Dir::State::status="$PWD/work/xvfb-apt/status"
+            -o Dir::Cache::archives="$PWD/work/xvfb-apt/cache/archives"
+          )
+          apt-get "${APT_OPTS[@]}" update
+          apt-get "${APT_OPTS[@]}" install -y --download-only --no-install-recommends \
+            xvfb x11-xkb-utils xkb-data
+          for deb in work/xvfb-apt/cache/archives/*.deb; do
+            dpkg-deb -x "$deb" work/xvfb-root
+          done
+
           unzip -q work/dl/winlator.apk -d work/winlator
           unzip -q work/dl/cnc-ddraw.zip -d work/ddraw
           tar -xJf work/dl/wine32.tar.xz -C work/wine32 --strip-components=1
 
-      - name: Assemble Patched Ultra-Slim ARM64 Runtime (mugen-runtime-arm64.tar.xz)
+      - name: Assemble Patched Ultra-Slim ARM64 Runtime with Native Xvfb (mugen-runtime-arm64.tar.xz)
         run: |
           set -euo pipefail
           STAGE="work/stage-arm64"
@@ -94,11 +116,12 @@ jobs:
           fi
 
           # 2. 按 Winlator 11.3 RootFS 规范补齐目录
-          mkdir -p "$STAGE/usr/bin" "$STAGE/usr/lib" "$STAGE/usr/local/bin" \
+          mkdir -p "$STAGE/usr/bin" "$STAGE/usr/lib" "$STAGE/usr/lib/xvfb" \
+                   "$STAGE/usr/local/bin" "$STAGE/usr/share/X11" \
                    "$STAGE/bin" "$STAGE/lib" "$STAGE/ddraw" \
-                   "$STAGE/home/xuser/.wine" "$STAGE/tmp/shm"
+                   "$STAGE/home/xuser/.wine" "$STAGE/tmp/shm" "$STAGE/tmp/xvfb_fb"
 
-          # 3. 提取最新官方内置 Box64（与 Winlator 11.3 usr/local/bin/box64 一致）
+          # 3. 提取最新官方内置 Box64（bin/box64 使用软链接避免重复占用体积）
           BOX64_ARCH=$(find work/winlator/assets -type f -iname "*box64*.tzst" | sort -V | tail -n 1 || true)
           if [[ -n "$BOX64_ARCH" ]]; then
             echo "==> Extracting Box64 from $BOX64_ARCH..."
@@ -108,13 +131,34 @@ jobs:
           if [[ -n "$BOX64_FOUND" && ! "$BOX64_FOUND" -ef "$STAGE/usr/local/bin/box64" ]]; then
             cp -a "$BOX64_FOUND" "$STAGE/usr/local/bin/box64"
           fi
-          if [[ -n "$BOX64_FOUND" && ! "$BOX64_FOUND" -ef "$STAGE/bin/box64" ]]; then
-            cp -a "$BOX64_FOUND" "$STAGE/bin/box64"
-          fi
+          ln -sf "../usr/local/bin/box64" "$STAGE/bin/box64"
 
-          # 4. 编译 ARM64 glibc 路径重定向预加载库 (libmugen_path_redirect.so)
-          #    彻底解决 Winlator 11.3 rootfs 内 167 个二进制 (wineserver / ntdll.so / libc / libxcb)
-          #    硬编码 /data/data/com.winlator/files/rootfs 导致的 chdir/socket Permission denied
+          # 4. 装入原生 ARM64 X.Org Xvfb + xkbcomp + xkb-data + 独立隔离的 Xvfb 共享库目录
+          #    绝不覆盖 Winlator 自带的 glibc 核心库 (libc/libm/libdl/libpthread/ld-linux)
+          echo "==> Installing native ARM64 Xvfb & isolated X11 libraries..."
+          cp -a work/xvfb-root/usr/bin/Xvfb "$STAGE/usr/bin/Xvfb"
+          cp -a work/xvfb-root/usr/bin/xkbcomp "$STAGE/usr/bin/xkbcomp"
+          rm -rf "$STAGE/usr/share/X11/xkb"
+          cp -a work/xvfb-root/usr/share/X11/xkb "$STAGE/usr/share/X11/xkb"
+
+          for libdir in work/xvfb-root/usr/lib/aarch64-linux-gnu work/xvfb-root/lib/aarch64-linux-gnu; do
+            if [[ -d "$libdir" ]]; then
+              while IFS= read -r -d '' item; do
+                base=$(basename "$item")
+                case "$base" in
+                  ld-linux*|libc.so*|libm.so*|libdl.so*|libpthread.so*|librt.so*|libresolv.so*|libnss_*|libanl.so*|libutil.so*)
+                    continue
+                    ;;
+                esac
+                cp -a "$item" "$STAGE/usr/lib/xvfb/"
+              done < <(find "$libdir" -maxdepth 1 \( -type f -o -type l \) -name "*.so*" -print0)
+            fi
+          done
+          chmod 0755 "$STAGE/usr/bin/Xvfb" "$STAGE/usr/bin/xkbcomp"
+
+          # 5. 编译 ARM64 glibc 路径重定向预加载库 (libmugen_path_redirect.so)
+          #    - 将 com.winlator 硬编码路径重定向至 org.ikemen_engine.ikemen_go
+          #    - 将 /tmp、/usr/share/X11/xkb、/usr/bin/xkbcomp 重定向至 MUGEN_ROOTFS，让原生 Xvfb 无 Root 顺畅运行
           echo "==> Compiling ARM64 libmugen_path_redirect.so..."
           cat << 'CEOF' > work/libmugen_path_redirect.c
           #define _GNU_SOURCE
@@ -216,20 +260,25 @@ jobs:
 
           static const char *rewrite_path(const char *path, char *buf, size_t buf_sz) {
               if (!path) return NULL;
-              size_t old_len = 0;
+              const char *np = get_new_prefix();
               if (strncmp(path, OLD_PREFIX_1, OLD_PREFIX_1_LEN) == 0 &&
                   (path[OLD_PREFIX_1_LEN] == '\0' || path[OLD_PREFIX_1_LEN] == '/')) {
-                  old_len = OLD_PREFIX_1_LEN;
-              } else if (strncmp(path, OLD_PREFIX_2, OLD_PREFIX_2_LEN) == 0 &&
-                         (path[OLD_PREFIX_2_LEN] == '\0' || path[OLD_PREFIX_2_LEN] == '/')) {
-                  old_len = OLD_PREFIX_2_LEN;
-              } else {
-                  return path;
+                  int n = snprintf(buf, buf_sz, "%s%s", np, path + OLD_PREFIX_1_LEN);
+                  return (n > 0 && (size_t)n < buf_sz) ? buf : path;
               }
-              const char *np = get_new_prefix();
-              int n = snprintf(buf, buf_sz, "%s%s", np, path + old_len);
-              if (n < 0 || (size_t)n >= buf_sz) return path;
-              return buf;
+              if (strncmp(path, OLD_PREFIX_2, OLD_PREFIX_2_LEN) == 0 &&
+                  (path[OLD_PREFIX_2_LEN] == '\0' || path[OLD_PREFIX_2_LEN] == '/')) {
+                  int n = snprintf(buf, buf_sz, "%s%s", np, path + OLD_PREFIX_2_LEN);
+                  return (n > 0 && (size_t)n < buf_sz) ? buf : path;
+              }
+              /* 重定向 Android 不可写的 /tmp 以及 Xvfb 所需的 /usr/share/X11/xkb、/usr/bin/xkbcomp */
+              if ((strncmp(path, "/tmp", 4) == 0 && (path[4] == '\0' || path[4] == '/')) ||
+                  (strncmp(path, "/usr/share/X11/xkb", 18) == 0 && (path[18] == '\0' || path[18] == '/')) ||
+                  strcmp(path, "/usr/bin/xkbcomp") == 0) {
+                  int n = snprintf(buf, buf_sz, "%s%s", np, path);
+                  return (n > 0 && (size_t)n < buf_sz) ? buf : path;
+              }
+              return path;
           }
 
           static const struct sockaddr *rewrite_sockaddr(const struct sockaddr *addr, socklen_t addrlen,
@@ -737,26 +786,34 @@ jobs:
           chmod 0755 "$STAGE/usr/lib/libmugen_path_redirect.so"
           file "$STAGE/usr/lib/libmugen_path_redirect.so"
 
-          # 5. 放入 cnc-ddraw（WinMUGEN / MUGEN 1.0 DirectDraw -> GDI/X11 加速）
+          # 6. 放入 cnc-ddraw（WinMUGEN / MUGEN 1.0 DirectDraw -> GDI/X11 加速）
           cp -a work/ddraw/ddraw.dll "$STAGE/ddraw/ddraw.dll" 2>/dev/null || true
 
-          # 6. MUGEN 深度安全瘦身（保留完整 32/64 位游戏核心 DLL，剔除非 MUGEN 重型子系统）
+          # 7. MUGEN 深度安全瘦身（大幅削减非 MUGEN 3D/影音/文档体积）
           echo "==> Size before slimming:"
           du -sh "$STAGE"
 
-          # 6.1 清理文档、头文件、静态库、图标主题、无用本地化与旧 ld.so.cache
+          # 7.1 清理文档、头文件、静态库、图标主题、无用本地化、GStreamer 与大型非 MUGEN Vulkan/LLVM 驱动
           rm -rf "$STAGE"/usr/share/doc "$STAGE"/usr/share/man "$STAGE"/usr/share/info \
                  "$STAGE"/usr/share/gtk-doc "$STAGE"/usr/share/icons "$STAGE"/usr/share/themes \
                  "$STAGE"/usr/share/backgrounds "$STAGE"/usr/share/sounds \
                  "$STAGE"/usr/include "$STAGE"/var/cache/* "$STAGE"/var/lib/apt/* \
-                 "$STAGE"/etc/ld.so.cache 2>/dev/null || true
-          find "$STAGE" -type f \( -name "*.pdb" -o -name "*.a" -o -name "*.la" \) -delete 2>/dev/null || true
+                 "$STAGE"/etc/ld.so.cache \
+                 "$STAGE"/usr/lib/gstreamer-1.0 "$STAGE"/usr/lib/aarch64-linux-gnu/gstreamer-1.0 \
+                 "$STAGE"/usr/share/vulkan "$STAGE"/usr/share/glvnd 2>/dev/null || true
+          find "$STAGE" -type f \( \
+            -name "*.pdb" -o -name "*.a" -o -name "*.la" \
+            -o -name "libgstreamer*.so*" -o -name "libgst*.so*" \
+            -o -name "libvulkan_freedreno*.so*" -o -name "libvulkan_radeon*.so*" \
+            -o -name "libvulkan_intel*.so*" -o -name "libvulkan_lvp*.so*" \
+            -o -name "libLLVM*.so*" \
+          \) -delete 2>/dev/null || true
           if [[ -d "$STAGE/usr/share/locale" ]]; then
             find "$STAGE/usr/share/locale" -mindepth 1 -maxdepth 1 \
               ! -name "en*" ! -name "zh*" ! -name "ja*" -exec rm -rf {} + 2>/dev/null || true
           fi
 
-          # 6.2 剔除 Wine 中 MUGEN 绝对用不到的重型模块（DX10/11/12、浏览器/脚本引擎、办公/打印/扫描/媒体播放）
+          # 7.2 剔除 Wine 中 MUGEN 绝对用不到的重型模块（DX10/11/12、浏览器/脚本引擎、办公/打印/扫描/媒体播放）
           WINE_ROOT="$STAGE/opt/wine"
           if [[ -d "$WINE_ROOT" ]]; then
             rm -rf "$WINE_ROOT/share/man" "$WINE_ROOT/include" "$WINE_ROOT/share/applications" 2>/dev/null || true
@@ -766,28 +823,39 @@ jobs:
               -o -iname "mshtml.*" -o -iname "ieframe.*" -o -iname "jscript.*" -o -iname "vbscript.*" \
               -o -iname "msxml*.*" -o -iname "wmp*.*" -o -iname "wmplayer.*" -o -iname "quartz.*" \
               -o -iname "mfplat.*" -o -iname "mfreadwrite.*" -o -iname "mf.dll" -o -iname "evr.dll" \
+              -o -iname "winegstreamer.*" -o -iname "winevulkan.*" \
               -o -iname "msi.dll" -o -iname "msiexec.exe" -o -iname "wordpad.exe" -o -iname "iexplore.exe" \
               -o -iname "winedbg.exe" -o -iname "winemine.exe" -o -iname "clock.exe" -o -iname "oleview.exe" \
               -o -iname "sane.ds" -o -iname "gphoto2.ds" -o -iname "twain_32.dll" \
             \) -delete 2>/dev/null || true
           fi
 
-          # 6.3 替换文本配置文件中残留的 com.winlator 路径
+          # 7.3 替换文本配置文件中残留的 com.winlator 路径
           for cfg in "$STAGE/etc/fonts/fonts.conf" "$STAGE/etc/pulse/client.conf" "$STAGE/usr/share/alsa/alsa.conf"; do
             if [[ -f "$cfg" ]]; then
               sed -i "s|$OLD_PREFIX|$NEW_PREFIX|g" "$cfg"
             fi
           done
 
-          # 6.4 剥离 ARM64 Linux ELF 共享库调试符号（跳过 ld-linux / libc 等核心 glibc 库，绝不碰 Windows PE）
+          # 7.4 剥离 ARM64 Linux ELF 共享库与可执行文件调试符号（绝不碰 Windows PE 与 glibc 核心库）
           find "$STAGE" -type f -name "*.so*" \
             ! -name "ld-linux*" ! -name "libc.so*" ! -name "libm.so*" \
             ! -name "libpthread*" ! -name "libdl*" ! -name "libresolv*" \
             -exec aarch64-linux-gnu-strip --strip-unneeded {} + 2>/dev/null || true
-          aarch64-linux-gnu-strip --strip-unneeded "$STAGE/usr/local/bin/box64" "$STAGE/bin/box64" 2>/dev/null || true
+          aarch64-linux-gnu-strip --strip-unneeded \
+            "$STAGE/usr/local/bin/box64" "$STAGE/usr/bin/Xvfb" "$STAGE/usr/bin/xkbcomp" 2>/dev/null || true
 
-          # 6.5 批量修正所有 ARM64 ELF 的 PT_INTERP 与 RUNPATH，彻底清除硬编码的 com.winlator 路径
-          echo "==> Patching ELF PT_INTERP & RUNPATH from com.winlator to org.ikemen_engine.ikemen_go..."
+          # 7.5 修正 Xvfb / xkbcomp 以及全部 Winlator ARM64 ELF 的 PT_INTERP 与 RUNPATH
+          echo "==> Patching ELF PT_INTERP & RUNPATH for org.ikemen_engine.ikemen_go..."
+          LD_REL="lib/ld-linux-aarch64.so.1"
+          if [[ ! -f "$STAGE/$LD_REL" && -f "$STAGE/usr/lib/ld-linux-aarch64.so.1" ]]; then
+            LD_REL="usr/lib/ld-linux-aarch64.so.1"
+          fi
+          patchelf --set-interpreter "$NEW_PREFIX/$LD_REL" "$STAGE/usr/bin/Xvfb"
+          patchelf --set-rpath "$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" "$STAGE/usr/bin/Xvfb"
+          patchelf --set-interpreter "$NEW_PREFIX/$LD_REL" "$STAGE/usr/bin/xkbcomp"
+          patchelf --set-rpath "$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" "$STAGE/usr/bin/xkbcomp"
+
           PATCHED_COUNT=0
           while IFS= read -r -d '' f; do
             FINFO=$(file -b "$f" 2>/dev/null || true)
@@ -809,30 +877,41 @@ jobs:
           done < <(find "$STAGE" -type f -print0)
           echo "==> Total ELF patchelf operations applied: $PATCHED_COUNT"
 
-          echo "==> Size after slimming:"
+          echo "==> Size after slimming (with native Xvfb):"
           du -sh "$STAGE"
 
-          # 7. 严格完整性、PT_INTERP 与重定向库自检
+          # 8. 严格完整性、Xvfb 依赖与 PT_INTERP 自检
           WINE64_CHECK=$(find "$STAGE" -type f \( -name "wine" -o -name "wine64" \) | head -n 1 || true)
           LD_CHECK=$(find "$STAGE" -type f -name "ld-linux-aarch64.so.1" | head -n 1 || true)
           REDIRECT_SO="$STAGE/usr/lib/libmugen_path_redirect.so"
-          if [[ ! -f "$STAGE/usr/local/bin/box64" || -z "$WINE64_CHECK" || -z "$LD_CHECK" || ! -f "$REDIRECT_SO" ]]; then
-            echo "::error::ARM64 runtime incomplete! box64=$STAGE/usr/local/bin/box64 wine=$WINE64_CHECK ld=$LD_CHECK redirect=$REDIRECT_SO"
+          if [[ ! -f "$STAGE/usr/local/bin/box64" || -z "$WINE64_CHECK" || -z "$LD_CHECK" || ! -f "$REDIRECT_SO" || ! -f "$STAGE/usr/bin/Xvfb" ]]; then
+            echo "::error::ARM64 runtime incomplete! box64=$STAGE/usr/local/bin/box64 wine=$WINE64_CHECK ld=$LD_CHECK redirect=$REDIRECT_SO xvfb=$STAGE/usr/bin/Xvfb"
             exit 1
           fi
+          echo "==> Verifying Xvfb direct DT_NEEDED libraries..."
+          for need in $(aarch64-linux-gnu-readelf -d "$STAGE/usr/bin/Xvfb" | awk -F'[][]' '/NEEDED/{print $2}'); do
+            if [[ ! -e "$STAGE/usr/lib/xvfb/$need" && ! -e "$STAGE/usr/lib/$need" && ! -e "$STAGE/lib/$need" ]]; then
+              echo "::error::Missing shared library required by Xvfb: $need"
+              exit 1
+            fi
+          done
+          echo "All Xvfb direct dependencies verified OK."
+
           BOX64_INTERP=$(patchelf --print-interpreter "$STAGE/usr/local/bin/box64" || true)
+          XVFB_INTERP=$(patchelf --print-interpreter "$STAGE/usr/bin/Xvfb" || true)
           echo "Verified box64 PT_INTERP: $BOX64_INTERP"
-          if [[ "$BOX64_INTERP" == *"com.winlator"* ]]; then
-            echo "::error::box64 still references com.winlator in PT_INTERP!"
+          echo "Verified Xvfb  PT_INTERP: $XVFB_INTERP"
+          if [[ "$BOX64_INTERP" == *"com.winlator"* || "$XVFB_INTERP" == *"com.winlator"* ]]; then
+            echo "::error::Binary still references com.winlator in PT_INTERP!"
             exit 1
           fi
 
           # 赋予核心可执行文件与动态链接器 0755 权限
-          chmod 0755 "$STAGE/usr/local/bin/box64" "$STAGE/bin/box64" "$LD_CHECK" "$WINE64_CHECK" "$REDIRECT_SO" 2>/dev/null || true
+          chmod 0755 "$STAGE/usr/local/bin/box64" "$STAGE/usr/bin/Xvfb" "$STAGE/usr/bin/xkbcomp" \
+                     "$LD_CHECK" "$WINE64_CHECK" "$REDIRECT_SO" 2>/dev/null || true
           if [[ -d "$STAGE/opt/wine/bin" ]]; then
             chmod 0755 "$STAGE/opt/wine/bin/"* 2>/dev/null || true
           fi
-          echo "Verified ARM64: box64=$STAGE/usr/local/bin/box64, wine=$WINE64_CHECK, ld=$LD_CHECK, redirect=$REDIRECT_SO"
 
           mkdir -p dist
           echo "==> Compressing mugen-runtime-arm64.tar.xz (xz -9e)..."
@@ -907,7 +986,7 @@ jobs:
           body: |
             Patched ultra-slim high-performance MUGEN compatibility runtime archives for Ikemen-Droid (`MugenCoreEngine`).
             Auto-selected by device ABI:
-            - `mugen-runtime-arm64.tar.xz`: 64-bit ARM64 (Winlator 11.3 RootFS + Box64 DynaRec + Wine WoW64 + cnc-ddraw + `libmugen_path_redirect.so` glibc/dlsym/syscall path redirector, patchelf-fixed for `org.ikemen_engine.ikemen_go`, stripped & MUGEN-slimmed)
+            - `mugen-runtime-arm64.tar.xz`: 64-bit ARM64 (Winlator 11.3 RootFS + Native X.Org `Xvfb` + Box64 DynaRec + Wine WoW64 + cnc-ddraw + `libmugen_path_redirect.so`, patchelf-fixed for `org.ikemen_engine.ikemen_go`, stripped & MUGEN-slimmed)
             - `mugen-runtime-arm32.tar.xz`: 32-bit ARM32 (Box86 NEON DynaRec + Kron4ek 32-bit Wine + cnc-ddraw, stripped & MUGEN-slimmed)
             - All bundled upstream components are LGPL-2.1 / MIT compliant (see `THIRD_PARTY_NOTICES.txt`).
           files: |
