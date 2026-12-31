@@ -398,12 +398,44 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                 // 为 Wine 前缀建立标准盘符软链接：G: -> 当前游戏目录，彻底绕开 Android 根目录遍历限制
                 String wineLaunchTarget = mExePath;
                 try {
+                    boolean is64Prefix = MugenCoreEngine.RuntimeManager.isDevice64Bit();
                     File activePrefix = new File(rtDir, "home/xuser/.wine");
+                    // 检测并自动清理残缺的旧 .wine 前缀（避免残留脏前缀引发 kernel32.dll status c0000135）
+                    File sysReg = new File(activePrefix, "system.reg");
+                    File usrReg = new File(activePrefix, "user.reg");
+                    File coreKernel = is64Prefix
+                            ? new File(activePrefix, "drive_c/windows/syswow64/kernel32.dll")
+                            : new File(activePrefix, "drive_c/windows/system32/kernel32.dll");
+                    if ((sysReg.exists() || usrReg.exists()) && (!coreKernel.isFile() || coreKernel.length() < 4096)) {
+                        List<File> stack = new ArrayList<>();
+                        List<File> toDel = new ArrayList<>();
+                        stack.add(activePrefix);
+                        while (!stack.isEmpty()) {
+                            File cur = stack.remove(stack.size() - 1);
+                            toDel.add(cur);
+                            try {
+                                File canon = (cur.getParent() == null) ? cur : new File(cur.getParentFile().getCanonicalFile(), cur.getName());
+                                boolean sym = !canon.getCanonicalFile().equals(canon.getAbsoluteFile());
+                                if (!sym && cur.isDirectory()) {
+                                    File[] kids = cur.listFiles();
+                                    if (kids != null) {
+                                        for (File k : kids) stack.add(k);
+                                    }
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                        for (int di = toDel.size() - 1; di >= 0; di--) {
+                            toDel.get(di).delete();
+                        }
+                    }
                     File driveC = new File(activePrefix, "drive_c");
                     File dosDevices = new File(activePrefix, "dosdevices");
                     driveC.mkdirs();
                     dosDevices.mkdirs();
-                    ensureWineX11UnmanagedRegistry(activePrefix);
+                    // 仅在 Wine 完成首次前缀初始化后修改 user.reg，避免抢先生成残缺注册表干扰 wineboot
+                    if (new File(activePrefix, "system.reg").isFile()) {
+                        ensureWineX11UnmanagedRegistry(activePrefix);
+                    }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                         File linkC = new File(dosDevices, "c:");
                         if (!linkC.exists()) {
@@ -546,7 +578,9 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                         ? findFirstExistingFile(
                                 new File(rtDir, "lib/ld-linux-aarch64.so.1"),
                                 new File(rtDir, "usr/lib/ld-linux-aarch64.so.1"))
-                        : null;
+                        : findFirstExistingFile(
+                                new File(rtDir, "lib/ld-linux-armhf.so.3"),
+                                new File(rtDir, "usr/lib/ld-linux-armhf.so.3"));
                 if (ldLinux != null) {
                     ldLinux.setExecutable(true, false);
                     ldLinux.setReadable(true, false);
@@ -579,22 +613,39 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                     } else {
                         binDiag.append("  .runtime_ready MISSING\n");
                     }
-                    File[] chkFiles = new File[]{
-                            boxBin, wineBin,
-                            new File(rtDir, "opt/wine/bin/wine"),
-                            new File(rtDir, "opt/wine/bin/wine64"),
-                            new File(rtDir, "opt/wine/bin/wine64-preloader"),
-                            new File(rtDir, "opt/wine/bin/wineserver"),
-                            new File(rtDir, "lib/ld-linux-aarch64.so.1"),
-                            new File(rtDir, "usr/lib/libmugen_path_redirect.so"),
-                            new File(rtDir, "usr/lib/libc.so"),
-                            new File(rtDir, "usr/lib/libc.so.6"),
-                            new File(rtDir, "usr/lib/libm.so"),
-                            new File(rtDir, "usr/bin/Xvfb"),
-                            new File(rtDir, "usr/lib/dri/swrast_dri.so"),
-                            new File(rtDir, "opt/wine/lib/wine/x86_64-unix/ntdll.so"),
-                            new File(rtDir, "opt/wine/lib/wine/x86_64-unix/winex11.so")
-                    };
+                    File[] chkFiles = is64
+                            ? new File[]{
+                                    boxBin, wineBin,
+                                    new File(rtDir, "opt/wine/bin/wine"),
+                                    new File(rtDir, "opt/wine/bin/wine64"),
+                                    new File(rtDir, "opt/wine/bin/wine64-preloader"),
+                                    new File(rtDir, "opt/wine/bin/wineserver"),
+                                    new File(rtDir, "lib/ld-linux-aarch64.so.1"),
+                                    new File(rtDir, "usr/lib/libmugen_path_redirect.so"),
+                                    new File(rtDir, "usr/lib/libc.so.6"),
+                                    new File(rtDir, "usr/bin/Xvfb"),
+                                    new File(rtDir, "usr/lib/dri/swrast_dri.so"),
+                                    new File(rtDir, "opt/wine/lib/wine/x86_64-unix/ntdll.so"),
+                                    new File(rtDir, "opt/wine/lib/wine/x86_64-unix/winex11.so"),
+                                    new File(rtDir, "opt/wine/lib/wine/x86_64-windows/wow64.dll"),
+                                    new File(rtDir, "opt/wine/lib/wine/x86_64-windows/kernel32.dll"),
+                                    new File(rtDir, "opt/wine/lib/wine/i386-windows/kernel32.dll"),
+                                    new File(rtDir, "home/xuser/.wine/drive_c/windows/syswow64/kernel32.dll")
+                            }
+                            : new File[]{
+                                    boxBin, wineBin,
+                                    new File(rtDir, "wine/bin/wine"),
+                                    new File(rtDir, "wine/bin/wineserver"),
+                                    new File(rtDir, "lib/ld-linux-armhf.so.3"),
+                                    new File(rtDir, "usr/lib/libmugen_path_redirect.so"),
+                                    new File(rtDir, "usr/lib/libc.so.6"),
+                                    new File(rtDir, "usr/bin/Xvfb"),
+                                    new File(rtDir, "usr/lib/dri/swrast_dri.so"),
+                                    new File(rtDir, "wine/lib/wine/i386-unix/ntdll.so"),
+                                    new File(rtDir, "wine/lib/wine/i386-unix/winex11.so"),
+                                    new File(rtDir, "wine/lib/wine/i386-windows/kernel32.dll"),
+                                    new File(rtDir, "home/xuser/.wine/drive_c/windows/system32/kernel32.dll")
+                            };
                     for (File cf : chkFiles) {
                         binDiag.append("  ").append(cf.getAbsolutePath().replace(rtDir.getAbsolutePath(), "$RT"));
                         if (!cf.exists()) {
@@ -1073,15 +1124,21 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         } else {
             env.remove("SDL_VIDEODRIVER");
         }
-        File wineLoaderElf = new File(rtDir, "opt/wine/bin/wine64");
-        if (wineLoaderElf.isFile() && wineLoaderElf.length() > 4096) {
+        boolean is64 = MugenCoreEngine.RuntimeManager.isDevice64Bit();
+        File wineLoaderElf = is64
+                ? findFirstExistingFile(new File(rtDir, "opt/wine/bin/wine"), new File(rtDir, "opt/wine/bin/wine64"))
+                : findFirstExistingFile(new File(rtDir, "wine/bin/wine"));
+        if (wineLoaderElf != null && wineLoaderElf.length() > 4096) {
             env.put("WINELOADER", wineLoaderElf.getAbsolutePath());
         }
-        File wineServerElf = new File(rtDir, "opt/wine/bin/wineserver");
-        if (wineServerElf.isFile() && wineServerElf.length() > 4096) {
+        File wineServerElf = is64
+                ? findFirstExistingFile(new File(rtDir, "opt/wine/bin/wineserver"))
+                : findFirstExistingFile(new File(rtDir, "wine/bin/wineserver"));
+        if (wineServerElf != null && wineServerElf.length() > 4096) {
             env.put("WINESERVER", wineServerElf.getAbsolutePath());
         }
-        env.put("WINEDEBUG", "-all,err+module,err+process,err+exec,err+wow,err+ntdll,err+loaddll,err+x11drv,warn+x11drv,fixme+x11drv,trace+x11drv,err+ddraw,err+d3d,err+wgl,err+gdi");
+        env.put("WINEDLLPATH", is64 ? (rt + "/opt/wine/lib/wine") : (rt + "/wine/lib/wine"));
+        env.put("WINEDEBUG", "-all,err+module,err+process,err+exec,err+wow,err+ntdll,err+loaddll,err+x11drv,warn+x11drv,err+ddraw,err+d3d,err+wgl,err+gdi");
         env.put("WINEDLLOVERRIDES", isDirectxDdrawMode()
                 ? "mscoree,mshtml=;winepulse.drv=d;ddraw=n,b"
                 : "mscoree,mshtml=;winepulse.drv=d");
@@ -1102,22 +1159,27 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             env.remove("LD_PRELOAD");
         }
         env.put("LD_LIBRARY_PATH", rt + "/usr/lib:" + rt + "/lib:" + rt + "/usr/lib/xvfb");
-        env.put("BOX64_LD_LIBRARY_PATH", rt + "/lib/x86_64-linux-gnu:" + rt + "/opt/wine/lib/wine/x86_64-unix");
+        if (is64) {
+            env.put("BOX64_LD_LIBRARY_PATH", rt + "/opt/wine/lib/wine/x86_64-unix:" + rt + "/lib/x86_64-linux-gnu:" + rt + "/usr/lib/x86_64-linux-gnu");
+        } else {
+            env.put("BOX86_LD_LIBRARY_PATH", rt + "/wine/lib/wine/i386-unix:" + rt + "/usr/lib:" + rt + "/lib:" + rt + "/usr/lib/xvfb");
+        }
         env.put("LIBGL_DRIVERS_PATH", rt + "/usr/lib/dri");
         env.put("LIBGL_ALWAYS_SOFTWARE", "1");
         env.put("__GLX_VENDOR_LIBRARY_NAME", "mesa");
         env.put("MESA_GL_VERSION_OVERRIDE", "3.3");
-        env.put("PATH", rt + "/opt/wine/bin:" + rt + "/usr/local/bin:" + rt + "/usr/bin:" + rt + "/bin:" + rt + "/wine/bin:/system/bin");
+        env.put("PATH", (is64 ? (rt + "/opt/wine/bin:") : (rt + "/wine/bin:"))
+                + rt + "/usr/local/bin:" + rt + "/usr/bin:" + rt + "/bin:/system/bin");
         env.put("MUGEN_RENDERER", mRendererMode != null ? mRendererMode : "gladio_vram");
         env.put("MUGEN_GAME_ROOT", mGameRoot != null ? mGameRoot : "");
 
-        // Box64 / Box86 格斗游戏低延迟极致调优
+        // Box64 / Box86 兼顾稳定性与低延迟调优（WoW64/32位转译保持 STRONGMEM=1 防随机崩）
         boolean perf = !"compatibility".equals(mBoxPreset);
         env.put("BOX64_DYNAREC", "1");
         env.put("BOX64_DYNACACHE", "0");
         env.put("BOX64_DYNAREC_NOHOSTEXT", "lrcpc2");
-        env.put("BOX64_DYNAREC_BIGBLOCK", perf ? "2" : "1");
-        env.put("BOX64_DYNAREC_STRONGMEM", perf ? "0" : "1");
+        env.put("BOX64_DYNAREC_BIGBLOCK", perf ? "1" : "0");
+        env.put("BOX64_DYNAREC_STRONGMEM", "1");
         env.put("BOX64_DYNAREC_FASTNAN", "1");
         env.put("BOX64_DYNAREC_FASTROUND", "1");
         env.put("BOX64_DYNAREC_SAFEFLAGS", "1");
@@ -1126,8 +1188,11 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         env.put("BOX64_NOBANNER", "0");
         env.put("BOX64_LOG", "1");
         env.put("BOX86_DYNAREC", "1");
+        env.put("BOX86_DYNAREC_STRONGMEM", "1");
         env.put("BOX86_DYNAREC_FASTNAN", "1");
         env.put("BOX86_DYNAREC_FASTROUND", "1");
+        env.put("BOX86_NOBANNER", "0");
+        env.put("BOX86_LOG", "1");
         env.put("vblank_mode", "0");
     }
 
@@ -1419,7 +1484,9 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                     ? findFirstExistingFile(
                             new File(rtDir, "lib/ld-linux-aarch64.so.1"),
                             new File(rtDir, "usr/lib/ld-linux-aarch64.so.1"))
-                    : null;
+                    : findFirstExistingFile(
+                            new File(rtDir, "lib/ld-linux-armhf.so.3"),
+                            new File(rtDir, "usr/lib/ld-linux-armhf.so.3"));
             if (ldLinux != null) {
                 kcmd.add(ldLinux.getAbsolutePath());
                 kcmd.add("--library-path");

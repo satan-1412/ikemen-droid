@@ -664,6 +664,9 @@ public final class MugenCoreEngine {
         }
 
         public static boolean isDevice64Bit() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                return android.os.Process.is64Bit();
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 if (Build.SUPPORTED_64_BIT_ABIS != null && Build.SUPPORTED_64_BIT_ABIS.length > 0) {
                     return true;
@@ -682,16 +685,23 @@ public final class MugenCoreEngine {
         }
 
         public static File getWinePrefixDir(Context ctx) {
-            return new File(getRuntimeDir(ctx), "wineprefix");
+            return new File(getRuntimeDir(ctx), "home/xuser/.wine");
         }
 
         public static boolean isRuntimeInstalled(Context ctx) {
             File rt = getRuntimeDir(ctx);
-            File marker = new File(rt, ".runtime_ready");
-            File launcher = new File(rt, "bin/launch_mugen.sh");
-            File box64 = new File(rt, "bin/box64");
-            File box86 = new File(rt, "bin/box86");
-            return marker.exists() || launcher.exists() || box64.exists() || box86.exists();
+            if (!rt.isDirectory()) return false;
+            if (isDevice64Bit()) {
+                boolean hasBox = new File(rt, "usr/local/bin/box64").isFile() || new File(rt, "bin/box64").exists();
+                boolean hasWine = new File(rt, "opt/wine/bin/wine").exists() || new File(rt, "opt/wine/bin/wine64").isFile();
+                return hasBox && hasWine;
+            } else {
+                boolean hasBox = new File(rt, "bin/box86").isFile();
+                boolean hasWine = new File(rt, "wine/bin/wine").isFile();
+                boolean hasLd = new File(rt, "lib/ld-linux-armhf.so.3").isFile()
+                        || new File(rt, "usr/lib/ld-linux-armhf.so.3").isFile();
+                return hasBox && hasWine && hasLd;
+            }
         }
 
         public static String getRuntimeStatusText(Context ctx) {
@@ -922,11 +932,13 @@ public final class MugenCoreEngine {
                 byte[] buf = new byte[32768];
                 int count = 0;
                 String canonicalRoot = targetDir.getCanonicalPath();
+                String canonicalRootPrefix = canonicalRoot.endsWith(File.separator)
+                        ? canonicalRoot : (canonicalRoot + File.separator);
 
                 while ((entry = tarIn.getNextTarEntry()) != null) {
                     File outFile = new File(targetDir, entry.getName());
                     String canonicalOut = outFile.getCanonicalPath();
-                    if (!canonicalOut.startsWith(canonicalRoot)) {
+                    if (!canonicalOut.equals(canonicalRoot) && !canonicalOut.startsWith(canonicalRootPrefix)) {
                         continue; // 防目录穿越
                     }
                     if (entry.isDirectory()) {
@@ -942,6 +954,25 @@ public final class MugenCoreEngine {
                             try {
                                 android.system.Os.symlink(entry.getLinkName(), outFile.getAbsolutePath());
                             } catch (Throwable ignored) {}
+                        }
+                    } else if (entry.isLink()) {
+                        File parent = outFile.getParentFile();
+                        if (parent != null && !parent.exists()) parent.mkdirs();
+                        File linkTarget = new File(targetDir, entry.getLinkName());
+                        if (linkTarget.getCanonicalPath().startsWith(canonicalRootPrefix) && linkTarget.isFile()) {
+                            outFile.delete();
+                            boolean linked = false;
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                                try {
+                                    android.system.Os.link(linkTarget.getAbsolutePath(), outFile.getAbsolutePath());
+                                    linked = true;
+                                } catch (Throwable ignored) {}
+                            }
+                            if (!linked) {
+                                copyFile(linkTarget, outFile);
+                            }
+                            outFile.setExecutable(true, false);
+                            outFile.setReadable(true, false);
                         }
                     } else {
                         File parent = outFile.getParentFile();

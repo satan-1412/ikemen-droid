@@ -354,10 +354,12 @@ public class MugenXServer {
 
             File xvfbBin = new File(mRuntimeDir, "usr/bin/Xvfb");
             File xkbcompBin = new File(mRuntimeDir, "usr/bin/xkbcomp");
-            File ldLinux = new File(mRuntimeDir, "lib/ld-linux-aarch64.so.1");
-            if (!ldLinux.isFile()) ldLinux = new File(mRuntimeDir, "usr/lib/ld-linux-aarch64.so.1");
+            boolean is64 = MugenCoreEngine.RuntimeManager.isDevice64Bit();
+            String ldName = is64 ? "ld-linux-aarch64.so.1" : "ld-linux-armhf.so.3";
+            File ldLinux = new File(mRuntimeDir, "lib/" + ldName);
+            if (!ldLinux.isFile()) ldLinux = new File(mRuntimeDir, "usr/lib/" + ldName);
             if (!ldLinux.isFile()) {
-                logDiag("Xvfb: ld-linux-aarch64.so.1 missing");
+                logDiag("Xvfb: " + ldName + " missing");
                 return false;
             }
 
