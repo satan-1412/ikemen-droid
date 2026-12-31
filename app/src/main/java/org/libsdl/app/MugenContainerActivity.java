@@ -431,13 +431,32 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                 File boxBin = is64
                         ? findFirstExistingFile(new File(rtDir, "usr/local/bin/box64"), new File(rtDir, "bin/box64"))
                         : findFirstExistingFile(new File(rtDir, "bin/box86"));
-                File wineBin = is64
-                        ? findFirstExistingFile(
-                                new File(rtDir, "opt/wine/bin/wine"),
-                                new File(rtDir, "opt/wine/bin/wine64"),
-                                new File(rtDir, "wine/bin/wine64"),
-                                new File(rtDir, "wine/bin/wine"))
-                        : findFirstExistingFile(new File(rtDir, "wine/bin/wine"));
+                File wineBin = null;
+                if (is64) {
+                    File[] wineCands = new File[]{
+                            new File(rtDir, "opt/wine/bin/wine"),
+                            new File(rtDir, "opt/wine/bin/wine64"),
+                            new File(rtDir, "wine/bin/wine64"),
+                            new File(rtDir, "wine/bin/wine")
+                    };
+                    for (File cand : wineCands) {
+                        if (cand.exists() && cand.isFile() && cand.length() >= 64) {
+                            try {
+                                java.io.FileInputStream efis = new java.io.FileInputStream(cand);
+                                byte[] eh = new byte[5];
+                                int er = efis.read(eh);
+                                efis.close();
+                                if (er == 5 && eh[0] == 0x7F && eh[1] == 'E' && eh[2] == 'L' && eh[3] == 'F' && eh[4] == 2) {
+                                    wineBin = cand;
+                                    break;
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                    if (wineBin == null) wineBin = findFirstExistingFile(wineCands);
+                } else {
+                    wineBin = findFirstExistingFile(new File(rtDir, "wine/bin/wine"));
+                }
 
                 if (boxBin == null || wineBin == null) {
                     final String missingMsg = MugenCoreEngine.L("运行环境不完整（缺少 Box 或 Wine 主程序），请重新拉取或导入 .tar.xz 扩展包\n")
@@ -515,23 +534,66 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                             + "] Launch: " + mExePath + " (" + mRendererMode + ")\n==============================\n");
 
                     StringBuilder binDiag = new StringBuilder();
-                    binDiag.append("[BIN_DIAG] box=").append(boxBin.getAbsolutePath())
-                            .append(" size=").append(boxBin.length())
-                            .append(" | wine=").append(wineBin.getAbsolutePath())
-                            .append(" size=").append(wineBin.length())
-                            .append(" head=");
-                    try {
-                        java.io.FileInputStream hfis = new java.io.FileInputStream(wineBin);
-                        byte[] hdr = new byte[16];
-                        int hread = hfis.read(hdr);
-                        hfis.close();
-                        for (int hi = 0; hi < hread; hi++) {
-                            binDiag.append(String.format(Locale.US, "%02x ", hdr[hi] & 0xFF));
-                        }
-                    } catch (Throwable ht) {
-                        binDiag.append("ERR:").append(ht.getMessage());
+                    binDiag.append("[FULL_DIAG] runtimeDir=").append(rtDir.getAbsolutePath())
+                            .append(" freeMB=").append(freeMB).append("\n");
+                    File readyMk = new File(rtDir, ".runtime_ready");
+                    if (readyMk.exists()) {
+                        binDiag.append("  .runtime_ready mtime=")
+                                .append(new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new java.util.Date(readyMk.lastModified())))
+                                .append(" content=").append(readFullTextFile(readyMk, 128).trim()).append("\n");
+                    } else {
+                        binDiag.append("  .runtime_ready MISSING\n");
                     }
-                    appendHistoryLog(binDiag.append("\n").toString());
+                    File[] chkFiles = new File[]{
+                            boxBin, wineBin,
+                            new File(rtDir, "opt/wine/bin/wine"),
+                            new File(rtDir, "opt/wine/bin/wine64"),
+                            new File(rtDir, "opt/wine/bin/wine64-preloader"),
+                            new File(rtDir, "opt/wine/bin/wineserver"),
+                            new File(rtDir, "lib/ld-linux-aarch64.so.1"),
+                            new File(rtDir, "usr/lib/libmugen_path_redirect.so"),
+                            new File(rtDir, "usr/lib/libc.so"),
+                            new File(rtDir, "usr/lib/libc.so.6"),
+                            new File(rtDir, "usr/lib/libm.so"),
+                            new File(rtDir, "usr/bin/Xvfb"),
+                            new File(rtDir, "usr/lib/dri/swrast_dri.so"),
+                            new File(rtDir, "opt/wine/lib/wine/x86_64-unix/ntdll.so"),
+                            new File(rtDir, "opt/wine/lib/wine/x86_64-unix/winex11.so")
+                    };
+                    for (File cf : chkFiles) {
+                        binDiag.append("  ").append(cf.getAbsolutePath().replace(rtDir.getAbsolutePath(), "$RT"));
+                        if (!cf.exists()) {
+                            binDiag.append(" [MISSING]\n");
+                        } else {
+                            binDiag.append(" size=").append(cf.length()).append(" head=");
+                            try {
+                                java.io.FileInputStream hfis = new java.io.FileInputStream(cf);
+                                byte[] hdr = new byte[12];
+                                int hread = hfis.read(hdr);
+                                hfis.close();
+                                for (int hi = 0; hi < hread; hi++) {
+                                    binDiag.append(String.format(Locale.US, "%02x", hdr[hi] & 0xFF));
+                                    if (hi < hread - 1) binDiag.append(' ');
+                                }
+                            } catch (Throwable ht) {
+                                binDiag.append("ERR:").append(ht.getMessage());
+                            }
+                            binDiag.append("\n");
+                        }
+                    }
+                    File wbDir = new File(rtDir, "opt/wine/bin");
+                    if (wbDir.isDirectory()) {
+                        File[] list = wbDir.listFiles();
+                        binDiag.append("  opt/wine/bin count=").append(list == null ? 0 : list.length).append(": ");
+                        if (list != null) {
+                            for (File f : list) {
+                                binDiag.append(f.getName()).append("(").append(f.length()).append(") ");
+                            }
+                        }
+                        binDiag.append("\n");
+                    }
+                    binDiag.append("  CMD=").append(cmd.toString()).append("\n");
+                    appendHistoryLog(binDiag.toString());
 
                     ProcessBuilder pb = new ProcessBuilder(cmd);
                     pb.directory(new File(mGameRoot));
@@ -561,17 +623,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                     FileOutputStream logFos = new FileOutputStream(logFile, false);
                     BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
                     String line;
-                    int x11TraceKept = 0;
                     while ((line = br.readLine()) != null) {
-                        if (line.contains(":trace:x11drv:")) {
-                            if (x11TraceKept >= 80) continue;
-                            boolean keyEvt = line.contains("create_whole_window") || line.contains("map_window")
-                                    || line.contains("MapWindow") || line.contains("window_surface")
-                                    || line.contains("PutImage") || line.contains("shm")
-                                    || line.contains("set_window_pos") || line.contains("glx");
-                            if (!keyEvt) continue;
-                            x11TraceKept++;
-                        }
                         logFos.write((line + "\n").getBytes(StandardCharsets.UTF_8));
                         logFos.flush();
                     }
