@@ -402,6 +402,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                     File dosDevices = new File(activePrefix, "dosdevices");
                     driveC.mkdirs();
                     dosDevices.mkdirs();
+                    ensureWineX11UnmanagedRegistry(activePrefix);
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                         File linkC = new File(dosDevices, "c:");
                         if (!linkC.exists()) {
@@ -986,8 +987,12 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         } else {
             env.remove("LD_PRELOAD");
         }
-        env.put("LD_LIBRARY_PATH", rt + "/usr/lib:" + rt + "/lib");
-        env.put("BOX64_LD_LIBRARY_PATH", rt + "/lib/x86_64-linux-gnu");
+        env.put("LD_LIBRARY_PATH", rt + "/usr/lib:" + rt + "/lib:" + rt + "/usr/lib/xvfb");
+        env.put("BOX64_LD_LIBRARY_PATH", rt + "/lib/x86_64-linux-gnu:" + rt + "/opt/wine/lib/wine/x86_64-unix");
+        env.put("LIBGL_DRIVERS_PATH", rt + "/usr/lib/dri");
+        env.put("LIBGL_ALWAYS_SOFTWARE", "1");
+        env.put("__GLX_VENDOR_LIBRARY_NAME", "mesa");
+        env.put("MESA_GL_VERSION_OVERRIDE", "3.3");
         env.put("PATH", rt + "/opt/wine/bin:" + rt + "/usr/local/bin:" + rt + "/usr/bin:" + rt + "/bin:" + rt + "/wine/bin:/system/bin");
         env.put("MUGEN_RENDERER", mRendererMode != null ? mRendererMode : "gladio_vram");
         env.put("MUGEN_GAME_ROOT", mGameRoot != null ? mGameRoot : "");
@@ -1009,6 +1014,40 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         env.put("BOX86_DYNAREC_FASTNAN", "1");
         env.put("BOX86_DYNAREC_FASTROUND", "1");
         env.put("vblank_mode", "0");
+    }
+
+    private void ensureWineX11UnmanagedRegistry(File prefixDir) {
+        try {
+            File userReg = new File(prefixDir, "user.reg");
+            String text = "";
+            if (userReg.exists() && userReg.isFile() && userReg.length() > 0 && userReg.length() < 4 * 1024 * 1024) {
+                byte[] buf = new byte[(int) userReg.length()];
+                java.io.FileInputStream fis = new java.io.FileInputStream(userReg);
+                int r = fis.read(buf);
+                fis.close();
+                if (r > 0) text = new String(buf, 0, r, StandardCharsets.UTF_8);
+            }
+            if (text.isEmpty()) {
+                text = "WINE REGISTRY Version 2\n;; All keys relative to \\\\User\\\\S-1-5-21-0-0-0-1000\n\n";
+            }
+            if (text.contains("[Software\\\\Wine\\\\X11 Driver]")) {
+                String updated = text.replace("\"Managed\"=\"Y\"", "\"Managed\"=\"N\"")
+                        .replace("\"Decorated\"=\"Y\"", "\"Decorated\"=\"N\"");
+                if (!updated.equals(text)) {
+                    FileOutputStream fos = new FileOutputStream(userReg, false);
+                    fos.write(updated.getBytes(StandardCharsets.UTF_8));
+                    fos.close();
+                }
+            } else {
+                String block = "\n[Software\\\\Wine\\\\X11 Driver]\n"
+                        + "\"Decorated\"=\"N\"\n"
+                        + "\"Managed\"=\"N\"\n"
+                        + "\"UseTakeFocus\"=\"N\"\n";
+                FileOutputStream fos = new FileOutputStream(userReg, false);
+                fos.write((text + block).getBytes(StandardCharsets.UTF_8));
+                fos.close();
+            }
+        } catch (Throwable ignored) {}
     }
 
     private void forwardKeyToContainer(int androidKeyCode, int x11KeySym, int winScanCode, boolean pressed) {

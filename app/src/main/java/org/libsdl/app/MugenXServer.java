@@ -432,7 +432,8 @@ public class MugenXServer {
             cmd.add("-ac");
             cmd.add("-noreset");
             cmd.add("-nocursor");
-            cmd.add("-extension");
+            boolean hasMesaDri = new File(mRuntimeDir, "usr/lib/dri/swrast_dri.so").isFile();
+            cmd.add(hasMesaDri ? "+extension" : "-extension");
             cmd.add("GLX");
             cmd.add("-extension");
             cmd.add("MIT-SHM");
@@ -443,6 +444,10 @@ public class MugenXServer {
             env.put("MUGEN_ROOTFS", shortRt);
             env.put("TMPDIR", tmpDir.getAbsolutePath());
             env.put("LD_LIBRARY_PATH", libPath);
+            if (hasMesaDri) {
+                env.put("LIBGL_DRIVERS_PATH", rt + "/usr/lib/dri");
+                env.put("LIBGL_ALWAYS_SOFTWARE", "1");
+            }
             env.put("PATH", rt + "/usr/bin:" + rt + "/bin");
             File redirectSo = new File(mRuntimeDir, "usr/lib/libmugen_path_redirect.so");
             if (redirectSo.isFile()) {
@@ -577,6 +582,8 @@ public class MugenXServer {
             int totalBytes = (int) frameBytes;
             int sampleStep = Math.max(4, (totalBytes / 64) & ~3);
             boolean sawNonBlack = false;
+            long lastProbeMs = 0L;
+            int probeCount = 0;
 
             while (mRunning.get()) {
                 long frameStart = System.nanoTime();
@@ -590,6 +597,12 @@ public class MugenXServer {
                             logDiag("Xvfb first non-black frame detected!");
                             break;
                         }
+                    }
+                    long nowMs = System.currentTimeMillis();
+                    if (!sawNonBlack && probeCount < 6 && nowMs - lastProbeMs >= 2500L) {
+                        lastProbeMs = nowMs;
+                        probeCount++;
+                        probeAndFixXvfbWindows();
                     }
                 }
                 if (sawNonBlack) {
@@ -609,6 +622,115 @@ public class MugenXServer {
             if (mRunning.get()) {
                 logDiag("Xvfb fb loop error: " + t.getClass().getSimpleName() + ": " + t.getMessage());
             }
+        }
+    }
+
+    private static int readLE16(byte[] b, int o) {
+        return (b[o] & 0xFF) | ((b[o + 1] & 0xFF) << 8);
+    }
+
+    private static int readLE32(byte[] b, int o) {
+        return (b[o] & 0xFF) | ((b[o + 1] & 0xFF) << 8)
+                | ((b[o + 2] & 0xFF) << 16) | ((b[o + 3] & 0xFF) << 24);
+    }
+
+    private static void writeLE32(byte[] b, int o, int v) {
+        b[o] = (byte) (v & 0xFF);
+        b[o + 1] = (byte) ((v >>> 8) & 0xFF);
+        b[o + 2] = (byte) ((v >>> 16) & 0xFF);
+        b[o + 3] = (byte) ((v >>> 24) & 0xFF);
+    }
+
+    private byte[] readX11Reply(DataInputStream in) throws IOException {
+        byte[] rep = new byte[32];
+        for (int tries = 0; tries < 12; tries++) {
+            in.readFully(rep);
+            if (rep[0] == 1) {
+                int extraBytes = readLE32(rep, 4) * 4;
+                if (extraBytes <= 0) return rep;
+                byte[] full = new byte[32 + extraBytes];
+                System.arraycopy(rep, 0, full, 0, 32);
+                in.readFully(full, 32, extraBytes);
+                return full;
+            }
+            if (rep[0] == 0) return null;
+        }
+        return null;
+    }
+
+    private void probeAndFixXvfbWindows() {
+        Socket sock = null;
+        try {
+            sock = new Socket("127.0.0.1", 6000 + mDisplayNumber);
+            sock.setSoTimeout(1500);
+            BufferedOutputStream out = new BufferedOutputStream(sock.getOutputStream(), 1024);
+            DataInputStream in = new DataInputStream(new BufferedInputStream(sock.getInputStream(), 4096));
+
+            out.write(new byte[]{ 'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+            out.flush();
+            byte[] hdr = new byte[8];
+            in.readFully(hdr);
+            if (hdr[0] != 1) return;
+            byte[] setup = new byte[readLE16(hdr, 6) * 4];
+            in.readFully(setup);
+            int vendorPad = (readLE16(setup, 16) + 3) & ~3;
+            int numFormats = setup[21] & 0xFF;
+            int screenOff = 32 + vendorPad + numFormats * 8;
+            if (screenOff + 4 > setup.length) return;
+            int rootWid = readLE32(setup, screenOff);
+
+            byte[] qt = new byte[]{ 15, 0, 2, 0, 0, 0, 0, 0 };
+            writeLE32(qt, 4, rootWid);
+            out.write(qt);
+            out.flush();
+            byte[] qtRep = readX11Reply(in);
+            if (qtRep == null) return;
+            int nChildren = Math.min(12, readLE16(qtRep, 16));
+            if (nChildren == 0) {
+                logDiag("Xvfb Probe: root=0x" + Integer.toHexString(rootWid) + " children=0");
+                return;
+            }
+            for (int i = 0; i < nChildren && 32 + i * 4 + 4 <= qtRep.length; i++) {
+                int cid = readLE32(qtRep, 32 + i * 4);
+                byte[] gg = new byte[]{ 14, 0, 2, 0, 0, 0, 0, 0 };
+                writeLE32(gg, 4, cid);
+                out.write(gg);
+                out.flush();
+                byte[] ggRep = readX11Reply(in);
+                if (ggRep == null) continue;
+                int wx = (short) readLE16(ggRep, 12);
+                int wy = (short) readLE16(ggRep, 14);
+                int ww = readLE16(ggRep, 16);
+                int wh = readLE16(ggRep, 18);
+
+                byte[] ga = new byte[]{ 3, 0, 2, 0, 0, 0, 0, 0 };
+                writeLE32(ga, 4, cid);
+                out.write(ga);
+                out.flush();
+                byte[] gaRep = readX11Reply(in);
+                int mapState = (gaRep != null) ? (gaRep[26] & 0xFF) : -1;
+                logDiag("Xvfb Win 0x" + Integer.toHexString(cid) + " " + ww + "x" + wh
+                        + " @" + wx + "," + wy + " map=" + mapState);
+
+                if (ww >= 320 && wh >= 200 && (mapState != 2 || wx != 0 || wy != 0)) {
+                    byte[] cfg = new byte[20];
+                    cfg[0] = 12; cfg[2] = 5;
+                    writeLE32(cfg, 4, cid);
+                    cfg[8] = 0x03; // X=0, Y=0
+                    out.write(cfg);
+                    byte[] mp = new byte[]{ 8, 0, 2, 0, 0, 0, 0, 0 };
+                    writeLE32(mp, 4, cid);
+                    out.write(mp);
+                    byte[] foc = new byte[]{ 42, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+                    writeLE32(foc, 4, cid);
+                    out.write(foc);
+                    out.flush();
+                    logDiag("Xvfb AutoMap+Focus 0x" + Integer.toHexString(cid));
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (sock != null) { try { sock.close(); } catch (Throwable ignored) {} }
         }
     }
 
