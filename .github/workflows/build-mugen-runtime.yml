@@ -163,8 +163,10 @@ jobs:
                 base=$(basename "$item")
                 case "$base" in
                   ld-linux-aarch64.so*|libc.so*|libm.so*|libdl.so*|libpthread.so*|librt.so*|libresolv.so*|libnss_*|libanl.so*|libutil.so*|libgcc_s.so*|libstdc++.so*|libz.so*)
-                    cp -a "$item" "$STAGE/lib/"
-                    ln -sf "../lib/$base" "$STAGE/usr/lib/$base"
+                    if [[ -f "$item" ]]; then
+                      cp -L "$item" "$STAGE/lib/$base"
+                      chmod 0755 "$STAGE/lib/$base"
+                    fi
                     ;;
                   *)
                     cp -a "$item" "$STAGE/usr/lib/xvfb/"
@@ -177,7 +179,7 @@ jobs:
             LD64_SRC=$(find work/arm64-root -name "ld-linux-aarch64.so.1" | head -n 1 || true)
             if [[ -n "$LD64_SRC" ]]; then
               cp -aL "$LD64_SRC" "$STAGE/lib/ld-linux-aarch64.so.1"
-              ln -sf "../lib/ld-linux-aarch64.so.1" "$STAGE/usr/lib/ld-linux-aarch64.so.1"
+              chmod 0755 "$STAGE/lib/ld-linux-aarch64.so.1"
             fi
           fi
           for lds in "$STAGE/usr/lib/libc.so" "$STAGE/lib/libc.so" "$STAGE/usr/lib/libm.so" "$STAGE/lib/libm.so" "$STAGE/usr/lib/libpthread.so" "$STAGE/lib/libpthread.so"; do
@@ -1266,13 +1268,20 @@ jobs:
           rm -f "$STAGE/tmp/.X99-lock" "$STAGE/tmp/.tX99-lock" "$STAGE/var/lib/xkb/server-99.xkm"
           QEMU_BIN=$(command -v qemu-aarch64-static || command -v qemu-aarch64)
 
-          MUGEN_ROOTFS="$NEW_PREFIX" \
-          TMPDIR="$NEW_PREFIX/tmp" \
-          LD_PRELOAD="$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
-          LD_LIBRARY_PATH="$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" \
-          "$QEMU_BIN" "$NEW_PREFIX/$LD_REL" \
-            --library-path "$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" \
-            "$NEW_PREFIX/usr/bin/pulseaudio" --version
+          ls -la "$NEW_PREFIX/lib/libc.so"* "$NEW_PREFIX/lib/ld-linux"* || true
+          if ! MUGEN_ROOTFS="$NEW_PREFIX" \
+            TMPDIR="$NEW_PREFIX/tmp" \
+            LD_PRELOAD="$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
+            LD_LIBRARY_PATH="$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib" \
+            "$QEMU_BIN" "$NEW_PREFIX/$LD_REL" \
+              --library-path "$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib" \
+              "$NEW_PREFIX/usr/bin/pulseaudio" --version; then
+            echo "==> pulseaudio smoke failed, dumping LD_DEBUG=libs:"
+            LD_DEBUG=libs "$QEMU_BIN" "$NEW_PREFIX/$LD_REL" \
+              --library-path "$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib" \
+              "$NEW_PREFIX/usr/bin/pulseaudio" --version 2>&1 | head -n 80 || true
+            exit 1
+          fi
 
           MUGEN_ROOTFS="$NEW_PREFIX" \
           TMPDIR="$NEW_PREFIX/tmp" \
@@ -1365,8 +1374,10 @@ jobs:
                 base=$(basename "$item")
                 case "$base" in
                   ld-linux-armhf.so*|libc.so*|libm.so*|libdl.so*|libpthread.so*|librt.so*|libresolv.so*|libnss_*|libanl.so*|libutil.so*|libgcc_s.so*|libstdc++.so*|libz.so*)
-                    cp -a "$item" "$STAGE32/lib/"
-                    ln -sf "../lib/$base" "$STAGE32/usr/lib/$base"
+                    if [[ -f "$item" ]]; then
+                      cp -L "$item" "$STAGE32/lib/$base"
+                      chmod 0755 "$STAGE32/lib/$base"
+                    fi
                     ;;
                   *)
                     cp -a "$item" "$STAGE32/usr/lib/xvfb/"
@@ -1379,7 +1390,7 @@ jobs:
             LD32_SRC=$(find work/arm32-root -name "ld-linux-armhf.so.3" | head -n 1 || true)
             if [[ -n "$LD32_SRC" ]]; then
               cp -aL "$LD32_SRC" "$STAGE32/lib/ld-linux-armhf.so.3"
-              ln -sf "../lib/ld-linux-armhf.so.3" "$STAGE32/usr/lib/ld-linux-armhf.so.3"
+              chmod 0755 "$STAGE32/lib/ld-linux-armhf.so.3"
             fi
           fi
           for lds in "$STAGE32/usr/lib/libc.so" "$STAGE32/lib/libc.so" "$STAGE32/usr/lib/libm.so" "$STAGE32/lib/libm.so"; do
@@ -1548,13 +1559,18 @@ jobs:
           mkdir -p "$STAGE32/tmp/xvfb_smoke32" "$STAGE32/var/lib/xkb" "$STAGE32/var/tmp"
           QEMU32_BIN=$(command -v qemu-arm-static || command -v qemu-arm || true)
           if [[ -n "$QEMU32_BIN" ]]; then
-            MUGEN_ROOTFS="$NEW_PREFIX" \
-            TMPDIR="$NEW_PREFIX/tmp" \
-            LD_PRELOAD="$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
-            LD_LIBRARY_PATH="$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" \
-            "$QEMU32_BIN" "$NEW_PREFIX/$LD32_REL" \
-              --library-path "$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" \
-              "$NEW_PREFIX/usr/bin/pulseaudio" --version
+            if ! MUGEN_ROOTFS="$NEW_PREFIX" \
+              TMPDIR="$NEW_PREFIX/tmp" \
+              LD_PRELOAD="$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
+              LD_LIBRARY_PATH="$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib" \
+              "$QEMU32_BIN" "$NEW_PREFIX/$LD32_REL" \
+                --library-path "$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib" \
+                "$NEW_PREFIX/usr/bin/pulseaudio" --version; then
+              LD_DEBUG=libs "$QEMU32_BIN" "$NEW_PREFIX/$LD32_REL" \
+                --library-path "$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib" \
+                "$NEW_PREFIX/usr/bin/pulseaudio" --version 2>&1 | head -n 80 || true
+              exit 1
+            fi
 
             MUGEN_ROOTFS="$NEW_PREFIX" \
             TMPDIR="$NEW_PREFIX/tmp" \
