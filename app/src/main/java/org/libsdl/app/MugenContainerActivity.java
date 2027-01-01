@@ -969,57 +969,82 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         return sb.toString();
     }
 
-    private void showLiveDiagnosticDialog() {
-        if (isFinishing()) return;
-        final String fullText = buildFullHistoryReport(0);
-        ScrollView sv = new ScrollView(this);
-        TextView tv = new TextView(this);
-        tv.setText(fullText);
-        tv.setTextColor(0xFFE2E8F0);
-        tv.setTextSize(10f);
-        tv.setTypeface(Typeface.MONOSPACE);
-        tv.setBackgroundColor(0xFF0F172A);
-        tv.setPadding(24, 20, 24, 20);
-        tv.setTextIsSelectable(true);
-        sv.addView(tv);
+    private AlertDialog mLiveLogDialog;
+    private boolean mLoadingLogDialog = false;
 
-        new AlertDialog.Builder(this)
-                .setTitle(MugenCoreEngine.L("🔍 MUGEN 全量日志（含闪退历史）"))
-                .setView(sv)
-                .setNeutralButton(MugenCoreEngine.L("📋 复制全部"), (d, w) -> {
-                    try {
-                        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-                        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("mugen_full_log", fullText));
-                        Toast.makeText(this, MugenCoreEngine.L("全量日志已复制到剪贴板"), Toast.LENGTH_SHORT).show();
-                    } catch (Throwable ignored) {}
-                })
-                .setNegativeButton(MugenCoreEngine.L("💾 导出/清空"), (d, w) -> {
-                    new AlertDialog.Builder(this)
-                            .setTitle(MugenCoreEngine.L("日志管理"))
-                            .setItems(new String[]{
-                                    MugenCoreEngine.L("💾 导出到 Download/ikemen_mugen_full.log"),
-                                    MugenCoreEngine.L("🗑️ 手动清空历史日志")
-                            }, (d2, which) -> {
-                                if (which == 0) {
-                                    try {
-                                        File dl = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS);
-                                        if (!dl.exists()) dl.mkdirs();
-                                        File out = new File(dl, "ikemen_mugen_full.log");
-                                        FileOutputStream fos = new FileOutputStream(out, false);
-                                        fos.write(fullText.getBytes(StandardCharsets.UTF_8));
-                                        fos.close();
-                                        Toast.makeText(this, MugenCoreEngine.L("已导出至 ") + out.getAbsolutePath(), Toast.LENGTH_LONG).show();
-                                    } catch (Throwable t) {
-                                        Toast.makeText(this, MugenCoreEngine.L("导出失败: ") + t.getMessage(), Toast.LENGTH_LONG).show();
-                                    }
-                                } else {
-                                    getHistoryLogFile().delete();
-                                    Toast.makeText(this, MugenCoreEngine.L("历史日志已清空"), Toast.LENGTH_SHORT).show();
-                                }
-                            }).show();
-                })
-                .setPositiveButton(MugenCoreEngine.L("继续运行"), null)
-                .show();
+    private void showLiveDiagnosticDialog() {
+        if (isFinishing() || mLoadingLogDialog) return;
+        if (mLiveLogDialog != null && mLiveLogDialog.isShowing()) return;
+        mLoadingLogDialog = true;
+
+        new Thread(() -> {
+            final String fullText = buildFullHistoryReport(0);
+            final int maxPreview = 64 * 1024;
+            final String previewText = fullText.length() > maxPreview
+                    ? "...(预览仅显示末尾 64KB，点击「复制全部/导出」获取完整日志)...\n"
+                            + fullText.substring(fullText.length() - maxPreview)
+                    : fullText;
+
+            runOnUiThread(() -> {
+                mLoadingLogDialog = false;
+                if (isFinishing()) return;
+                if (mLiveLogDialog != null && mLiveLogDialog.isShowing()) return;
+
+                ScrollView sv = new ScrollView(this);
+                TextView tv = new TextView(this);
+                tv.setText(previewText);
+                tv.setTextColor(0xFFE2E8F0);
+                tv.setTextSize(10f);
+                tv.setTypeface(Typeface.MONOSPACE);
+                tv.setBackgroundColor(0xFF0F172A);
+                tv.setPadding(24, 20, 24, 20);
+                tv.setTextIsSelectable(false);
+                sv.addView(tv);
+
+                AlertDialog dlg = new AlertDialog.Builder(this)
+                        .setTitle(MugenCoreEngine.L("🔍 MUGEN 全量日志（含闪退历史）"))
+                        .setView(sv)
+                        .setNeutralButton(MugenCoreEngine.L("📋 复制全部"), (d, w) -> {
+                            try {
+                                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                                if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("mugen_full_log", fullText));
+                                Toast.makeText(this, MugenCoreEngine.L("全量日志已复制到剪贴板"), Toast.LENGTH_SHORT).show();
+                            } catch (Throwable ignored) {}
+                        })
+                        .setNegativeButton(MugenCoreEngine.L("💾 导出/清空"), (d, w) -> {
+                            new AlertDialog.Builder(this)
+                                    .setTitle(MugenCoreEngine.L("日志管理"))
+                                    .setItems(new String[]{
+                                            MugenCoreEngine.L("💾 导出到 Download/ikemen_mugen_full.log"),
+                                            MugenCoreEngine.L("🗑️ 手动清空历史日志")
+                                    }, (d2, which) -> {
+                                        if (which == 0) {
+                                            new Thread(() -> {
+                                                try {
+                                                    File dl = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS);
+                                                    if (!dl.exists()) dl.mkdirs();
+                                                    File out = new File(dl, "ikemen_mugen_full.log");
+                                                    FileOutputStream fos = new FileOutputStream(out, false);
+                                                    fos.write(fullText.getBytes(StandardCharsets.UTF_8));
+                                                    fos.close();
+                                                    runOnUiThread(() -> Toast.makeText(this, MugenCoreEngine.L("已导出至 ") + out.getAbsolutePath(), Toast.LENGTH_LONG).show());
+                                                } catch (Throwable t) {
+                                                    runOnUiThread(() -> Toast.makeText(this, MugenCoreEngine.L("导出失败: ") + t.getMessage(), Toast.LENGTH_LONG).show());
+                                                }
+                                            }).start();
+                                        } else {
+                                            getHistoryLogFile().delete();
+                                            Toast.makeText(this, MugenCoreEngine.L("历史日志已清空"), Toast.LENGTH_SHORT).show();
+                                        }
+                                    }).show();
+                        })
+                        .setPositiveButton(MugenCoreEngine.L("继续运行"), null)
+                        .create();
+                dlg.setOnDismissListener(d -> mLiveLogDialog = null);
+                mLiveLogDialog = dlg;
+                dlg.show();
+            });
+        }, "mugen-log-loader").start();
     }
 
     private void setupFloatingLogButton() {
@@ -1188,7 +1213,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             env.put("WINESERVER", wineServerElf.getAbsolutePath());
         }
         env.put("WINEDLLPATH", is64 ? (rt + "/opt/wine/lib/wine") : (rt + "/wine/lib/wine"));
-        env.put("WINEDEBUG", "-all,err+module,err+process,err+exec,err+wow,err+ntdll,err+loaddll,err+x11drv,warn+x11drv,err+ddraw,err+d3d,err+wgl,err+gdi,err+pulse,warn+pulse,err+mmdevapi,err+dsound");
+        env.put("WINEDEBUG", "-all,err+module,err+process,err+exec,err+wow,err+ntdll,err+loaddll,err+x11drv,warn+x11drv,err+ddraw,err+d3d,err+wgl,err+gdi,err+pulse,warn+pulse,err+mmdevapi,warn+mmdevapi,err+dsound,warn+dsound");
         env.put("WINEDLLOVERRIDES", isDirectxDdrawMode()
                 ? "mscoree,mshtml=;ddraw=n,b"
                 : "mscoree,mshtml=");
@@ -1221,7 +1246,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         }
         env.put("LIBGL_DRIVERS_PATH", rt + "/usr/lib/dri");
         env.put("LIBGL_ALWAYS_SOFTWARE", "1");
-        env.put("LIBGL_ALWAYS_INDIRECT", "1");
+        env.put("LIBGL_ALWAYS_INDIRECT", "0");
         env.put("GALLIUM_DRIVER", "llvmpipe");
         env.put("__GLX_VENDOR_LIBRARY_NAME", "mesa");
         env.put("MESA_GL_VERSION_OVERRIDE", "3.3");
@@ -1269,15 +1294,21 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             }
             String updated = text;
             if (updated.contains("[Software\\\\Wine\\\\X11 Driver]")) {
-                updated = updated.replace("\"Managed\"=\"Y\"", "\"Managed\"=\"N\"")
+                updated = updated.replace("\"Managed\"=\"N\"", "\"Managed\"=\"Y\"")
                         .replace("\"Decorated\"=\"Y\"", "\"Decorated\"=\"N\"");
             } else {
                 updated = updated + "\n[Software\\\\Wine\\\\X11 Driver]\n"
                         + "\"Decorated\"=\"N\"\n"
-                        + "\"Managed\"=\"N\"\n"
+                        + "\"Managed\"=\"Y\"\n"
                         + "\"UseTakeFocus\"=\"N\"\n";
             }
-            if (!updated.contains("[Software\\\\Wine\\\\Drivers]")) {
+            if (updated.contains("[Software\\\\Wine\\\\Drivers]")) {
+                if (updated.matches("(?s).*\\[Software\\\\\\\\Wine\\\\\\\\Drivers\\][^\\[]*\"Audio\"=\"[^\"]*\".*")) {
+                    updated = updated.replaceAll("(?m)^\"Audio\"=\"[^\"]*\"$", "\"Audio\"=\"pulse\"");
+                } else {
+                    updated = updated.replace("[Software\\\\Wine\\\\Drivers]", "[Software\\\\Wine\\\\Drivers]\n\"Audio\"=\"pulse\"");
+                }
+            } else {
                 updated = updated + "\n[Software\\\\Wine\\\\Drivers]\n"
                         + "\"Audio\"=\"pulse\"\n";
             }
