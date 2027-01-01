@@ -1612,6 +1612,14 @@ jobs:
           WINE_EXEC_RC=0
           rm -rf "$STAGE/tmp/smoke_prefix64"
           mkdir -p "$STAGE/tmp/smoke_prefix64"
+          # 先在 x86_64 runner 原生秒级完成 smoke_prefix64 初始化（避免双重模拟下 wine.inf 逐个注册耗时 >3 分钟）
+          # 随后用 QEMU ARM64 + ld-linux + Box64 实跑 wine cmd /c 验证 ntdll/guest库/wineserver/kernel32/cmd 全链路
+          DISPLAY="" \
+          WINEPREFIX="$NEW_PREFIX/tmp/smoke_prefix64" \
+          WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe,services.exe,winedevice.exe,plugplay.exe,explorer.exe,winevulkan=" \
+          WINEDEBUG="-all" \
+          timeout -k 5s 60s "$NEW_PREFIX/opt/wine/bin/wine" wineboot --init >/dev/null 2>&1 || true
+          WINEPREFIX="$NEW_PREFIX/tmp/smoke_prefix64" "$NEW_PREFIX/opt/wine/bin/wineserver" -k >/dev/null 2>&1 || true
           MUGEN_ROOTFS="$NEW_PREFIX" \
           TMPDIR="$NEW_PREFIX/tmp" \
           DISPLAY="" \
@@ -1622,7 +1630,7 @@ jobs:
           BOX64_LD_PRELOAD="" \
           BOX64_DYNAREC="0" \
           BOX64_NOBANNER="1" \
-          timeout -k 5s 180s "$QEMU_BIN" \
+          timeout -k 5s 300s "$QEMU_BIN" \
             -E "LD_PRELOAD=$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
             -E "LD_LIBRARY_PATH=$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
             -E "PATH=$NEW_PREFIX/opt/wine/bin:$NEW_PREFIX/usr/local/bin:$NEW_PREFIX/usr/bin:$NEW_PREFIX/bin" \
@@ -2143,7 +2151,7 @@ jobs:
             BOX86_LD_PRELOAD="" \
             BOX86_DYNAREC="0" \
             BOX86_NOBANNER="1" \
-            timeout -k 5s 180s "$QEMU32_BIN" \
+            timeout -k 5s 300s "$QEMU32_BIN" \
               -E "LD_PRELOAD=$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
               -E "LD_LIBRARY_PATH=$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
               -E "PATH=$NEW_PREFIX/wine/bin:$NEW_PREFIX/bin:$NEW_PREFIX/usr/bin" \
