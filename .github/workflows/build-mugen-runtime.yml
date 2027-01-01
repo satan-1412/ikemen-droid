@@ -1554,7 +1554,7 @@ jobs:
           timeout 25s "$QEMU_BIN" \
             -E "LD_PRELOAD=$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
             -E "LD_LIBRARY_PATH=$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
-            -E "PATH=$NEW_PREFIX/opt/wine/bin:$NEW_PREFIX/usr/local/bin:$NEW_PREFIX/usr/bin:$NEW_PREFIX/bin:/usr/bin:/bin" \
+            -E "PATH=$NEW_PREFIX/opt/wine/bin:$NEW_PREFIX/usr/local/bin:$NEW_PREFIX/usr/bin:$NEW_PREFIX/bin" \
             "$NEW_PREFIX/$LD_REL" \
             --library-path "$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
             "$NEW_PREFIX/usr/local/bin/box64" "$NEW_PREFIX/opt/wine/bin/wine" --version \
@@ -1570,12 +1570,12 @@ jobs:
             echo "::error::QEMU ARM64 Xvfb smoke test FAILED!"
             exit 1
           fi
-          if grep -Eq "GLIBC_.*not found|cannot open shared object file|version .* not found" work/wine_smoke.log; then
+          if grep -v "from LD_PRELOAD cannot be preloaded" work/wine_smoke.log | grep -Eq "GLIBC_.*not found|error while loading shared libraries|version .* not found"; then
             echo "::error::QEMU ARM64 Box64/Wine smoke test hit glibc/shared library error!"
             exit 1
           fi
-          if ! grep -qi "wine-" work/wine_smoke.log; then
-            echo "::error::QEMU ARM64 Box64/Wine smoke test did not print wine version!"
+          if [[ "$WINE_SMOKE_RC" != "0" ]] || ! grep -qi "wine-" work/wine_smoke.log; then
+            echo "::error::QEMU ARM64 Box64/Wine smoke test failed (rc=$WINE_SMOKE_RC) or did not print wine version!"
             exit 1
           fi
           echo "==> ALL QEMU ARM64 smoke tests PASSED!"
@@ -1987,13 +1987,14 @@ jobs:
             timeout 25s "$QEMU32_BIN" \
               -E "LD_PRELOAD=$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
               -E "LD_LIBRARY_PATH=$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
+              -E "PATH=$NEW_PREFIX/wine/bin:$NEW_PREFIX/bin:$NEW_PREFIX/usr/bin" \
               "$NEW_PREFIX/$LD32_REL" \
               --library-path "$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
               "$NEW_PREFIX/bin/box86" "$NEW_PREFIX/wine/bin/wine" --version \
               > work/wine32_smoke.log 2>&1 || WINE32_SMOKE_RC=$?
             echo "--- Box86 + Wine32 QEMU smoke log (rc=$WINE32_SMOKE_RC) ---"
             cat work/wine32_smoke.log || true
-            if grep -Eq "GLIBC_.*not found|cannot open shared object file|version .* not found" work/wine32_smoke.log; then
+            if grep -v "from LD_PRELOAD cannot be preloaded" work/wine32_smoke.log | grep -Eq "GLIBC_.*not found|error while loading shared libraries|version .* not found"; then
               echo "::error::QEMU ARM32 Box86/Wine32 smoke test hit glibc/shared library error!"
               sudo rm -rf "$NEW_PREFIX"
               exit 1
