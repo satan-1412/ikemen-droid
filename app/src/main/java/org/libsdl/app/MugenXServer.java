@@ -522,16 +522,7 @@ public class MugenXServer {
 
             mUsingNativeXvfb = true;
             mRunning.set(true);
-            logDiag("Native Xvfb ready on 127.0.0.1:" + (6000 + mDisplayNumber));
-
-            mXvfbWmThread = new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    xvfbWindowManagerLoop();
-                }
-            }, "MugenXvfbWM");
-            mXvfbWmThread.setDaemon(true);
-            mXvfbWmThread.start();
+            logDiag("Native Xvfb ready on 127.0.0.1:" + (6000 + mDisplayNumber) + " (WM passthrough)");
 
             mXvfbFbThread = new Thread(new Runnable() {
                 @Override
@@ -981,10 +972,8 @@ public class MugenXServer {
                 }
                 return;
             }
-            int bestCid = 0;
-            int bestArea = 0;
-            int fallbackUnmappedCid = 0;
-            int hiddenTinyCount = 0;
+            int focusCid = 0;
+            int focusArea = 0;
             StringBuilder sigSb = new StringBuilder();
             List<String> winLines = new ArrayList<>();
 
@@ -1008,36 +997,22 @@ public class MugenXServer {
                 byte[] gaRep = readX11Reply(in);
                 int mapState = (gaRep != null) ? (gaRep[26] & 0xFF) : -1;
 
-                if (ww >= 4 || wh >= 4 || mapState != 0) {
-                    int subCount = 0;
-                    byte[] subQt = new byte[]{ 15, 0, 2, 0, 0, 0, 0, 0 };
-                    writeLE32(subQt, 4, cid);
-                    out.write(subQt);
-                    out.flush();
-                    byte[] subRep = readX11Reply(in);
-                    if (subRep != null) subCount = readLE16(subRep, 16);
-
-                    String line = "Xvfb Win 0x" + Integer.toHexString(cid) + " " + ww + "x" + wh
-                            + " @" + wx + "," + wy + " map=" + mapState + " sub=" + subCount;
-                    winLines.add(line);
-                    sigSb.append(cid).append(':').append(ww).append('x').append(wh)
-                         .append('@').append(wx).append(',').append(wy)
-                         .append('m').append(mapState).append('s').append(subCount).append(';');
-                } else {
-                    hiddenTinyCount++;
+                if (winLines.size() < 20) {
+                    winLines.add("Xvfb Win 0x" + Integer.toHexString(cid) + " " + ww + "x" + wh
+                            + " @" + wx + "," + wy + " map=" + mapState);
                 }
+                sigSb.append(cid).append(':').append(ww).append('x').append(wh)
+                     .append('m').append(mapState).append(';');
 
-                if (ww >= 320 && wh >= 200) {
+                if (mapState == 2 && ww >= 320 && wh >= 200) {
                     int area = ww * wh;
-                    if (area >= bestArea) {
-                        bestArea = area;
-                        bestCid = cid;
+                    if (area >= focusArea) {
+                        focusArea = area;
+                        focusCid = cid;
                     }
-                } else if (ww >= 4 && wh >= 16 && mapState == 0) {
-                    fallbackUnmappedCid = cid;
                 }
             }
-            sigSb.append("tot=").append(totalChildren).append("tiny=").append(hiddenTinyCount);
+            sigSb.append("tot=").append(totalChildren);
             String sig = sigSb.toString();
             boolean changed = !sig.equals(mLastProbeSignature);
             if (changed) {
@@ -1048,29 +1023,14 @@ public class MugenXServer {
             }
             if (changed || (mSameProbeRepeatCount % 10 == 0)) {
                 for (String wl : winLines) logDiag(wl);
-                logDiag("Xvfb Probe #" + probeIndex + ": total=" + totalChildren + " tinyHidden=" + hiddenTinyCount);
+                logDiag("Xvfb Probe #" + probeIndex + ": total=" + totalChildren);
             }
 
-            int targetCid = bestCid;
-            if (targetCid == 0 && fallbackUnmappedCid != 0 && probeIndex >= 5 && (probeIndex % 5 == 0)) {
-                targetCid = fallbackUnmappedCid;
-            }
-            if (targetCid != 0) {
-                // ConfigureWindow: X=0, Y=0, StackMode=Above(0) -> mask=0x0043 (24 bytes = 6 words)
-                byte[] cfg = new byte[24];
-                cfg[0] = 12; cfg[2] = 6;
-                writeLE32(cfg, 4, targetCid);
-                cfg[8] = 0x43;
-                out.write(cfg);
-                byte[] mp = new byte[]{ 8, 0, 2, 0, 0, 0, 0, 0 };
-                writeLE32(mp, 4, targetCid);
-                out.write(mp);
+            if (focusCid != 0) {
                 byte[] foc = new byte[]{ 42, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-                writeLE32(foc, 4, targetCid);
+                writeLE32(foc, 4, focusCid);
                 out.write(foc);
                 out.flush();
-                logDiag("Xvfb AutoMap+Raise+Focus 0x" + Integer.toHexString(targetCid)
-                        + (targetCid == bestCid ? " (main)" : " (wake)"));
             }
         } catch (Throwable ignored) {
         } finally {

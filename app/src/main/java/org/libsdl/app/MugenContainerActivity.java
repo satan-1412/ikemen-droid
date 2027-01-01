@@ -102,6 +102,8 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
     private volatile int mPulseNativePort = 4713;
     private volatile int mPulseSimplePort = 4712;
     private volatile String mAudioDiagStatus = "not_started";
+    private volatile String mPulseErrTail = "";
+    private volatile String mRenderCfgStatus = "not_checked";
 
     public static boolean isAliveInstance() {
         MugenContainerActivity act = sActiveInstance;
@@ -335,7 +337,9 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         boolean useOpenGL = "opengl_11".equals(mRendererMode) || "vortek_vk".equals(mRendererMode);
         boolean keepCfg = "keep_cfg".equals(mRendererMode);
 
-        if (!keepCfg) {
+        if (keepCfg) {
+            mRenderCfgStatus = "keep_cfg";
+        } else {
             String targetRender = useDdraw ? "DirectX" : (useOpenGL ? "OpenGL" : "System");
             try {
                 File cfg = new File(mGameRoot, "data/mugen.cfg");
@@ -352,10 +356,19 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                             FileOutputStream fos = new FileOutputStream(cfg, false);
                             fos.write(patched.getBytes(StandardCharsets.UTF_8));
                             fos.close();
+                            mRenderCfgStatus = targetRender + "(patched)";
+                        } else {
+                            mRenderCfgStatus = targetRender + "(already_set)";
                         }
+                    } else {
+                        mRenderCfgStatus = targetRender + "(cfg_empty)";
                     }
+                } else {
+                    mRenderCfgStatus = targetRender + "(cfg_missing)";
                 }
-            } catch (Throwable ignored) {}
+            } catch (Throwable t) {
+                mRenderCfgStatus = targetRender + "(err:" + t.getMessage() + ")";
+            }
         }
 
         File src = new File(rtDir, "ddraw/ddraw.dll");
@@ -938,8 +951,12 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         StringBuilder sb = new StringBuilder();
         sb.append("=== CURRENT LIVE STATE ===\n");
         sb.append("EXE: ").append(mExePath).append(" | Renderer: ").append(mRendererMode)
+          .append(" [").append(mRenderCfgStatus).append("]")
           .append(" | ExitCode: ").append(curExitCode)
           .append(" | Audio: ").append(mAudioDiagStatus).append("\n");
+        if (mPulseErrTail != null && !mPulseErrTail.isEmpty()) {
+            sb.append("  PulseLog: ").append(mPulseErrTail).append("\n");
+        }
         if (mXServer != null) sb.append(mXServer.getDiagnosticSummary());
         sb.append("--- Current mugen_runtime.log ---\n").append(readFullTextFile(mLiveLogFile, 256 * 1024));
         if (mGameRoot != null && !mGameRoot.isEmpty()) {
@@ -1204,7 +1221,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         }
         env.put("LIBGL_DRIVERS_PATH", rt + "/usr/lib/dri");
         env.put("LIBGL_ALWAYS_SOFTWARE", "1");
-        env.put("LIBGL_ALWAYS_INDIRECT", "0");
+        env.put("LIBGL_ALWAYS_INDIRECT", "1");
         env.put("GALLIUM_DRIVER", "llvmpipe");
         env.put("__GLX_VENDOR_LIBRARY_NAME", "mesa");
         env.put("MESA_GL_VERSION_OVERRIDE", "3.3");
@@ -1252,12 +1269,12 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             }
             String updated = text;
             if (updated.contains("[Software\\\\Wine\\\\X11 Driver]")) {
-                updated = updated.replace("\"Managed\"=\"N\"", "\"Managed\"=\"Y\"")
+                updated = updated.replace("\"Managed\"=\"Y\"", "\"Managed\"=\"N\"")
                         .replace("\"Decorated\"=\"Y\"", "\"Decorated\"=\"N\"");
             } else {
                 updated = updated + "\n[Software\\\\Wine\\\\X11 Driver]\n"
                         + "\"Decorated\"=\"N\"\n"
-                        + "\"Managed\"=\"Y\"\n"
+                        + "\"Managed\"=\"N\"\n"
                         + "\"UseTakeFocus\"=\"N\"\n";
             }
             if (!updated.contains("[Software\\\\Wine\\\\Drivers]")) {
@@ -1576,7 +1593,6 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             pCmd.add(libPath);
             pCmd.add(paBin.getAbsolutePath());
             pCmd.add("--daemonize=no");
-            pCmd.add("--enable-shm=no");
             pCmd.add("--exit-idle-time=-1");
             pCmd.add("--disallow-exit");
             pCmd.add("--log-target=stderr");
@@ -1608,15 +1624,24 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                 env.put("LD_PRELOAD", redirectSo.getAbsolutePath());
             }
 
+            mPulseErrTail = "";
             final Process paProc = pb.start();
             mPulseProcess = paProc;
             Thread paLogDrain = new Thread(new Runnable() {
                 @Override
                 public void run() {
+                    StringBuilder sb = new StringBuilder();
+                    int lines = 0;
                     try (BufferedReader r = new BufferedReader(new InputStreamReader(paProc.getInputStream(), StandardCharsets.UTF_8))) {
                         String l;
                         while ((l = r.readLine()) != null) {
                             Log.d(TAG, "[PulseAudio] " + l);
+                            if (lines < 12) {
+                                if (sb.length() > 0) sb.append(" | ");
+                                sb.append(l);
+                                mPulseErrTail = sb.toString();
+                                lines++;
+                            }
                         }
                     } catch (Throwable ignored) {}
                 }
