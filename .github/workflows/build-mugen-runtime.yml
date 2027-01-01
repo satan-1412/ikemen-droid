@@ -371,6 +371,30 @@ jobs:
           fi
           ln -sf "../usr/local/bin/box64" "$STAGE/bin/box64"
 
+          # 3.1 补齐 Box64 模拟端 x86_64 基础运行库（解决 Wine ntdll.so 加载 libgcc_s.so.1 失败）
+          echo "==> Installing Box64 x86_64 guest libraries (libgcc_s / libstdc++ / libunwind)..."
+          mkdir -p "$STAGE/lib/x86_64-linux-gnu"
+          for x64so in libgcc_s.so.1 libstdc++.so.6 libunwind.so.8; do
+            if [[ ! -s "$STAGE/lib/x86_64-linux-gnu/$x64so" ]]; then
+              curl -fsSL --retry 3 "https://raw.githubusercontent.com/ptitSeb/box64/main/x64lib/$x64so"                 -o "$STAGE/lib/x86_64-linux-gnu/$x64so" 2>/dev/null || rm -f "$STAGE/lib/x86_64-linux-gnu/$x64so"
+            fi
+            if [[ ! -s "$STAGE/lib/x86_64-linux-gnu/$x64so" ]]; then
+              for hostdir in /lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu; do
+                if [[ -f "$hostdir/$x64so" ]]; then
+                  cp -L "$hostdir/$x64so" "$STAGE/lib/x86_64-linux-gnu/$x64so"
+                  break
+                fi
+              done
+            fi
+            if [[ -s "$STAGE/lib/x86_64-linux-gnu/$x64so" ]]; then
+              chmod 0755 "$STAGE/lib/x86_64-linux-gnu/$x64so"
+            fi
+          done
+          if [[ ! -s "$STAGE/lib/x86_64-linux-gnu/libgcc_s.so.1" ]] || ! file -b "$STAGE/lib/x86_64-linux-gnu/libgcc_s.so.1" | grep -q "x86-64"; then
+            echo "::error::Missing valid x86_64 libgcc_s.so.1 in $STAGE/lib/x86_64-linux-gnu!"
+            exit 1
+          fi
+
           # 4. 装入标准上游 Kron4ek Wine 10.0 WoW64（同时支持 32 位与原生 64 位改版 MUGEN）
           echo "==> Installing Kron4ek Wine WoW64 (32-bit + 64-bit MUGEN compatible)..."
           cp -a work/wine64/. "$STAGE/opt/wine/"
@@ -1304,7 +1328,28 @@ jobs:
             -o -iname "winscard.*" -o -iname "scarddlg.*" -o -iname "bthprops.*" -o -iname "bluetoothapis.*" \
             -o -iname "tapi32.*" -o -iname "rasapi32.*" -o -iname "rasdlg.*" \
             -o -iname "spoolss.*" -o -iname "localspl.*" -o -iname "printui.*" -o -iname "compstui.*" \
+            -o -iname "d3d8.*" -o -iname "d3dx9_*.*" \
+            -o -iname "*.dll16" -o -iname "*.drv16" -o -iname "*.exe16" -o -iname "*.vxd" \
+            -o -iname "*.cpl" -o -iname "*.scr" -o -iname "*.ax" -o -iname "*.tlb" \
           \) -delete 2>/dev/null || true
+          # 仅保留中/日/韩/英及 UTF-8 核心代码页，裁剪其余冷门 NLS 码表
+          if [[ -d "$WINE_ROOT/share/wine/nls" ]]; then
+            find "$WINE_ROOT/share/wine/nls" -maxdepth 1 -type f -name "c_*.nls" \
+              ! -name "c_037.nls" ! -name "c_437.nls" ! -name "c_850.nls" \
+              ! -name "c_932.nls" ! -name "c_936.nls" ! -name "c_949.nls" ! -name "c_950.nls" \
+              ! -name "c_1252.nls" ! -name "c_20127.nls" ! -name "c_28591.nls" ! -name "c_65001.nls" \
+              -delete 2>/dev/null || true
+          fi
+          # 精简 XKB 键盘布局（Xvfb 仅需标准美式/PC/控制键符号）
+          if [[ -d "$STAGE/usr/share/X11/xkb/symbols" ]]; then
+            find "$STAGE/usr/share/X11/xkb/symbols" -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} + 2>/dev/null || true
+            find "$STAGE/usr/share/X11/xkb/symbols" -maxdepth 1 -type f \
+              ! -name "us" ! -name "pc" ! -name "latin" ! -name "inet" ! -name "ctrl" \
+              ! -name "altwin" ! -name "capslock" ! -name "compose" ! -name "eurosign" \
+              ! -name "group" ! -name "keypad" ! -name "level3" ! -name "level5" \
+              ! -name "nbsp" ! -name "shift" ! -name "srvr_ctrl" ! -name "terminate" ! -name "empty" \
+              -delete 2>/dev/null || true
+          fi
           # 彻底清理 Wine 中的死符号链接（消除 wineg++(0) 等残余）
           find "$WINE_ROOT" -xtype l -delete 2>/dev/null || true
           # 剥离 Wine x86_64 ELF 与 Unix 侧 .so 调试符号
@@ -1543,12 +1588,13 @@ jobs:
           wait "$XVFB_PID" 2>/dev/null || true
           cat work/xvfb_smoke.log || true
 
-          # 严格断言 Box64 + Wine --version 必须成功输出 wine- 且零 GLIBC/缺库错误
+          # 严格断言 Box64 + Wine 既能输出版本，也能真实加载 ntdll.so 并执行 cmd /c（杜绝假绿）
           # 注意：LD_PRELOAD/LD_LIBRARY_PATH 必须通过 qemu -E 仅传给 ARM64 guest，绝不能传给宿主机 x86_64 的 timeout/qemu！
           WINE_SMOKE_RC=0
           MUGEN_ROOTFS="$NEW_PREFIX" \
           TMPDIR="$NEW_PREFIX/tmp" \
-          BOX64_LD_LIBRARY_PATH="$NEW_PREFIX/opt/wine/lib/wine/x86_64-unix:$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
+          BOX64_LD_LIBRARY_PATH="$NEW_PREFIX/opt/wine/lib/wine/x86_64-unix:$NEW_PREFIX/lib/x86_64-linux-gnu:$NEW_PREFIX/usr/lib/x86_64-linux-gnu" \
+          BOX64_LD_PRELOAD="" \
           BOX64_DYNAREC="0" \
           BOX64_NOBANNER="1" \
           timeout 25s "$QEMU_BIN" \
@@ -1559,30 +1605,81 @@ jobs:
             --library-path "$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
             "$NEW_PREFIX/usr/local/bin/box64" "$NEW_PREFIX/opt/wine/bin/wine" --version \
             > work/wine_smoke.log 2>&1 || WINE_SMOKE_RC=$?
-          echo "--- Box64 + Wine QEMU smoke log (rc=$WINE_SMOKE_RC) ---"
+          echo "--- Box64 + Wine --version QEMU smoke log (rc=$WINE_SMOKE_RC) ---"
           cat work/wine_smoke.log || true
-          echo "-------------------------------------------------------"
+          echo "------------------------------------------------------------------"
 
-          rm -rf "$STAGE/tmp/xvfb_smoke" "$STAGE/tmp/.X99-lock" "$STAGE/tmp/.tX99-lock" "$STAGE/var/lib/xkb/server-99.xkm"
+          WINE_EXEC_RC=0
+          mkdir -p "$STAGE/tmp/smoke_prefix64"
+          MUGEN_ROOTFS="$NEW_PREFIX" \
+          TMPDIR="$NEW_PREFIX/tmp" \
+          WINEPREFIX="$NEW_PREFIX/tmp/smoke_prefix64" \
+          WINEDLLOVERRIDES="mscoree,mshtml=" \
+          WINEDEBUG="-all,err+module,err+ntdll" \
+          BOX64_LD_LIBRARY_PATH="$NEW_PREFIX/opt/wine/lib/wine/x86_64-unix:$NEW_PREFIX/lib/x86_64-linux-gnu:$NEW_PREFIX/usr/lib/x86_64-linux-gnu" \
+          BOX64_LD_PRELOAD="" \
+          BOX64_DYNAREC="0" \
+          BOX64_NOBANNER="1" \
+          timeout 90s "$QEMU_BIN" \
+            -E "LD_PRELOAD=$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
+            -E "LD_LIBRARY_PATH=$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
+            -E "PATH=$NEW_PREFIX/opt/wine/bin:$NEW_PREFIX/usr/local/bin:$NEW_PREFIX/usr/bin:$NEW_PREFIX/bin" \
+            "$NEW_PREFIX/$LD_REL" \
+            --library-path "$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
+            "$NEW_PREFIX/usr/local/bin/box64" "$NEW_PREFIX/opt/wine/bin/wine" cmd /c "echo WINE_EXEC_OK" \
+            > work/wine_exec_smoke.log 2>&1 || WINE_EXEC_RC=$?
+          echo "--- Box64 + Wine cmd /c QEMU smoke log (rc=$WINE_EXEC_RC) ---"
+          cat work/wine_exec_smoke.log || true
+          echo "--------------------------------------------------------------"
+
+          rm -rf "$STAGE/tmp/xvfb_smoke" "$STAGE/tmp/smoke_prefix64" "$STAGE/tmp/.X99-lock" "$STAGE/tmp/.tX99-lock" "$STAGE/var/lib/xkb/server-99.xkm"
           sudo rm -rf "$NEW_PREFIX"
 
           if [[ "$SMOKE_OK" != "1" ]]; then
             echo "::error::QEMU ARM64 Xvfb smoke test FAILED!"
             exit 1
           fi
-          if grep -v "from LD_PRELOAD cannot be preloaded" work/wine_smoke.log | grep -Eq "GLIBC_.*not found|error while loading shared libraries|version .* not found"; then
-            echo "::error::QEMU ARM64 Box64/Wine smoke test hit glibc/shared library error!"
+          if grep -v "from LD_PRELOAD cannot be preloaded" work/wine_smoke.log work/wine_exec_smoke.log | grep -Eq "GLIBC_.*not found|error while loading shared libraries|version .* not found|Error loading needed lib|could not load ntdll\.so"; then
+            echo "::error::QEMU ARM64 Box64/Wine smoke test hit glibc/shared library/ntdll error!"
             exit 1
           fi
           if [[ "$WINE_SMOKE_RC" != "0" ]] || ! grep -qi "wine-" work/wine_smoke.log; then
-            echo "::error::QEMU ARM64 Box64/Wine smoke test failed (rc=$WINE_SMOKE_RC) or did not print wine version!"
+            echo "::error::QEMU ARM64 Box64/Wine --version smoke test failed (rc=$WINE_SMOKE_RC)!"
+            exit 1
+          fi
+          if [[ "$WINE_EXEC_RC" != "0" ]] || ! grep -q "WINE_EXEC_OK" work/wine_exec_smoke.log; then
+            echo "::error::QEMU ARM64 Box64/Wine cmd /c smoke test failed (rc=$WINE_EXEC_RC)!"
             exit 1
           fi
           echo "==> ALL QEMU ARM64 smoke tests PASSED!"
 
+          # 将包内硬链接转为相对软链接（避免 tar --hard-dereference 重复打包同一份文件）
+          python3 - "$STAGE" << 'PYEOF'
+          import os, sys
+          root = os.path.abspath(sys.argv[1])
+          seen = {}
+          converted = 0
+          for dirpath, _, filenames in os.walk(root):
+              for fn in sorted(filenames):
+                  p = os.path.join(dirpath, fn)
+                  if os.path.islink(p):
+                      continue
+                  st = os.lstat(p)
+                  if st.st_nlink > 1:
+                      key = (st.st_dev, st.st_ino)
+                      if key in seen:
+                          rel = os.path.relpath(seen[key], os.path.dirname(p))
+                          os.unlink(p)
+                          os.symlink(rel, p)
+                          converted += 1
+                      else:
+                          seen[key] = p
+          print(f"Deduplicated {converted} hardlinks to relative symlinks in {root}")
+          PYEOF
+
           mkdir -p dist
-          echo "==> Compressing mugen-runtime-arm64.tar.xz (--hard-dereference + xz -9e)..."
-          tar --hard-dereference -C "$STAGE" -cf - . | xz -9e -T0 > dist/mugen-runtime-arm64.tar.xz
+          echo "==> Compressing mugen-runtime-arm64.tar.xz (sorted tar + xz -9e)..."
+          tar --sort=name --owner=0 --group=0 --numeric-owner -C "$STAGE" -cf - . | xz -9e -T0 > dist/mugen-runtime-arm64.tar.xz
           ls -lh dist/mugen-runtime-arm64.tar.xz
           HARDLINK_CNT=$(tar -tJvf dist/mugen-runtime-arm64.tar.xz | grep -c '^h' || true)
           if [[ "$HARDLINK_CNT" != "0" ]]; then
@@ -1720,6 +1817,20 @@ jobs:
           cp -a box86 "../../../$STAGE32/bin/box86"
           popd >/dev/null
 
+          # 3.1 补齐 Box86 模拟端 i386 基础运行库（解决 32 位 Wine ntdll.so 加载 libgcc_s.so.1 失败）
+          echo "==> Installing Box86 i386 guest libraries (libgcc_s / libstdc++ / libunwind)..."
+          mkdir -p "$STAGE32/lib/i386-linux-gnu"
+          for x86so in libgcc_s.so.1 libstdc++.so.6 libunwind.so.8; do
+            if [[ -f "work/box86-src/x86lib/$x86so" ]]; then
+              cp -L "work/box86-src/x86lib/$x86so" "$STAGE32/lib/i386-linux-gnu/$x86so"
+              chmod 0755 "$STAGE32/lib/i386-linux-gnu/$x86so"
+            fi
+          done
+          if [[ ! -s "$STAGE32/lib/i386-linux-gnu/libgcc_s.so.1" ]]; then
+            echo "::error::Missing i386 libgcc_s.so.1 in $STAGE32/lib/i386-linux-gnu!"
+            exit 1
+          fi
+
           # 4. 放入 32 位 Wine (Kron4ek x86, LGPL-2.1) 并执行同款 MUGEN 专项极致瘦身
           cp -a work/wine32/. "$STAGE32/wine/"
           rm -rf "$STAGE32/wine/share/man" "$STAGE32/wine/include" "$STAGE32/wine/share/applications" 2>/dev/null || true
@@ -1762,7 +1873,26 @@ jobs:
             -o -iname "winscard.*" -o -iname "scarddlg.*" -o -iname "bthprops.*" -o -iname "bluetoothapis.*" \
             -o -iname "tapi32.*" -o -iname "rasapi32.*" -o -iname "rasdlg.*" \
             -o -iname "spoolss.*" -o -iname "localspl.*" -o -iname "printui.*" -o -iname "compstui.*" \
+            -o -iname "d3d8.*" -o -iname "d3dx9_*.*" \
+            -o -iname "*.dll16" -o -iname "*.drv16" -o -iname "*.exe16" -o -iname "*.vxd" \
+            -o -iname "*.cpl" -o -iname "*.scr" -o -iname "*.ax" -o -iname "*.tlb" \
           \) -delete 2>/dev/null || true
+          if [[ -d "$STAGE32/wine/share/wine/nls" ]]; then
+            find "$STAGE32/wine/share/wine/nls" -maxdepth 1 -type f -name "c_*.nls" \
+              ! -name "c_037.nls" ! -name "c_437.nls" ! -name "c_850.nls" \
+              ! -name "c_932.nls" ! -name "c_936.nls" ! -name "c_949.nls" ! -name "c_950.nls" \
+              ! -name "c_1252.nls" ! -name "c_20127.nls" ! -name "c_28591.nls" ! -name "c_65001.nls" \
+              -delete 2>/dev/null || true
+          fi
+          if [[ -d "$STAGE32/usr/share/X11/xkb/symbols" ]]; then
+            find "$STAGE32/usr/share/X11/xkb/symbols" -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} + 2>/dev/null || true
+            find "$STAGE32/usr/share/X11/xkb/symbols" -maxdepth 1 -type f \
+              ! -name "us" ! -name "pc" ! -name "latin" ! -name "inet" ! -name "ctrl" \
+              ! -name "altwin" ! -name "capslock" ! -name "compose" ! -name "eurosign" \
+              ! -name "group" ! -name "keypad" ! -name "level3" ! -name "level5" \
+              ! -name "nbsp" ! -name "shift" ! -name "srvr_ctrl" ! -name "terminate" ! -name "empty" \
+              -delete 2>/dev/null || true
+          fi
           find "$STAGE32/wine" -xtype l -delete 2>/dev/null || true
           strip --strip-unneeded "$STAGE32/wine/bin/wine" "$STAGE32/wine/bin/wineserver" 2>/dev/null || true
           find "$STAGE32/wine/lib/wine" -type f -name "*.so" -exec strip --strip-unneeded {} + 2>/dev/null || true
@@ -1981,7 +2111,8 @@ jobs:
             MUGEN_ROOTFS="$NEW_PREFIX" \
             TMPDIR="$NEW_PREFIX/tmp" \
             GLIBC_TUNABLES="glibc.pthread.rseq=0" \
-            BOX86_LD_LIBRARY_PATH="$NEW_PREFIX/wine/lib/wine/i386-unix:$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
+            BOX86_LD_LIBRARY_PATH="$NEW_PREFIX/wine/lib/wine/i386-unix:$NEW_PREFIX/lib/i386-linux-gnu:$NEW_PREFIX/usr/lib/i386-linux-gnu" \
+            BOX86_LD_PRELOAD="" \
             BOX86_DYNAREC="0" \
             BOX86_NOBANNER="1" \
             timeout 25s "$QEMU32_BIN" \
@@ -1992,24 +2123,76 @@ jobs:
               --library-path "$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
               "$NEW_PREFIX/bin/box86" "$NEW_PREFIX/wine/bin/wine" --version \
               > work/wine32_smoke.log 2>&1 || WINE32_SMOKE_RC=$?
-            echo "--- Box86 + Wine32 QEMU smoke log (rc=$WINE32_SMOKE_RC) ---"
+            echo "--- Box86 + Wine32 --version QEMU smoke log (rc=$WINE32_SMOKE_RC) ---"
             cat work/wine32_smoke.log || true
-            if grep -v "from LD_PRELOAD cannot be preloaded" work/wine32_smoke.log | grep -Eq "GLIBC_.*not found|error while loading shared libraries|version .* not found"; then
-              echo "::error::QEMU ARM32 Box86/Wine32 smoke test hit glibc/shared library error!"
+
+            WINE32_EXEC_RC=0
+            mkdir -p "$STAGE32/tmp/smoke_prefix32"
+            MUGEN_ROOTFS="$NEW_PREFIX" \
+            TMPDIR="$NEW_PREFIX/tmp" \
+            GLIBC_TUNABLES="glibc.pthread.rseq=0" \
+            WINEPREFIX="$NEW_PREFIX/tmp/smoke_prefix32" \
+            WINEDLLOVERRIDES="mscoree,mshtml=" \
+            WINEDEBUG="-all,err+module,err+ntdll" \
+            BOX86_LD_LIBRARY_PATH="$NEW_PREFIX/wine/lib/wine/i386-unix:$NEW_PREFIX/lib/i386-linux-gnu:$NEW_PREFIX/usr/lib/i386-linux-gnu" \
+            BOX86_LD_PRELOAD="" \
+            BOX86_DYNAREC="0" \
+            BOX86_NOBANNER="1" \
+            timeout 90s "$QEMU32_BIN" \
+              -E "LD_PRELOAD=$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
+              -E "LD_LIBRARY_PATH=$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
+              -E "PATH=$NEW_PREFIX/wine/bin:$NEW_PREFIX/bin:$NEW_PREFIX/usr/bin" \
+              "$NEW_PREFIX/$LD32_REL" \
+              --library-path "$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
+              "$NEW_PREFIX/bin/box86" "$NEW_PREFIX/wine/bin/wine" cmd /c "echo WINE32_EXEC_OK" \
+              > work/wine32_exec_smoke.log 2>&1 || WINE32_EXEC_RC=$?
+            echo "--- Box86 + Wine32 cmd /c QEMU smoke log (rc=$WINE32_EXEC_RC) ---"
+            cat work/wine32_exec_smoke.log || true
+
+            if grep -v "from LD_PRELOAD cannot be preloaded" work/wine32_smoke.log work/wine32_exec_smoke.log | grep -Eq "GLIBC_.*not found|error while loading shared libraries|version .* not found|Error loading needed lib|could not load ntdll\.so"; then
+              echo "::error::QEMU ARM32 Box86/Wine32 smoke test hit glibc/shared library/ntdll error!"
+              sudo rm -rf "$NEW_PREFIX"
+              exit 1
+            fi
+            if [[ "$WINE32_EXEC_RC" != "0" ]] || ! grep -q "WINE32_EXEC_OK" work/wine32_exec_smoke.log; then
+              echo "::error::QEMU ARM32 Box86/Wine32 cmd /c smoke test failed (rc=$WINE32_EXEC_RC)!"
               sudo rm -rf "$NEW_PREFIX"
               exit 1
             fi
           fi
-          rm -rf "$STAGE32/tmp/xvfb_smoke32" "$STAGE32/tmp/.X98-lock" "$STAGE32/tmp/.tX98-lock" "$STAGE32/var/lib/xkb/server-98.xkm"
+          rm -rf "$STAGE32/tmp/xvfb_smoke32" "$STAGE32/tmp/smoke_prefix32" "$STAGE32/tmp/.X98-lock" "$STAGE32/tmp/.tX98-lock" "$STAGE32/var/lib/xkb/server-98.xkm"
           sudo rm -rf "$NEW_PREFIX"
 
           echo "==> ARM32 size after extreme MUGEN-only slimming:"
           du -sh "$STAGE32"
           du -sh "$STAGE32"/* "$STAGE32"/usr/lib/* "$STAGE32"/wine/lib/wine/* 2>/dev/null | sort -hr | head -n 15 || true
 
+          python3 - "$STAGE32" << 'PYEOF'
+          import os, sys
+          root = os.path.abspath(sys.argv[1])
+          seen = {}
+          converted = 0
+          for dirpath, _, filenames in os.walk(root):
+              for fn in sorted(filenames):
+                  p = os.path.join(dirpath, fn)
+                  if os.path.islink(p):
+                      continue
+                  st = os.lstat(p)
+                  if st.st_nlink > 1:
+                      key = (st.st_dev, st.st_ino)
+                      if key in seen:
+                          rel = os.path.relpath(seen[key], os.path.dirname(p))
+                          os.unlink(p)
+                          os.symlink(rel, p)
+                          converted += 1
+                      else:
+                          seen[key] = p
+          print(f"Deduplicated {converted} hardlinks to relative symlinks in {root}")
+          PYEOF
+
           mkdir -p dist
-          echo "==> Compressing mugen-runtime-arm32.tar.xz (--hard-dereference + xz -9e)..."
-          tar --hard-dereference -C "$STAGE32" -cf - . | xz -9e -T0 > dist/mugen-runtime-arm32.tar.xz
+          echo "==> Compressing mugen-runtime-arm32.tar.xz (sorted tar + xz -9e)..."
+          tar --sort=name --owner=0 --group=0 --numeric-owner -C "$STAGE32" -cf - . | xz -9e -T0 > dist/mugen-runtime-arm32.tar.xz
           ls -lh dist/mugen-runtime-arm32.tar.xz
           HARDLINK_CNT32=$(tar -tJvf dist/mugen-runtime-arm32.tar.xz | grep -c '^h' || true)
           if [[ "$HARDLINK_CNT32" != "0" ]]; then
