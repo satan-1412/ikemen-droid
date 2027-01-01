@@ -525,8 +525,13 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                 File[] execDirs = new File[]{
                         rtDir,
                         new File(rtDir, "lib"),
+                        new File(rtDir, "lib/x86_64-linux-gnu"),
+                        new File(rtDir, "lib/i386-linux-gnu"),
                         new File(rtDir, "usr"),
                         new File(rtDir, "usr/lib"),
+                        new File(rtDir, "usr/lib/xvfb"),
+                        new File(rtDir, "usr/lib/dri"),
+                        new File(rtDir, "usr/lib/pulse-modules"),
                         new File(rtDir, "usr/local"),
                         new File(rtDir, "usr/local/bin"),
                         new File(rtDir, "bin"),
@@ -606,7 +611,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                     ldLinux.setReadable(true, false);
                     cmd.add(ldLinux.getAbsolutePath());
                     cmd.add("--library-path");
-                    cmd.add(rtDir.getAbsolutePath() + "/usr/lib:" + rtDir.getAbsolutePath() + "/lib:" + rtDir.getAbsolutePath() + "/usr/lib/xvfb");
+                    cmd.add(rtDir.getAbsolutePath() + "/lib:" + rtDir.getAbsolutePath() + "/usr/lib:" + rtDir.getAbsolutePath() + "/usr/lib/xvfb");
                 }
                 // 在全局锁下同步清理上次残留的 wineserver，彻底避免重启撞车或第 2 次打开直接 ExitCode: 0
                 synchronized (sProcessLifecycleLock) {
@@ -1188,14 +1193,19 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         } else {
             env.remove("LD_PRELOAD");
         }
-        env.put("LD_LIBRARY_PATH", rt + "/usr/lib:" + rt + "/lib:" + rt + "/usr/lib/xvfb");
+        env.put("LD_LIBRARY_PATH", rt + "/lib:" + rt + "/usr/lib:" + rt + "/usr/lib/xvfb");
         if (is64) {
             env.put("BOX64_LD_LIBRARY_PATH", rt + "/opt/wine/lib/wine/x86_64-unix:" + rt + "/lib/x86_64-linux-gnu:" + rt + "/usr/lib/x86_64-linux-gnu");
+            env.put("BOX64_LD_PRELOAD", "");
         } else {
-            env.put("BOX86_LD_LIBRARY_PATH", rt + "/wine/lib/wine/i386-unix:" + rt + "/usr/lib:" + rt + "/lib:" + rt + "/usr/lib/xvfb");
+            env.put("GLIBC_TUNABLES", "glibc.pthread.rseq=0");
+            env.put("BOX86_LD_LIBRARY_PATH", rt + "/wine/lib/wine/i386-unix:" + rt + "/lib/i386-linux-gnu:" + rt + "/usr/lib/i386-linux-gnu");
+            env.put("BOX86_LD_PRELOAD", "");
         }
         env.put("LIBGL_DRIVERS_PATH", rt + "/usr/lib/dri");
         env.put("LIBGL_ALWAYS_SOFTWARE", "1");
+        env.put("LIBGL_ALWAYS_INDIRECT", "0");
+        env.put("GALLIUM_DRIVER", "llvmpipe");
         env.put("__GLX_VENDOR_LIBRARY_NAME", "mesa");
         env.put("MESA_GL_VERSION_OVERRIDE", "3.3");
         env.put("PATH", (is64 ? (rt + "/opt/wine/bin:") : (rt + "/wine/bin:"))
@@ -1242,12 +1252,12 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             }
             String updated = text;
             if (updated.contains("[Software\\\\Wine\\\\X11 Driver]")) {
-                updated = updated.replace("\"Managed\"=\"Y\"", "\"Managed\"=\"N\"")
+                updated = updated.replace("\"Managed\"=\"N\"", "\"Managed\"=\"Y\"")
                         .replace("\"Decorated\"=\"Y\"", "\"Decorated\"=\"N\"");
             } else {
                 updated = updated + "\n[Software\\\\Wine\\\\X11 Driver]\n"
                         + "\"Decorated\"=\"N\"\n"
-                        + "\"Managed\"=\"N\"\n"
+                        + "\"Managed\"=\"Y\"\n"
                         + "\"UseTakeFocus\"=\"N\"\n";
             }
             if (!updated.contains("[Software\\\\Wine\\\\Drivers]")) {
@@ -1559,13 +1569,14 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             File paRuntimeDir = new File(rtDir, "tmp/pulse_rt");
             paRuntimeDir.mkdirs();
 
-            String libPath = rt + "/usr/lib/xvfb:" + rt + "/usr/lib/pulse-modules:" + rt + "/usr/lib:" + rt + "/lib";
+            String libPath = rt + "/lib:" + rt + "/usr/lib/xvfb:" + rt + "/usr/lib/pulse-modules:" + rt + "/usr/lib";
             List<String> pCmd = new ArrayList<>();
             pCmd.add(ldLinux.getAbsolutePath());
             pCmd.add("--library-path");
             pCmd.add(libPath);
             pCmd.add(paBin.getAbsolutePath());
             pCmd.add("--daemonize=no");
+            pCmd.add("--enable-shm=no");
             pCmd.add("--exit-idle-time=-1");
             pCmd.add("--disallow-exit");
             pCmd.add("--log-target=stderr");
@@ -1575,7 +1586,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             pCmd.add("-L");
             pCmd.add("module-null-sink sink_name=mugen_sink rate=44100 channels=2 format=s16le");
             pCmd.add("-L");
-            pCmd.add("module-native-protocol-tcp auth-anonymous=1 listen=127.0.0.1 port=" + nativePort);
+            pCmd.add("module-native-protocol-tcp auth-anonymous=1 auth-ip-acl=127.0.0.1 listen=127.0.0.1 port=" + nativePort);
             pCmd.add("-L");
             pCmd.add("module-simple-protocol-tcp rate=44100 format=s16le channels=2 source=mugen_sink.monitor record=true playback=false listen=127.0.0.1 port=" + simplePort);
 
@@ -1589,6 +1600,9 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             env.put("PULSE_RUNTIME_PATH", paRuntimeDir.getAbsolutePath());
             env.put("PULSE_STATE_PATH", paRuntimeDir.getAbsolutePath());
             env.put("LD_LIBRARY_PATH", libPath);
+            if (!is64) {
+                env.put("GLIBC_TUNABLES", "glibc.pthread.rseq=0");
+            }
             File redirectSo = new File(rtDir, "usr/lib/libmugen_path_redirect.so");
             if (redirectSo.isFile()) {
                 env.put("LD_PRELOAD", redirectSo.getAbsolutePath());
@@ -1756,7 +1770,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             if (ldLinux != null) {
                 kcmd.add(ldLinux.getAbsolutePath());
                 kcmd.add("--library-path");
-                kcmd.add(rtDir.getAbsolutePath() + "/usr/lib:" + rtDir.getAbsolutePath() + "/lib:" + rtDir.getAbsolutePath() + "/usr/lib/xvfb");
+                kcmd.add(rtDir.getAbsolutePath() + "/lib:" + rtDir.getAbsolutePath() + "/usr/lib:" + rtDir.getAbsolutePath() + "/usr/lib/xvfb");
             }
             kcmd.add(boxBin.getAbsolutePath());
             kcmd.add(wsBin.getAbsolutePath());

@@ -418,7 +418,7 @@ public class MugenXServer {
             final File fbFile = new File(fbDir, "Xvfb_screen0");
             if (fbFile.exists()) fbFile.delete();
 
-            String libPath = rt + "/usr/lib/xvfb:" + rt + "/usr/lib:" + rt + "/lib";
+            String libPath = rt + "/lib:" + rt + "/usr/lib/xvfb:" + rt + "/usr/lib";
             List<String> cmd = new ArrayList<>();
             cmd.add(ldLinux.getAbsolutePath());
             cmd.add("--library-path");
@@ -453,9 +453,13 @@ public class MugenXServer {
             env.put("MUGEN_ROOTFS", shortRt);
             env.put("TMPDIR", tmpDir.getAbsolutePath());
             env.put("LD_LIBRARY_PATH", libPath);
+            if (!is64) {
+                env.put("GLIBC_TUNABLES", "glibc.pthread.rseq=0");
+            }
             if (hasMesaDri) {
                 env.put("LIBGL_DRIVERS_PATH", rt + "/usr/lib/dri");
                 env.put("LIBGL_ALWAYS_SOFTWARE", "1");
+                env.put("GALLIUM_DRIVER", "llvmpipe");
             }
             env.put("PATH", rt + "/usr/bin:" + rt + "/bin");
             File redirectSo = new File(mRuntimeDir, "usr/lib/libmugen_path_redirect.so");
