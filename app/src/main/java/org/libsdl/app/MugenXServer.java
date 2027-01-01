@@ -68,6 +68,8 @@ public class MugenXServer {
     private Process mXvfbProcess;
     private Thread mXvfbFbThread;
     private Thread mXvfbLogThread;
+    private Thread mXvfbWmThread;
+    private Socket mXvfbWmSocket;
     private RandomAccessFile mXvfbFbRaf;
     private Socket mXtestSocket;
     private BufferedOutputStream mXtestOut;
@@ -518,6 +520,15 @@ public class MugenXServer {
             mRunning.set(true);
             logDiag("Native Xvfb ready on 127.0.0.1:" + (6000 + mDisplayNumber));
 
+            mXvfbWmThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    xvfbWindowManagerLoop();
+                }
+            }, "MugenXvfbWM");
+            mXvfbWmThread.setDaemon(true);
+            mXvfbWmThread.start();
+
             mXvfbFbThread = new Thread(new Runnable() {
                 @Override
                 public void run() {
@@ -664,6 +675,269 @@ public class MugenXServer {
             if (rep[0] == 0) return null;
         }
         return null;
+    }
+
+    private static void writeLE16(byte[] b, int o, int v) {
+        b[o] = (byte) (v & 0xFF);
+        b[o + 1] = (byte) ((v >>> 8) & 0xFF);
+    }
+
+    private int wmInternAtom(BufferedOutputStream out, DataInputStream in, String name) throws IOException {
+        byte[] nb = name.getBytes(StandardCharsets.US_ASCII);
+        int padLen = (nb.length + 3) & ~3;
+        byte[] req = new byte[8 + padLen];
+        req[0] = 16;
+        req[1] = 0;
+        writeLE16(req, 2, (8 + padLen) / 4);
+        writeLE16(req, 4, nb.length);
+        System.arraycopy(nb, 0, req, 8, nb.length);
+        out.write(req);
+        out.flush();
+        byte[] rep = readX11Reply(in);
+        return (rep != null) ? readLE32(rep, 8) : 0;
+    }
+
+    private void wmChangeProperty32(BufferedOutputStream out, int wid, int prop, int type, int... vals) throws IOException {
+        int n = vals.length;
+        byte[] req = new byte[24 + n * 4];
+        req[0] = 18;
+        req[1] = 0;
+        writeLE16(req, 2, 6 + n);
+        writeLE32(req, 4, wid);
+        writeLE32(req, 8, prop);
+        writeLE32(req, 12, type);
+        req[16] = 32;
+        writeLE32(req, 20, n);
+        for (int i = 0; i < n; i++) {
+            writeLE32(req, 24 + i * 4, vals[i]);
+        }
+        out.write(req);
+    }
+
+    private void wmChangePropertyUtf8(BufferedOutputStream out, int wid, int prop, int type, String text) throws IOException {
+        byte[] tb = text.getBytes(StandardCharsets.UTF_8);
+        int padLen = (tb.length + 3) & ~3;
+        byte[] req = new byte[24 + padLen];
+        req[0] = 18;
+        req[1] = 0;
+        writeLE16(req, 2, 6 + padLen / 4);
+        writeLE32(req, 4, wid);
+        writeLE32(req, 8, prop);
+        writeLE32(req, 12, type);
+        req[16] = 8;
+        writeLE32(req, 20, tb.length);
+        System.arraycopy(tb, 0, req, 24, tb.length);
+        out.write(req);
+    }
+
+    private void wmConfigureAndMap(BufferedOutputStream out, int wid, int x, int y, int w, int h,
+                                   boolean resize, boolean map, boolean focus,
+                                   int atomWmState, int rootWid, int atomNetActive) throws IOException {
+        if (resize && w > 0 && h > 0) {
+            byte[] cfg = new byte[32];
+            cfg[0] = 12;
+            writeLE16(cfg, 2, 8);
+            writeLE32(cfg, 4, wid);
+            writeLE16(cfg, 8, 0x004F); // X | Y | W | H | StackMode
+            writeLE32(cfg, 12, x);
+            writeLE32(cfg, 16, y);
+            writeLE32(cfg, 20, w);
+            writeLE32(cfg, 24, h);
+            writeLE32(cfg, 28, 0); // Above
+            out.write(cfg);
+        } else {
+            byte[] cfg = new byte[24];
+            cfg[0] = 12;
+            writeLE16(cfg, 2, 6);
+            writeLE32(cfg, 4, wid);
+            writeLE16(cfg, 8, 0x0043); // X | Y | StackMode
+            writeLE32(cfg, 12, x);
+            writeLE32(cfg, 16, y);
+            writeLE32(cfg, 20, 0); // Above
+            out.write(cfg);
+        }
+        if (map) {
+            byte[] mp = new byte[]{ 8, 0, 2, 0, 0, 0, 0, 0 };
+            writeLE32(mp, 4, wid);
+            out.write(mp);
+            if (atomWmState != 0) {
+                wmChangeProperty32(out, wid, atomWmState, atomWmState, 1, 0); // NormalState
+            }
+        }
+        if (focus) {
+            byte[] foc = new byte[]{ 42, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+            writeLE32(foc, 4, wid);
+            out.write(foc);
+            if (atomNetActive != 0) {
+                wmChangeProperty32(out, rootWid, atomNetActive, 33, wid); // 33 = WINDOW
+            }
+        }
+    }
+
+    private void xvfbWindowManagerLoop() {
+        Socket sock = null;
+        try {
+            sock = new Socket("127.0.0.1", 6000 + mDisplayNumber);
+            sock.setTcpNoDelay(true);
+            mXvfbWmSocket = sock;
+            BufferedOutputStream out = new BufferedOutputStream(sock.getOutputStream(), 4096);
+            DataInputStream in = new DataInputStream(new BufferedInputStream(sock.getInputStream(), 4096));
+
+            out.write(new byte[]{ 'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+            out.flush();
+            byte[] hdr = new byte[8];
+            in.readFully(hdr);
+            if (hdr[0] != 1) return;
+            byte[] setup = new byte[readLE16(hdr, 6) * 4];
+            in.readFully(setup);
+            int resBase = readLE32(setup, 4);
+            int vendorPad = (readLE16(setup, 16) + 3) & ~3;
+            int numFormats = setup[21] & 0xFF;
+            int screenOff = 32 + vendorPad + numFormats * 8;
+            if (screenOff + 4 > setup.length) return;
+            int rootWid = readLE32(setup, screenOff);
+
+            int atomWmCheck = wmInternAtom(out, in, "_NET_SUPPORTING_WM_CHECK");
+            int atomWmName = wmInternAtom(out, in, "_NET_WM_NAME");
+            int atomUtf8 = wmInternAtom(out, in, "UTF8_STRING");
+            int atomSupported = wmInternAtom(out, in, "_NET_SUPPORTED");
+            int atomWorkarea = wmInternAtom(out, in, "_NET_WORKAREA");
+            int atomNetActive = wmInternAtom(out, in, "_NET_ACTIVE_WINDOW");
+            int atomNetWmState = wmInternAtom(out, in, "_NET_WM_STATE");
+            int atomNetWmStateFs = wmInternAtom(out, in, "_NET_WM_STATE_FULLSCREEN");
+            int atomNetWmStateAbove = wmInternAtom(out, in, "_NET_WM_STATE_ABOVE");
+            int atomWmState = wmInternAtom(out, in, "WM_STATE");
+
+            // 创建极简 EWMH WM 锚点窗口（1x1 InputOnly，完全不可见）
+            int wmWin = resBase | 1;
+            byte[] cw = new byte[32];
+            cw[0] = 1;
+            writeLE16(cw, 2, 8);
+            writeLE32(cw, 4, wmWin);
+            writeLE32(cw, 8, rootWid);
+            writeLE16(cw, 12, -10);
+            writeLE16(cw, 14, -10);
+            writeLE16(cw, 16, 1);
+            writeLE16(cw, 18, 1);
+            writeLE16(cw, 22, 2); // InputOnly
+            out.write(cw);
+
+            if (atomWmCheck != 0) {
+                wmChangeProperty32(out, rootWid, atomWmCheck, 33, wmWin);
+                wmChangeProperty32(out, wmWin, atomWmCheck, 33, wmWin);
+            }
+            if (atomWmName != 0 && atomUtf8 != 0) {
+                wmChangePropertyUtf8(out, wmWin, atomWmName, atomUtf8, "MugenWM");
+            }
+            if (atomSupported != 0) {
+                wmChangeProperty32(out, rootWid, atomSupported, 4,
+                        atomWmCheck, atomWmName, atomWorkarea, atomNetActive,
+                        atomNetWmState, atomNetWmStateFs, atomNetWmStateAbove);
+            }
+            if (atomWorkarea != 0) {
+                wmChangeProperty32(out, rootWid, atomWorkarea, 6, 0, 0, mScreenWidth, mScreenHeight);
+            }
+
+            // 接管根窗口 SubstructureRedirect + SubstructureNotify，实时响应 Wine 窗口映射与尺寸请求
+            byte[] cwa = new byte[16];
+            cwa[0] = 2;
+            writeLE16(cwa, 2, 4);
+            writeLE32(cwa, 4, rootWid);
+            writeLE32(cwa, 8, 0x00000800); // CWEventMask
+            writeLE32(cwa, 12, 0x00180000); // SubstructureRedirectMask | SubstructureNotifyMask
+            out.write(cwa);
+            out.flush();
+            logDiag("Xvfb WM active (root=0x" + Integer.toHexString(rootWid)
+                    + " wm=0x" + Integer.toHexString(wmWin) + ")");
+
+            Map<Integer, int[]> winGeom = new HashMap<>();
+            byte[] ev = new byte[32];
+            while (mRunning.get()) {
+                in.readFully(ev);
+                int evType = ev[0] & 0x7F;
+                if (evType == 16) { // CreateNotify
+                    int win = readLE32(ev, 8);
+                    int wx = (short) readLE16(ev, 12);
+                    int wy = (short) readLE16(ev, 14);
+                    int ww = readLE16(ev, 16);
+                    int wh = readLE16(ev, 18);
+                    winGeom.put(win, new int[]{ wx, wy, ww, wh });
+                } else if (evType == 17) { // DestroyNotify
+                    winGeom.remove(readLE32(ev, 8));
+                } else if (evType == 23) { // ConfigureRequest
+                    int win = readLE32(ev, 8);
+                    int rx = (short) readLE16(ev, 16);
+                    int ry = (short) readLE16(ev, 18);
+                    int rw = readLE16(ev, 20);
+                    int rh = readLE16(ev, 22);
+                    int mask = readLE16(ev, 26);
+                    int[] g = winGeom.get(win);
+                    if (g == null) {
+                        g = new int[]{ 0, 0, Math.max(1, rw), Math.max(1, rh) };
+                        winGeom.put(win, g);
+                    }
+                    if ((mask & 0x01) != 0) g[0] = rx;
+                    if ((mask & 0x02) != 0) g[1] = ry;
+                    if ((mask & 0x04) != 0 && rw > 0) g[2] = rw;
+                    if ((mask & 0x08) != 0 && rh > 0) g[3] = rh;
+                    if (g[2] >= 320 && g[3] >= 200) {
+                        g[0] = 0;
+                        g[1] = 0;
+                    }
+                    wmConfigureAndMap(out, win, g[0], g[1], g[2], g[3], true, false, false,
+                            atomWmState, rootWid, atomNetActive);
+                    out.flush();
+                } else if (evType == 20) { // MapRequest
+                    int win = readLE32(ev, 8);
+                    if (win == wmWin) continue;
+                    int[] g = winGeom.get(win);
+                    int gw = (g != null) ? g[2] : 0;
+                    int gh = (g != null) ? g[3] : 0;
+                    boolean isMain = (gw >= 320 && gh >= 200);
+                    if (isMain) {
+                        wmConfigureAndMap(out, win, 0, 0, gw, gh, true, true, true,
+                                atomWmState, rootWid, atomNetActive);
+                    } else {
+                        byte[] mp = new byte[]{ 8, 0, 2, 0, 0, 0, 0, 0 };
+                        writeLE32(mp, 4, win);
+                        out.write(mp);
+                        if (atomWmState != 0) {
+                            wmChangeProperty32(out, win, atomWmState, atomWmState, 1, 0);
+                        }
+                    }
+                    out.flush();
+                    logDiag("Xvfb WM MapRequest 0x" + Integer.toHexString(win)
+                            + " (" + gw + "x" + gh + ")" + (isMain ? " [MAIN]" : ""));
+                } else if (evType == 33) { // ClientMessage
+                    int win = readLE32(ev, 4);
+                    int msgType = readLE32(ev, 8);
+                    int d0 = readLE32(ev, 12);
+                    int d1 = readLE32(ev, 16);
+                    int d2 = readLE32(ev, 20);
+                    if (msgType == atomNetWmState && (d1 == atomNetWmStateFs || d2 == atomNetWmStateFs)) {
+                        if (d0 == 1 || d0 == 2) {
+                            wmChangeProperty32(out, win, atomNetWmState, 4, atomNetWmStateFs);
+                            wmConfigureAndMap(out, win, 0, 0, mScreenWidth, mScreenHeight, true, true, true,
+                                    atomWmState, rootWid, atomNetActive);
+                            out.flush();
+                            logDiag("Xvfb WM Fullscreen 0x" + Integer.toHexString(win)
+                                    + " -> " + mScreenWidth + "x" + mScreenHeight);
+                        }
+                    } else if (msgType == atomNetActive) {
+                        wmConfigureAndMap(out, win, 0, 0, 0, 0, false, false, true,
+                                atomWmState, rootWid, atomNetActive);
+                        out.flush();
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            if (mRunning.get()) {
+                logDiag("Xvfb WM stopped: " + t.getClass().getSimpleName() + ": " + t.getMessage());
+            }
+        } finally {
+            if (sock != null) { try { sock.close(); } catch (Throwable ignored) {} }
+            mXvfbWmSocket = null;
+        }
     }
 
     private void probeAndFixXvfbWindows(int probeIndex) {
@@ -895,6 +1169,10 @@ public class MugenXServer {
         synchronized (mXtestLock) {
             closeXtestLocked();
         }
+        try {
+            if (mXvfbWmSocket != null) mXvfbWmSocket.close();
+        } catch (Throwable ignored) {}
+        mXvfbWmSocket = null;
         try {
             if (mXvfbFbRaf != null) mXvfbFbRaf.close();
         } catch (Throwable ignored) {}
