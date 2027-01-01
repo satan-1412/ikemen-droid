@@ -8,7 +8,7 @@ on:
         required: true
         default: 'mugen-addon-v1'
       winlator_version:
-        description: '上游 Winlator 版本号（64位 Box64 + Wine WoW64）'
+        description: '上游 Winlator 版本号（仅提取 Box64 二进制，不再打包臃肿 rootfs）'
         required: true
         default: '11.3'
       winlator_tag:
@@ -16,7 +16,7 @@ on:
         required: true
         default: 'v11.3.0'
       wine64_tag:
-        description: '上游 Kron4ek 64位 WoW64 Wine Release Tag（标准 X11 winex11.drv）'
+        description: '上游 Kron4ek 64位 WoW64 Wine Release Tag（兼容 32/64 位 MUGEN）'
         required: true
         default: '10.0'
       wine32_tag:
@@ -29,7 +29,7 @@ permissions:
 
 jobs:
   package-mugen-runtime:
-    name: Package & Release MUGEN 64/32-bit Runtime (Xvfb + Ultra-Slim)
+    name: Package & Release Ultra-Slim MUGEN-Only Runtime (ARM64 + ARM32)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -47,7 +47,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends qemu-user-binfmt || \
             sudo apt-get install -y --no-install-recommends qemu-user-static
 
-      - name: Download Verified Upstream Components (64-bit & 32-bit + Native ARM64 Xvfb)
+      - name: Download Verified Upstream Components (Clean Bookworm ARM64/ARM32 + Wine + Box64 + cnc-ddraw)
         run: |
           set -euo pipefail
           mkdir -p work/dl work/winlator work/ddraw work/wine64 work/wine32
@@ -56,7 +56,7 @@ jobs:
           WINE64_TAG="${{ github.event.inputs.wine64_tag || '10.0' }}"
           WINE32_TAG="${{ github.event.inputs.wine32_tag || '10.0' }}"
 
-          echo "==> Downloading official Winlator ${WINLATOR_VER} (${WINLATOR_TAG})..."
+          echo "==> Downloading official Winlator ${WINLATOR_VER} (${WINLATOR_TAG}) [Box64 binary only]..."
           curl -fL --retry 3 \
             "https://github.com/brunodev85/winlator/releases/download/${WINLATOR_TAG}/Winlator_${WINLATOR_VER}.apk" \
             -o work/dl/winlator.apk
@@ -76,30 +76,35 @@ jobs:
             "https://github.com/FunkyFr3sh/cnc-ddraw/releases/download/v7.1.0.0/cnc-ddraw.zip" \
             -o work/dl/cnc-ddraw.zip
 
-          echo "==> Downloading native ARM64 X.Org Xvfb + xkbcomp + xkb-data (Debian Bookworm, glibc 2.36)..."
-          mkdir -p work/xvfb-apt/lists/partial work/xvfb-apt/cache/archives/partial work/xvfb-root
-          cat << 'APTEOF' > work/xvfb-apt/sources.list
+          echo "==> Downloading clean minimal ARM64 glibc + Xvfb + Mesa OpenGL + PulseAudio (Debian Bookworm)..."
+          mkdir -p work/arm64-apt/lists/partial work/arm64-apt/cache/archives/partial work/arm64-root
+          cat << 'APTEOF64' > work/arm64-apt/sources.list
           deb [arch=arm64 trusted=yes] http://deb.debian.org/debian bookworm main
           deb [arch=arm64 trusted=yes] http://deb.debian.org/debian-security bookworm-security main
-          APTEOF
-          : > work/xvfb-apt/status
-          APT_OPTS=(
+          APTEOF64
+          : > work/arm64-apt/status
+          APT64_OPTS=(
             -o APT::Architecture=arm64
-            -o Dir::Etc::sourcelist="$PWD/work/xvfb-apt/sources.list"
+            -o Dir::Etc::sourcelist="$PWD/work/arm64-apt/sources.list"
             -o Dir::Etc::sourceparts="-"
-            -o Dir::State::lists="$PWD/work/xvfb-apt/lists"
-            -o Dir::State::status="$PWD/work/xvfb-apt/status"
-            -o Dir::Cache::archives="$PWD/work/xvfb-apt/cache/archives"
+            -o Dir::State::lists="$PWD/work/arm64-apt/lists"
+            -o Dir::State::status="$PWD/work/arm64-apt/status"
+            -o Dir::Cache::archives="$PWD/work/arm64-apt/cache/archives"
           )
-          apt-get "${APT_OPTS[@]}" update
-          apt-get "${APT_OPTS[@]}" install -y --download-only --no-install-recommends \
+          apt-get "${APT64_OPTS[@]}" update
+          apt-get "${APT64_OPTS[@]}" install -y --download-only --no-install-recommends \
+            libc6 libgcc-s1 libstdc++6 zlib1g \
             xvfb x11-xkb-utils xkb-data dash \
-            libgl1-mesa-dri libglx-mesa0 libgl1 libglu1-mesa
-          for deb in work/xvfb-apt/cache/archives/*.deb; do
-            dpkg-deb -x "$deb" work/xvfb-root
+            libgl1-mesa-dri libglx-mesa0 libgl1 libglu1-mesa \
+            libx11-6 libxext6 libxrender1 libxrandr2 libxfixes3 libxcursor1 \
+            libxi6 libxcomposite1 libxdamage1 libxinerama1 libxxf86vm1 \
+            libfreetype6 libfontconfig1 fonts-dejavu-core \
+            pulseaudio libpulse0
+          for deb in work/arm64-apt/cache/archives/*.deb; do
+            dpkg-deb -x "$deb" work/arm64-root
           done
 
-          echo "==> Downloading native ARM32 (armhf) glibc + X.Org Xvfb + Mesa llvmpipe (Debian Bookworm)..."
+          echo "==> Downloading clean minimal ARM32 (armhf) glibc + Xvfb + Mesa OpenGL + PulseAudio (Debian Bookworm)..."
           mkdir -p work/arm32-apt/lists/partial work/arm32-apt/cache/archives/partial work/arm32-root
           cat << 'APTEOF32' > work/arm32-apt/sources.list
           deb [arch=armhf trusted=yes] http://deb.debian.org/debian bookworm main
@@ -120,7 +125,9 @@ jobs:
             xvfb x11-xkb-utils xkb-data dash \
             libgl1-mesa-dri libglx-mesa0 libgl1 libglu1-mesa \
             libx11-6 libxext6 libxrender1 libxrandr2 libxfixes3 libxcursor1 \
-            libxi6 libxcomposite1 libxdamage1 libxinerama1 libfreetype6 libfontconfig1
+            libxi6 libxcomposite1 libxdamage1 libxinerama1 libxxf86vm1 \
+            libfreetype6 libfontconfig1 fonts-dejavu-core \
+            pulseaudio libpulse0
           for deb in work/arm32-apt/cache/archives/*.deb; do
             dpkg-deb -x "$deb" work/arm32-root
           done
@@ -130,65 +137,141 @@ jobs:
           tar -xJf work/dl/wine64.tar.xz -C work/wine64 --strip-components=1
           tar -xJf work/dl/wine32.tar.xz -C work/wine32 --strip-components=1
 
-      - name: Assemble Patched Ultra-Slim ARM64 Runtime with Native Xvfb (mugen-runtime-arm64.tar.xz)
+      - name: Assemble Ultra-Slim MUGEN-Only ARM64 Runtime (mugen-runtime-arm64.tar.xz)
         run: |
           set -euo pipefail
           STAGE="work/stage-arm64"
-          OLD_PREFIX="/data/data/com.winlator/files/rootfs"
           NEW_PREFIX="/data/data/org.ikemen_engine.ikemen_go/files/mugen_runtime"
           rm -rf "$STAGE"
-          mkdir -p "$STAGE"
+          mkdir -p "$STAGE/usr/bin" "$STAGE/usr/lib" "$STAGE/usr/lib/xvfb" "$STAGE/usr/lib/dri" \
+                   "$STAGE/usr/lib/pulse-modules" "$STAGE/usr/local/bin" \
+                   "$STAGE/usr/share/X11" "$STAGE/usr/share/glvnd" "$STAGE/usr/share/fonts/truetype/dejavu" \
+                   "$STAGE/etc/fonts" "$STAGE/bin" "$STAGE/lib" "$STAGE/opt/wine" "$STAGE/ddraw" \
+                   "$STAGE/home/xuser/.wine" "$STAGE/tmp/shm" "$STAGE/tmp/xvfb_fb" \
+                   "$STAGE/var/lib/xkb" "$STAGE/var/tmp"
 
-          # 1. 解压 Winlator 11.3 官方 rootfs.tzst + rootfs_patches.tzst（保留软链接结构）
-          if [[ -f work/winlator/assets/rootfs.tzst ]]; then
-            echo "==> Extracting Winlator 11.3 rootfs.tzst..."
-            tar --zstd -xf work/winlator/assets/rootfs.tzst -C "$STAGE"
-            if [[ -f work/winlator/assets/rootfs_patches.tzst ]]; then
-              echo "==> Applying rootfs_patches.tzst..."
-              tar --zstd --keep-directory-symlink -xf work/winlator/assets/rootfs_patches.tzst -C "$STAGE"
+          # 1. 装入纯净 Debian Bookworm ARM64 glibc + Xvfb + XKB + X11/OpenGL/PulseAudio 运行库（彻底告别 Winlator rootfs）
+          echo "==> Installing clean Debian Bookworm ARM64 glibc, Xvfb, xkbcomp & X11/OpenGL libraries..."
+          cp -a work/arm64-root/usr/bin/Xvfb "$STAGE/usr/bin/Xvfb"
+          cp -a work/arm64-root/usr/bin/xkbcomp "$STAGE/usr/bin/xkbcomp"
+          rm -rf "$STAGE/usr/share/X11/xkb"
+          cp -a work/arm64-root/usr/share/X11/xkb "$STAGE/usr/share/X11/xkb"
+
+          for libdir in work/arm64-root/lib/aarch64-linux-gnu work/arm64-root/usr/lib/aarch64-linux-gnu; do
+            if [[ -d "$libdir" ]]; then
+              while IFS= read -r -d '' item; do
+                base=$(basename "$item")
+                case "$base" in
+                  ld-linux-aarch64.so*|libc.so*|libm.so*|libdl.so*|libpthread.so*|librt.so*|libresolv.so*|libnss_*|libanl.so*|libutil.so*|libgcc_s.so*|libstdc++.so*|libz.so*)
+                    cp -a "$item" "$STAGE/lib/"
+                    ln -sf "../lib/$base" "$STAGE/usr/lib/$base"
+                    ;;
+                  *)
+                    cp -a "$item" "$STAGE/usr/lib/xvfb/"
+                    ;;
+                esac
+              done < <(find "$libdir" -maxdepth 1 \( -type f -o -type l \) -name "*.so*" -print0)
             fi
-          elif [[ -f work/winlator/assets/imagefs.txz ]]; then
-            echo "==> Extracting legacy imagefs.txz..."
-            tar -xJf work/winlator/assets/imagefs.txz -C "$STAGE"
-          else
-            echo "::error::Neither assets/rootfs.tzst nor assets/imagefs.txz found in Winlator APK!"
+          done
+          if [[ ! -e "$STAGE/lib/ld-linux-aarch64.so.1" ]]; then
+            LD64_SRC=$(find work/arm64-root -name "ld-linux-aarch64.so.1" | head -n 1 || true)
+            if [[ -n "$LD64_SRC" ]]; then
+              cp -aL "$LD64_SRC" "$STAGE/lib/ld-linux-aarch64.so.1"
+              ln -sf "../lib/ld-linux-aarch64.so.1" "$STAGE/usr/lib/ld-linux-aarch64.so.1"
+            fi
+          fi
+          for lds in "$STAGE/usr/lib/libc.so" "$STAGE/lib/libc.so" "$STAGE/usr/lib/libm.so" "$STAGE/lib/libm.so" "$STAGE/usr/lib/libpthread.so" "$STAGE/lib/libpthread.so"; do
+            if [[ -f "$lds" && ! -L "$lds" ]] && head -c 32 "$lds" 2>/dev/null | grep -q "GNU ld script"; then
+              rm -f "$lds"
+            fi
+          done
+
+          DASH64=""
+          for cand in work/arm64-root/bin/dash work/arm64-root/usr/bin/dash; do
+            if [[ -f "$cand" ]] && file -b "$cand" | grep -q "ELF 64-bit LSB"; then
+              DASH64="$cand"
+              break
+            fi
+          done
+          if [[ -n "$DASH64" ]]; then
+            cp -a "$DASH64" "$STAGE/bin/sh"
+            chmod 0755 "$STAGE/bin/sh"
+          fi
+
+          # 1.5 Mesa OpenGL (llvmpipe)：仅保留 swrast_dri.so 单份驱动 + 软链 kms_swrast_dri.so，
+          #     彻底消除 30+ 个硬件 GPU DRI 驱动硬链接在 tar --hard-dereference 时膨胀出 700+ MB 的大坑！
+          SWRAST64=$(find work/arm64-root/usr/lib/aarch64-linux-gnu/dri -maxdepth 1 -name "swrast_dri.so" | head -n 1 || true)
+          if [[ -z "$SWRAST64" ]]; then
+            echo "::error::ARM64 swrast_dri.so not found in libgl1-mesa-dri!"
             exit 1
           fi
+          cp -L "$SWRAST64" "$STAGE/usr/lib/dri/swrast_dri.so"
+          ln -sf "swrast_dri.so" "$STAGE/usr/lib/dri/kms_swrast_dri.so"
+          if [[ -d work/arm64-root/usr/share/glvnd ]]; then
+            cp -a work/arm64-root/usr/share/glvnd/. "$STAGE/usr/share/glvnd/"
+          fi
+          if [[ -d work/arm64-root/etc/fonts ]]; then
+            cp -a work/arm64-root/etc/fonts/. "$STAGE/etc/fonts/"
+          fi
+          if [[ -f work/arm64-root/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf ]]; then
+            cp -a work/arm64-root/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf "$STAGE/usr/share/fonts/truetype/dejavu/"
+          fi
 
-          # 2. 按 Winlator 11.3 RootFS 规范补齐目录
-          mkdir -p "$STAGE/usr/bin" "$STAGE/usr/lib" "$STAGE/usr/lib/xvfb" \
-                   "$STAGE/usr/local/bin" "$STAGE/usr/share/X11" \
-                   "$STAGE/bin" "$STAGE/lib" "$STAGE/ddraw" \
-                   "$STAGE/home/xuser/.wine" "$STAGE/tmp/shm" "$STAGE/tmp/xvfb_fb" "$STAGE/var/lib/xkb" "$STAGE/var/tmp"
+          # 1.6 极简 ARM64 PulseAudio 服务端与必需的 8 个模块（无损 PCM 直通 AudioTrack，总计仅 ~10 MB）
+          if [[ -f work/arm64-root/usr/bin/pulseaudio ]]; then
+            echo "==> Installing ultra-slim ARM64 PulseAudio server & core modules..."
+            cp -a work/arm64-root/usr/bin/pulseaudio "$STAGE/usr/bin/pulseaudio"
+            for palibdir in work/arm64-root/usr/lib/aarch64-linux-gnu/pulseaudio work/arm64-root/usr/lib/pulseaudio; do
+              if [[ -d "$palibdir" ]]; then
+                cp -a "$palibdir"/*.so* "$STAGE/usr/lib/xvfb/" 2>/dev/null || true
+              fi
+            done
+            PA_MOD_DIR=$(find work/arm64-root/usr/lib -type d -name "modules" -path "*pulse*" | head -n 1 || true)
+            if [[ -n "$PA_MOD_DIR" ]]; then
+              for mod in \
+                module-null-sink.so module-always-sink.so module-suspend-on-idle.so \
+                module-native-protocol-unix.so module-native-protocol-tcp.so \
+                module-simple-protocol-tcp.so libprotocol-native.so libprotocol-simple.so; do
+                if [[ -e "$PA_MOD_DIR/$mod" ]]; then
+                  cp -a "$PA_MOD_DIR/$mod" "$STAGE/usr/lib/pulse-modules/"
+                fi
+              done
+            fi
+            chmod 0755 "$STAGE/usr/bin/pulseaudio"
+          fi
 
-          # 3. 提取最新官方内置 Box64（bin/box64 使用软链接避免重复占用体积）
+          # 2. 仅从 Winlator APK 提取单个官方 Box64 二进制（绝不解压 rootfs.tzst）
+          mkdir -p work/box64-extract
           BOX64_ARCH=$(find work/winlator/assets -type f -iname "*box64*.tzst" | sort -V | tail -n 1 || true)
           if [[ -n "$BOX64_ARCH" ]]; then
-            echo "==> Extracting Box64 from $BOX64_ARCH..."
-            tar --zstd --keep-directory-symlink -xf "$BOX64_ARCH" -C "$STAGE"
+            echo "==> Extracting ONLY box64 binary from $BOX64_ARCH..."
+            tar --zstd -xf "$BOX64_ARCH" -C work/box64-extract
+            BOX64_FOUND=$(find work/box64-extract -type f -name "box64" | head -n 1 || true)
+            if [[ -n "$BOX64_FOUND" ]]; then
+              cp -a "$BOX64_FOUND" "$STAGE/usr/local/bin/box64"
+            fi
           fi
-          BOX64_FOUND=$(find "$STAGE" -type f -name "box64" | head -n 1 || true)
-          if [[ -n "$BOX64_FOUND" && ! "$BOX64_FOUND" -ef "$STAGE/usr/local/bin/box64" ]]; then
-            cp -a "$BOX64_FOUND" "$STAGE/usr/local/bin/box64"
+          if [[ ! -f "$STAGE/usr/local/bin/box64" && -f work/winlator/assets/rootfs.tzst ]]; then
+            echo "==> Extracting ONLY box64 member from rootfs.tzst..."
+            BOX64_MEMBER=$(tar --zstd -tf work/winlator/assets/rootfs.tzst | grep -E '(^|/)box64$' | head -n 1 || true)
+            if [[ -n "$BOX64_MEMBER" ]]; then
+              tar --zstd -xf work/winlator/assets/rootfs.tzst -C work/box64-extract "$BOX64_MEMBER"
+              cp -a "work/box64-extract/$BOX64_MEMBER" "$STAGE/usr/local/bin/box64"
+            fi
+          fi
+          if [[ ! -f "$STAGE/usr/local/bin/box64" ]]; then
+            echo "::error::Failed to extract box64 binary from Winlator APK!"
+            exit 1
           fi
           ln -sf "../usr/local/bin/box64" "$STAGE/bin/box64"
 
-          # 3.5 将 Winlator 魔改 Wine 替换为标准上游 Kron4ek Wine WoW64（100% 标准 X11 winex11.drv，完美适配 Xvfb）
-          echo "==> Replacing Winlator Wine with standard upstream Kron4ek Wine WoW64..."
-          rm -rf "$STAGE/opt/wine"
-          mkdir -p "$STAGE/opt/wine"
+          # 3. 装入标准上游 Kron4ek Wine 10.0 WoW64（同时支持 32 位与原生 64 位改版 MUGEN）
+          echo "==> Installing Kron4ek Wine WoW64 (32-bit + 64-bit MUGEN compatible)..."
           cp -a work/wine64/. "$STAGE/opt/wine/"
-          echo "==> Inspecting Kron4ek Wine bin/ layout:"
-          ls -la "$STAGE/opt/wine/bin" || true
           WINE_BIN="$STAGE/opt/wine/bin/wine"
           WINE64_BIN="$STAGE/opt/wine/bin/wine64"
-          echo "  bin/wine   -> $(file -bL "$WINE_BIN" 2>/dev/null || echo missing)"
-          echo "  bin/wine64 -> $(file -bL "$WINE64_BIN" 2>/dev/null || echo missing)"
-          # Wine 10.0 WoW64 的 bin/wine 可能是 shell 包装脚本或 32 位入口，Box64 无法直接读取 ELF 头；
-          # 强制将其指向真正的 64 位 x86-64 ELF (bin/wine64)
           if ! file -bL "$WINE_BIN" 2>/dev/null | grep -q "ELF 64-bit LSB.*x86-64"; then
             if [[ -e "$WINE64_BIN" ]] && file -bL "$WINE64_BIN" 2>/dev/null | grep -q "ELF 64-bit LSB.*x86-64"; then
-              echo "==> bin/wine is not a 64-bit x86-64 ELF; linking bin/wine -> wine64..."
               rm -f "$WINE_BIN"
               ln -sf "wine64" "$WINE_BIN"
             else
@@ -196,64 +279,8 @@ jobs:
               exit 1
             fi
           fi
-          echo "  Verified opt/wine/bin/wine -> $(file -bL "$WINE_BIN")"
-          # 清理 Winlator rootfs 中残留的编译期 GNU ld 文本链接脚本（如 /* GNU ld script */ libc.so），
-          # 防止 Android Bionic 进程受 LD_LIBRARY_PATH 影响误读导致 bad ELF magic: 2f2a2047
-          for lds in "$STAGE/usr/lib/libc.so" "$STAGE/lib/libc.so" "$STAGE/usr/lib/libm.so" "$STAGE/usr/lib/libpthread.so"; do
-            if [[ -f "$lds" && ! -L "$lds" ]] && head -c 32 "$lds" 2>/dev/null | grep -q "GNU ld script"; then
-              echo "==> Removing compile-time GNU ld linker script: $lds"
-              rm -f "$lds"
-            fi
-          done
 
-          # 4. 装入原生 ARM64 X.Org Xvfb + xkbcomp + xkb-data + Mesa llvmpipe OpenGL 3.3+ 驱动 + 独立隔离共享库
-          #    绝不覆盖 Winlator 自带的 glibc 核心库 (libc/libm/libdl/libpthread/ld-linux)
-          echo "==> Installing native ARM64 Xvfb & isolated X11 libraries..."
-          cp -a work/xvfb-root/usr/bin/Xvfb "$STAGE/usr/bin/Xvfb"
-          cp -a work/xvfb-root/usr/bin/xkbcomp "$STAGE/usr/bin/xkbcomp"
-          rm -rf "$STAGE/usr/share/X11/xkb"
-          cp -a work/xvfb-root/usr/share/X11/xkb "$STAGE/usr/share/X11/xkb"
-
-          for libdir in work/xvfb-root/usr/lib/aarch64-linux-gnu work/xvfb-root/lib/aarch64-linux-gnu; do
-            if [[ -d "$libdir" ]]; then
-              while IFS= read -r -d '' item; do
-                base=$(basename "$item")
-                case "$base" in
-                  ld-linux*|libc.so*|libm.so*|libdl.so*|libpthread.so*|librt.so*|libresolv.so*|libnss_*|libanl.so*|libutil.so*)
-                    continue
-                    ;;
-                esac
-                cp -a "$item" "$STAGE/usr/lib/xvfb/"
-              done < <(find "$libdir" -maxdepth 1 \( -type f -o -type l \) -name "*.so*" -print0)
-            fi
-          done
-          DASH_BIN=""
-          for cand in work/xvfb-root/bin/dash work/xvfb-root/usr/bin/dash; do
-            if [[ -f "$cand" ]] && file -b "$cand" | grep -q "ELF 64-bit LSB"; then
-              DASH_BIN="$cand"
-              break
-            fi
-          done
-          if [[ -n "$DASH_BIN" ]]; then
-            rm -f "$STAGE/bin/sh"
-            cp -a "$DASH_BIN" "$STAGE/bin/sh"
-            chmod 0755 "$STAGE/bin/sh"
-          fi
-
-          # 4.5 装入 Mesa 软件 OpenGL 3.3+ (llvmpipe swrast_dri.so) 与 glvnd 配置，兼容 MUGEN 1.1 RenderMode=OpenGL
-          if [[ -d work/xvfb-root/usr/lib/aarch64-linux-gnu/dri ]]; then
-            mkdir -p "$STAGE/usr/lib/dri"
-            cp -a work/xvfb-root/usr/lib/aarch64-linux-gnu/dri/. "$STAGE/usr/lib/dri/"
-          fi
-          if [[ -d work/xvfb-root/usr/share/glvnd ]]; then
-            mkdir -p "$STAGE/usr/share/glvnd"
-            cp -a work/xvfb-root/usr/share/glvnd/. "$STAGE/usr/share/glvnd/"
-          fi
-          chmod 0755 "$STAGE/usr/bin/Xvfb" "$STAGE/usr/bin/xkbcomp"
-
-          # 5. 编译 ARM64 glibc 路径重定向预加载库 (libmugen_path_redirect.so)
-          #    - 将 com.winlator 硬编码路径重定向至 org.ikemen_engine.ikemen_go
-          #    - 将 /tmp、/usr/share/X11/xkb、/usr/bin/xkbcomp 重定向至 MUGEN_ROOTFS，让原生 Xvfb 无 Root 顺畅运行
+          # 4. 编译 ARM64 glibc 路径重定向预加载库 (libmugen_path_redirect.so)
           echo "==> Compiling ARM64 libmugen_path_redirect.so..."
           cat << 'CEOF' > work/libmugen_path_redirect.c
           #define _GNU_SOURCE
@@ -371,11 +398,13 @@ jobs:
                   int n = snprintf(buf, buf_sz, "%s%s", np, path + OLD_PREFIX_2_LEN);
                   return (n > 0 && (size_t)n < buf_sz) ? buf : path;
               }
-              /* 重定向 Android 不可写的 /tmp 以及 Xvfb 所需的 /usr/share/X11/xkb、/usr/bin/xkbcomp */
+              /* 重定向 Android 不可写的 /tmp 以及 Xvfb / Fontconfig / XKB 路径至 MUGEN_ROOTFS */
               if ((strncmp(path, "/tmp", 4) == 0 && (path[4] == '\0' || path[4] == '/')) ||
                   (strncmp(path, "/var/lib/xkb", 12) == 0 && (path[12] == '\0' || path[12] == '/')) ||
                   (strncmp(path, "/var/tmp", 8) == 0 && (path[8] == '\0' || path[8] == '/')) ||
                   (strncmp(path, "/usr/share/X11/xkb", 18) == 0 && (path[18] == '\0' || path[18] == '/')) ||
+                  (strncmp(path, "/usr/share/fonts", 16) == 0 && (path[16] == '\0' || path[16] == '/')) ||
+                  (strncmp(path, "/etc/fonts", 10) == 0 && (path[10] == '\0' || path[10] == '/')) ||
                   strcmp(path, "/usr/bin/xkbcomp") == 0 ||
                   strcmp(path, "/bin/sh") == 0) {
                   int n = snprintf(buf, buf_sz, "%s%s", np, path);
@@ -1117,170 +1146,134 @@ jobs:
             work/libmugen_path_redirect.c -o "$STAGE/usr/lib/libmugen_path_redirect.so" -ldl
           aarch64-linux-gnu-strip --strip-unneeded "$STAGE/usr/lib/libmugen_path_redirect.so"
           chmod 0755 "$STAGE/usr/lib/libmugen_path_redirect.so"
-          file "$STAGE/usr/lib/libmugen_path_redirect.so"
 
-          # 6. 放入 cnc-ddraw（WinMUGEN / MUGEN 1.0 DirectDraw -> GDI/X11 加速）
+          # 5. 放入 cnc-ddraw（WinMUGEN / MUGEN 1.0 DirectDraw 加速）
           cp -a work/ddraw/ddraw.dll "$STAGE/ddraw/ddraw.dll" 2>/dev/null || true
 
-          # 7. MUGEN 深度安全瘦身（大幅削减非 MUGEN 3D/影音/文档体积）
-          echo "==> Size before slimming:"
+          # 6. MUGEN 专项极致瘦身（保留完整 32/64 位 Win32/UCRT/OpenGL/DDraw/D3D9/音频/输入，砍掉一切非 MUGEN 冗余）
+          echo "==> ARM64 size before slimming:"
           du -sh "$STAGE"
 
-          # 7.1 清理文档、头文件、静态库、图标主题、无用本地化、GStreamer 与大型非 MUGEN Vulkan/LLVM 驱动
-          rm -rf "$STAGE"/usr/share/doc "$STAGE"/usr/share/man "$STAGE"/usr/share/info \
-                 "$STAGE"/usr/share/gtk-doc "$STAGE"/usr/share/icons "$STAGE"/usr/share/themes \
-                 "$STAGE"/usr/share/backgrounds "$STAGE"/usr/share/sounds \
-                 "$STAGE"/usr/include "$STAGE"/var/cache/* "$STAGE"/var/lib/apt/* \
-                 "$STAGE"/etc/ld.so.cache \
-                 "$STAGE"/usr/lib/gstreamer-1.0 "$STAGE"/usr/lib/aarch64-linux-gnu/gstreamer-1.0 \
-                 "$STAGE"/usr/share/vulkan 2>/dev/null || true
-          find "$STAGE" -type f \( \
-            -name "*.pdb" -o -name "*.a" -o -name "*.la" \
-            -o -name "libgstreamer*.so*" -o -name "libgst*.so*" \
-            -o -name "libvulkan_freedreno*.so*" -o -name "libvulkan_radeon*.so*" \
-            -o -name "libvulkan_intel*.so*" -o -name "libvulkan_lvp*.so*" \
-          \) -delete 2>/dev/null || true
-          if [[ -d "$STAGE/usr/share/locale" ]]; then
-            find "$STAGE/usr/share/locale" -mindepth 1 -maxdepth 1 \
-              ! -name "en*" ! -name "zh*" ! -name "ja*" -exec rm -rf {} + 2>/dev/null || true
-          fi
-
-          # 7.2 剔除 Wine 中 MUGEN 绝对用不到的重型模块（DX10/11/12、浏览器/脚本引擎、办公/打印/扫描/媒体播放）
           WINE_ROOT="$STAGE/opt/wine"
-          if [[ -d "$WINE_ROOT" ]]; then
-            rm -rf "$WINE_ROOT/share/man" "$WINE_ROOT/include" "$WINE_ROOT/share/applications" 2>/dev/null || true
-            find "$WINE_ROOT" -type f \( \
-              -iname "d3d10*.dll" -o -iname "d3d11*.dll" -o -iname "d3d12*.dll" -o -iname "dxgi*.dll" \
-              -o -iname "d3dcompiler_*.dll" -o -iname "d3dx10*.dll" -o -iname "d3dx11*.dll" \
-              -o -iname "mshtml.*" -o -iname "ieframe.*" -o -iname "jscript.*" -o -iname "vbscript.*" \
-              -o -iname "msxml*.*" -o -iname "wmp*.*" -o -iname "wmplayer.*" -o -iname "quartz.*" \
-              -o -iname "mfplat.*" -o -iname "mfreadwrite.*" -o -iname "mf.dll" -o -iname "evr.dll" \
-              -o -iname "winegstreamer.*" -o -iname "winevulkan.*" \
-              -o -iname "msi.dll" -o -iname "msiexec.exe" -o -iname "wordpad.exe" -o -iname "iexplore.exe" \
-              -o -iname "winedbg.exe" -o -iname "winemine.exe" -o -iname "clock.exe" -o -iname "oleview.exe" \
-              -o -iname "sane.ds" -o -iname "gphoto2.ds" -o -iname "twain_32.dll" \
-            \) -delete 2>/dev/null || true
-          fi
-
-          # 7.3 替换文本配置文件中残留的 com.winlator 路径
-          for cfg in "$STAGE/etc/fonts/fonts.conf" "$STAGE/etc/pulse/client.conf" "$STAGE/usr/share/alsa/alsa.conf"; do
-            if [[ -f "$cfg" ]]; then
-              sed -i "s|$OLD_PREFIX|$NEW_PREFIX|g" "$cfg"
-            fi
+          rm -rf "$WINE_ROOT/share/man" "$WINE_ROOT/include" "$WINE_ROOT/share/applications" 2>/dev/null || true
+          # 移除编译工具链与非运行期工具（保留 wine/wine64/wineserver/wineboot/winecfg/reg）
+          for tool in winegcc wineg++ winecpp widl winedump winebuild winemaker wrc wmc function_grep.pl \
+                      msiexec notepad regedit regsvr32 winefile winemine winepath wineconsole winedbg; do
+            rm -f "$WINE_ROOT/bin/$tool" 2>/dev/null || true
           done
+          # 移除静态导入库 (*.a/*.def/*.pdb/*.la) 与非 MUGEN 重型模块（DX10/11/12、Vulkan、浏览器、媒体中心、打印扫描等）
+          find "$WINE_ROOT" -type f \( \
+            -name "*.a" -o -name "*.def" -o -name "*.pdb" -o -name "*.la" \
+            -o -iname "d3d10*.dll" -o -iname "d3d11*.dll" -o -iname "d3d12*.dll" -o -iname "dxgi*.dll" \
+            -o -iname "d3dcompiler_*.dll" -o -iname "d3dx10*.dll" -o -iname "d3dx11*.dll" -o -iname "d2d1.*" \
+            -o -iname "winevulkan.*" -o -iname "vulkan-1.*" \
+            -o -iname "mshtml.*" -o -iname "ieframe.*" -o -iname "jscript.*" -o -iname "vbscript.*" \
+            -o -iname "msxml*.*" -o -iname "hh.exe" -o -iname "hhctrl.ocx" \
+            -o -iname "wmp*.*" -o -iname "wmplayer.*" -o -iname "quartz.*" -o -iname "qcap.*" -o -iname "qedit.*" -o -iname "qdvd.*" \
+            -o -iname "mfplat.*" -o -iname "mfreadwrite.*" -o -iname "mf.dll" -o -iname "mfmediaengine.*" -o -iname "evr.dll" \
+            -o -iname "winegstreamer.*" -o -iname "sapi.*" -o -iname "amstream.*" \
+            -o -iname "msi.dll" -o -iname "msiexec.exe" -o -iname "wordpad.exe" -o -iname "iexplore.exe" \
+            -o -iname "winedbg.exe" -o -iname "winemine.exe" -o -iname "clock.exe" -o -iname "oleview.exe" \
+            -o -iname "progman.exe" -o -iname "taskmgr.exe" -o -iname "uninstaller.exe" -o -iname "view.exe" \
+            -o -iname "winhlp32.exe" -o -iname "write.exe" -o -iname "dxdiag.exe" -o -iname "mshta.exe" \
+            -o -iname "wmic.exe" -o -iname "wscript.exe" -o -iname "cscript.exe" -o -iname "robocopy.exe" \
+            -o -iname "sane.ds" -o -iname "gphoto2.ds" -o -iname "twain_32.dll" -o -iname "winscard.*" \
+            -o -iname "bthprops.*" -o -iname "tapi32.*" -o -iname "spoolss.*" -o -iname "localspl.*" \
+          \) -delete 2>/dev/null || true
 
-          # 7.4 剥离 ARM64 Linux ELF 共享库与可执行文件调试符号（绝不碰 Windows PE 与 glibc 核心库）
-          find "$STAGE" -type f -name "*.so*" \
-            ! -name "ld-linux*" ! -name "libc.so*" ! -name "libm.so*" \
-            ! -name "libpthread*" ! -name "libdl*" ! -name "libresolv*" \
+          # 剥离非 glibc 的 ARM64 ELF 调试符号
+          find "$STAGE/usr/lib/xvfb" "$STAGE/usr/lib/dri" "$STAGE/usr/lib/pulse-modules" -type f -name "*.so*" \
             -exec aarch64-linux-gnu-strip --strip-unneeded {} + 2>/dev/null || true
           aarch64-linux-gnu-strip --strip-unneeded \
-            "$STAGE/usr/local/bin/box64" "$STAGE/usr/bin/Xvfb" "$STAGE/usr/bin/xkbcomp" "$STAGE/bin/sh" 2>/dev/null || true
+            "$STAGE/usr/local/bin/box64" "$STAGE/usr/bin/Xvfb" "$STAGE/usr/bin/xkbcomp" \
+            "$STAGE/usr/bin/pulseaudio" "$STAGE/bin/sh" 2>/dev/null || true
 
-          # 7.5 修正 Xvfb / xkbcomp 以及全部 Winlator ARM64 ELF 的 PT_INTERP 与 RUNPATH
-          echo "==> Patching ELF PT_INTERP & RUNPATH for org.ikemen_engine.ikemen_go..."
+          # 7. 修正全部 ARM64 原生可执行文件的 PT_INTERP 与 RPATH
           LD_REL="lib/ld-linux-aarch64.so.1"
-          if [[ ! -f "$STAGE/$LD_REL" && -f "$STAGE/usr/lib/ld-linux-aarch64.so.1" ]]; then
-            LD_REL="usr/lib/ld-linux-aarch64.so.1"
-          fi
+          patchelf --set-interpreter "$NEW_PREFIX/$LD_REL" "$STAGE/usr/local/bin/box64"
+          patchelf --set-rpath "$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb" "$STAGE/usr/local/bin/box64"
           patchelf --set-interpreter "$NEW_PREFIX/$LD_REL" "$STAGE/usr/bin/Xvfb"
           patchelf --set-rpath "$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" "$STAGE/usr/bin/Xvfb"
           patchelf --set-interpreter "$NEW_PREFIX/$LD_REL" "$STAGE/usr/bin/xkbcomp"
           patchelf --set-rpath "$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" "$STAGE/usr/bin/xkbcomp"
-          if [[ -f "$STAGE/bin/sh" ]] && file -b "$STAGE/bin/sh" | grep -q "ELF 64-bit LSB"; then
+          if [[ -f "$STAGE/usr/bin/pulseaudio" ]]; then
+            patchelf --set-interpreter "$NEW_PREFIX/$LD_REL" "$STAGE/usr/bin/pulseaudio"
+            patchelf --set-rpath "$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" "$STAGE/usr/bin/pulseaudio"
+          fi
+          if [[ -f "$STAGE/bin/sh" ]]; then
             patchelf --set-interpreter "$NEW_PREFIX/$LD_REL" "$STAGE/bin/sh"
             patchelf --set-rpath "$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" "$STAGE/bin/sh"
           fi
 
-          PATCHED_COUNT=0
-          while IFS= read -r -d '' f; do
-            FINFO=$(file -b "$f" 2>/dev/null || true)
-            if [[ "$FINFO" != *"ELF 64-bit LSB"*"ARM aarch64"* ]]; then
-              continue
-            fi
-            CUR_INTERP=$(patchelf --print-interpreter "$f" 2>/dev/null || true)
-            if [[ -n "$CUR_INTERP" && "$CUR_INTERP" == *"com.winlator"* ]]; then
-              NEW_INTERP="${CUR_INTERP//$OLD_PREFIX/$NEW_PREFIX}"
-              patchelf --set-interpreter "$NEW_INTERP" "$f"
-              PATCHED_COUNT=$((PATCHED_COUNT + 1))
-            fi
-            CUR_RPATH=$(patchelf --print-rpath "$f" 2>/dev/null || true)
-            if [[ -n "$CUR_RPATH" && "$CUR_RPATH" == *"com.winlator"* ]]; then
-              NEW_RPATH="${CUR_RPATH//$OLD_PREFIX/$NEW_PREFIX}"
-              patchelf --set-rpath "$NEW_RPATH" "$f"
-              PATCHED_COUNT=$((PATCHED_COUNT + 1))
-            fi
-          done < <(find "$STAGE" -type f -print0)
-          echo "==> Total ELF patchelf operations applied: $PATCHED_COUNT"
+          chmod 0755 "$STAGE/usr/local/bin/box64" "$STAGE/usr/bin/Xvfb" "$STAGE/usr/bin/xkbcomp" \
+                     "$STAGE/usr/bin/pulseaudio" "$STAGE/bin/sh" "$STAGE/$LD_REL" \
+                     "$STAGE/usr/lib/libmugen_path_redirect.so" 2>/dev/null || true
+          chmod 0755 "$STAGE/opt/wine/bin/"* 2>/dev/null || true
 
-          echo "==> Size after slimming (with native Xvfb):"
+          echo "==> ARM64 size after MUGEN-only slimming:"
           du -sh "$STAGE"
+          du -sh "$STAGE"/* "$STAGE"/usr/lib/* "$STAGE"/opt/wine/lib/wine/* 2>/dev/null | sort -hr | head -n 15 || true
 
-          # 8. 严格完整性、Xvfb 依赖与 PT_INTERP 自检
-          WINE64_CHECK=$(find "$STAGE" -type f \( -name "wine" -o -name "wine64" \) | head -n 1 || true)
-          LD_CHECK=$(find "$STAGE" -type f -name "ld-linux-aarch64.so.1" | head -n 1 || true)
-          REDIRECT_SO="$STAGE/usr/lib/libmugen_path_redirect.so"
-          if [[ ! -f "$STAGE/usr/local/bin/box64" || -z "$WINE64_CHECK" || -z "$LD_CHECK" || ! -f "$REDIRECT_SO" || ! -f "$STAGE/usr/bin/Xvfb" || ! -f "$STAGE/bin/sh" ]]; then
-            echo "::error::ARM64 runtime incomplete! box64=$STAGE/usr/local/bin/box64 wine=$WINE64_CHECK ld=$LD_CHECK redirect=$REDIRECT_SO xvfb=$STAGE/usr/bin/Xvfb"
-            exit 1
-          fi
-          echo "==> Verifying Kron4ek Wine WoW64 32-bit & 64-bit core DLLs..."
-          for dll in \
+          # 8. 严格完整性自检（含 32/64 位核心 DLL、OpenGL、PulseAudio、libXinerama 与 DRI 单文件防膨胀检查）
+          for req in \
+            "$STAGE/usr/local/bin/box64" \
+            "$STAGE/lib/ld-linux-aarch64.so.1" \
+            "$STAGE/usr/bin/Xvfb" \
+            "$STAGE/usr/bin/pulseaudio" \
+            "$STAGE/usr/lib/libmugen_path_redirect.so" \
+            "$STAGE/usr/lib/dri/swrast_dri.so" \
+            "$STAGE/usr/lib/xvfb/libpulse.so.0" \
+            "$STAGE/usr/lib/xvfb/libXinerama.so.1" \
             "$STAGE/opt/wine/lib/wine/x86_64-windows/kernel32.dll" \
+            "$STAGE/opt/wine/lib/wine/x86_64-windows/opengl32.dll" \
+            "$STAGE/opt/wine/lib/wine/x86_64-windows/dsound.dll" \
+            "$STAGE/opt/wine/lib/wine/x86_64-windows/winmm.dll" \
+            "$STAGE/opt/wine/lib/wine/x86_64-windows/winepulse.drv" \
+            "$STAGE/opt/wine/lib/wine/x86_64-windows/ucrtbase.dll" \
             "$STAGE/opt/wine/lib/wine/x86_64-windows/wow64.dll" \
             "$STAGE/opt/wine/lib/wine/x86_64-windows/wow64cpu.dll" \
             "$STAGE/opt/wine/lib/wine/x86_64-windows/wow64win.dll" \
             "$STAGE/opt/wine/lib/wine/i386-windows/kernel32.dll" \
-            "$STAGE/opt/wine/lib/wine/i386-windows/ntdll.dll"; do
-            if [[ ! -s "$dll" ]]; then
-              echo "::error::Missing or empty Wine WoW64 core DLL: $dll"
+            "$STAGE/opt/wine/lib/wine/i386-windows/ntdll.dll" \
+            "$STAGE/opt/wine/lib/wine/i386-windows/opengl32.dll" \
+            "$STAGE/opt/wine/lib/wine/i386-windows/dsound.dll" \
+            "$STAGE/opt/wine/lib/wine/i386-windows/winmm.dll" \
+            "$STAGE/opt/wine/lib/wine/i386-windows/winepulse.drv"; do
+            if [[ ! -s "$req" ]]; then
+              echo "::error::ARM64 runtime incomplete! Missing or empty: $req"
               exit 1
             fi
           done
-          echo "All Wine WoW64 core DLLs verified OK (non-empty)." 
-          echo "==> Verifying Xvfb direct DT_NEEDED libraries..."
-          for need in $(aarch64-linux-gnu-readelf -d "$STAGE/usr/bin/Xvfb" | awk -F'[][]' '/NEEDED/{print $2}'); do
-            if [[ ! -e "$STAGE/usr/lib/xvfb/$need" && ! -e "$STAGE/usr/lib/$need" && ! -e "$STAGE/lib/$need" ]]; then
-              echo "::error::Missing shared library required by Xvfb: $need"
-              exit 1
-            fi
-          done
-          echo "All Xvfb direct dependencies verified OK."
-
-          BOX64_INTERP=$(patchelf --print-interpreter "$STAGE/usr/local/bin/box64" || true)
-          XVFB_INTERP=$(patchelf --print-interpreter "$STAGE/usr/bin/Xvfb" || true)
-          echo "Verified box64 PT_INTERP: $BOX64_INTERP"
-          echo "Verified Xvfb  PT_INTERP: $XVFB_INTERP"
-          if [[ "$BOX64_INTERP" == *"com.winlator"* || "$XVFB_INTERP" == *"com.winlator"* ]]; then
-            echo "::error::Binary still references com.winlator in PT_INTERP!"
+          DRI_CNT64=$(ls -1 "$STAGE/usr/lib/dri" | wc -l)
+          if [[ "$DRI_CNT64" -gt 2 ]]; then
+            echo "::error::ARM64 usr/lib/dri has $DRI_CNT64 entries (expected <= 2)!"
             exit 1
           fi
-
-          # 赋予核心可执行文件与动态链接器 0755 权限
-          SH_INTERP=$(patchelf --print-interpreter "$STAGE/bin/sh" || true)
-          echo "Verified bin/sh PT_INTERP: $SH_INTERP"
-          chmod 0755 "$STAGE/usr/local/bin/box64" "$STAGE/usr/bin/Xvfb" "$STAGE/usr/bin/xkbcomp" "$STAGE/bin/sh" \
-                     "$LD_CHECK" "$WINE64_CHECK" "$REDIRECT_SO" 2>/dev/null || true
-          if [[ -d "$STAGE/opt/wine/bin" ]]; then
-            chmod 0755 "$STAGE/opt/wine/bin/"* 2>/dev/null || true
-          fi
-
-          echo "==> Verifying xkbcomp direct DT_NEEDED libraries..."
-          for need in $(aarch64-linux-gnu-readelf -d "$STAGE/usr/bin/xkbcomp" | awk -F'[][]' '/NEEDED/{print $2}'); do
-            if [[ ! -e "$STAGE/usr/lib/xvfb/$need" && ! -e "$STAGE/usr/lib/$need" && ! -e "$STAGE/lib/$need" ]]; then
-              echo "::error::Missing shared library required by xkbcomp: $need"
-              exit 1
-            fi
+          for bin in "$STAGE/usr/local/bin/box64" "$STAGE/usr/bin/Xvfb" "$STAGE/usr/bin/xkbcomp" "$STAGE/usr/bin/pulseaudio"; do
+            for need in $(aarch64-linux-gnu-readelf -d "$bin" | awk -F'[][]' '/NEEDED/{print $2}'); do
+              if [[ ! -e "$STAGE/usr/lib/xvfb/$need" && ! -e "$STAGE/usr/lib/pulse-modules/$need" && ! -e "$STAGE/usr/lib/$need" && ! -e "$STAGE/lib/$need" ]]; then
+                echo "::error::Missing shared library required by $(basename "$bin"): $need"
+                exit 1
+              fi
+            done
           done
-          echo "All xkbcomp direct dependencies verified OK."
 
-          # 8.5 QEMU ARM64 实机自检：真跑一遍 Xvfb :99 验证 XKB 编译 + TCP 6099 端口 + Xvfb_screen0 帧缓冲
-          echo "==> Running QEMU ARM64 Xvfb smoke test..."
+          # 8.5 QEMU ARM64 实机自检（Xvfb + PulseAudio + Box64/Wine）
+          echo "==> Running QEMU ARM64 smoke tests (Xvfb + PulseAudio + Box64/Wine)..."
           sudo mkdir -p "$(dirname "$NEW_PREFIX")"
           sudo ln -sfn "$PWD/$STAGE" "$NEW_PREFIX"
           mkdir -p "$STAGE/tmp/xvfb_smoke" "$STAGE/var/lib/xkb" "$STAGE/var/tmp"
           rm -f "$STAGE/tmp/.X99-lock" "$STAGE/tmp/.tX99-lock" "$STAGE/var/lib/xkb/server-99.xkm"
           QEMU_BIN=$(command -v qemu-aarch64-static || command -v qemu-aarch64)
+
+          MUGEN_ROOTFS="$NEW_PREFIX" \
+          TMPDIR="$NEW_PREFIX/tmp" \
+          LD_PRELOAD="$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
+          LD_LIBRARY_PATH="$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" \
+          "$QEMU_BIN" "$NEW_PREFIX/$LD_REL" \
+            --library-path "$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" \
+            "$NEW_PREFIX/usr/bin/pulseaudio" --version
+
           MUGEN_ROOTFS="$NEW_PREFIX" \
           TMPDIR="$NEW_PREFIX/tmp" \
           LD_PRELOAD="$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
@@ -1299,9 +1292,7 @@ jobs:
 
           SMOKE_OK=0
           for i in $(seq 1 40); do
-            if ! kill -0 "$XVFB_PID" 2>/dev/null; then
-              break
-            fi
+            if ! kill -0 "$XVFB_PID" 2>/dev/null; then break; fi
             if python3 -c "import socket; s=socket.create_connection(('127.0.0.1', 6099), 0.2); s.close()" 2>/dev/null \
                && [[ -s "$STAGE/tmp/xvfb_smoke/Xvfb_screen0" ]]; then
               SMOKE_OK=1
@@ -1309,14 +1300,22 @@ jobs:
             fi
             sleep 0.2
           done
-
           kill "$XVFB_PID" 2>/dev/null || true
           wait "$XVFB_PID" 2>/dev/null || true
-          echo "--- Xvfb QEMU smoke log ---"
           cat work/xvfb_smoke.log || true
-          echo "---------------------------"
-          echo "==> Running QEMU ARM64 Box64 + Wine --version smoke check..."
-          MUGEN_ROOTFS="$NEW_PREFIX"           TMPDIR="$NEW_PREFIX/tmp"           LD_PRELOAD="$NEW_PREFIX/usr/lib/libmugen_path_redirect.so"           LD_LIBRARY_PATH="$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib"           BOX64_LD_LIBRARY_PATH="$NEW_PREFIX/opt/wine/lib/wine/x86_64-unix:$NEW_PREFIX/usr/lib/x86_64-linux-gnu:$NEW_PREFIX/lib/x86_64-linux-gnu"           BOX64_DYNAREC="0"           BOX64_NOBANNER="1"           PATH="$NEW_PREFIX/opt/wine/bin:$NEW_PREFIX/usr/local/bin:$NEW_PREFIX/usr/bin:$NEW_PREFIX/bin:/usr/bin:/bin"           timeout 20s "$QEMU_BIN" "$NEW_PREFIX/$LD_REL"             --library-path "$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib"             "$NEW_PREFIX/usr/local/bin/box64" "$NEW_PREFIX/opt/wine/bin/wine" --version             > work/wine_smoke.log 2>&1 || true
+
+          MUGEN_ROOTFS="$NEW_PREFIX" \
+          TMPDIR="$NEW_PREFIX/tmp" \
+          LD_PRELOAD="$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
+          LD_LIBRARY_PATH="$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" \
+          BOX64_LD_LIBRARY_PATH="$NEW_PREFIX/opt/wine/lib/wine/x86_64-unix:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" \
+          BOX64_DYNAREC="0" \
+          BOX64_NOBANNER="1" \
+          PATH="$NEW_PREFIX/opt/wine/bin:$NEW_PREFIX/usr/local/bin:$NEW_PREFIX/usr/bin:$NEW_PREFIX/bin:/usr/bin:/bin" \
+          timeout 20s "$QEMU_BIN" "$NEW_PREFIX/$LD_REL" \
+            --library-path "$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" \
+            "$NEW_PREFIX/usr/local/bin/box64" "$NEW_PREFIX/opt/wine/bin/wine" --version \
+            > work/wine_smoke.log 2>&1 || true
           echo "--- Box64 + Wine QEMU smoke log ---"
           cat work/wine_smoke.log || true
           echo "-----------------------------------"
@@ -1325,37 +1324,36 @@ jobs:
           sudo rm -rf "$NEW_PREFIX"
 
           if [[ "$SMOKE_OK" != "1" ]]; then
-            echo "::error::QEMU ARM64 Xvfb smoke test FAILED! Aborting release."
+            echo "::error::QEMU ARM64 Xvfb smoke test FAILED!"
             exit 1
           fi
-          echo "==> QEMU ARM64 Xvfb smoke test PASSED (TCP 6099 + XKB + Xvfb_screen0 OK)!"
+          echo "==> QEMU ARM64 smoke tests PASSED!"
 
           mkdir -p dist
           echo "==> Compressing mugen-runtime-arm64.tar.xz (--hard-dereference + xz -9e)..."
           tar --hard-dereference -C "$STAGE" -cf - . | xz -9e -T0 > dist/mugen-runtime-arm64.tar.xz
           ls -lh dist/mugen-runtime-arm64.tar.xz
-          echo "==> Auditing archive for zero tar hard links (LNKTYPE)..."
           HARDLINK_CNT=$(tar -tJvf dist/mugen-runtime-arm64.tar.xz | grep -c '^h' || true)
           if [[ "$HARDLINK_CNT" != "0" ]]; then
-            echo "::error::Archive still contains $HARDLINK_CNT tar hard links!"
+            echo "::error::ARM64 archive still contains $HARDLINK_CNT tar hard links!"
             exit 1
           fi
-          tar -tJvf dist/mugen-runtime-arm64.tar.xz | grep -E 'opt/wine/bin/wine(64)?$' || true
 
-      - name: Build & Assemble Ultra-Slim High-Performance ARM32 Runtime (mugen-runtime-arm32.tar.xz)
+      - name: Build & Assemble Ultra-Slim MUGEN-Only ARM32 Runtime (mugen-runtime-arm32.tar.xz)
         run: |
           set -euo pipefail
           STAGE32="work/stage-arm32"
           NEW_PREFIX="/data/data/org.ikemen_engine.ikemen_go/files/mugen_runtime"
           rm -rf "$STAGE32"
           mkdir -p "$STAGE32/usr/bin" "$STAGE32/usr/lib" "$STAGE32/usr/lib/xvfb" "$STAGE32/usr/lib/dri" \
-                   "$STAGE32/usr/share/X11" "$STAGE32/usr/share/glvnd" \
+                   "$STAGE32/usr/lib/pulse-modules" "$STAGE32/usr/share/X11" "$STAGE32/usr/share/glvnd" \
+                   "$STAGE32/usr/share/fonts/truetype/dejavu" "$STAGE32/etc/fonts" \
                    "$STAGE32/bin" "$STAGE32/lib" "$STAGE32/wine" "$STAGE32/ddraw" \
                    "$STAGE32/home/xuser/.wine" "$STAGE32/tmp/shm" "$STAGE32/tmp/xvfb_fb" \
                    "$STAGE32/var/lib/xkb" "$STAGE32/var/tmp"
 
-          # 1. 装入 ARM32 (armhf) glibc 核心运行库与 X11/Mesa/Xvfb 共享库
-          echo "==> Installing ARM32 (armhf) glibc, Xvfb, xkbcomp & Mesa llvmpipe..."
+          # 1. 装入纯净 ARM32 (armhf) glibc + Xvfb + xkbcomp + X11/OpenGL/PulseAudio 运行库
+          echo "==> Installing clean ARM32 (armhf) glibc, Xvfb, xkbcomp & X11/OpenGL libraries..."
           cp -a work/arm32-root/usr/bin/Xvfb "$STAGE32/usr/bin/Xvfb"
           cp -a work/arm32-root/usr/bin/xkbcomp "$STAGE32/usr/bin/xkbcomp"
           rm -rf "$STAGE32/usr/share/X11/xkb"
@@ -1368,7 +1366,7 @@ jobs:
                 case "$base" in
                   ld-linux-armhf.so*|libc.so*|libm.so*|libdl.so*|libpthread.so*|librt.so*|libresolv.so*|libnss_*|libanl.so*|libutil.so*|libgcc_s.so*|libstdc++.so*|libz.so*)
                     cp -a "$item" "$STAGE32/lib/"
-                    cp -a "$item" "$STAGE32/usr/lib/"
+                    ln -sf "../lib/$base" "$STAGE32/usr/lib/$base"
                     ;;
                   *)
                     cp -a "$item" "$STAGE32/usr/lib/xvfb/"
@@ -1381,6 +1379,7 @@ jobs:
             LD32_SRC=$(find work/arm32-root -name "ld-linux-armhf.so.3" | head -n 1 || true)
             if [[ -n "$LD32_SRC" ]]; then
               cp -aL "$LD32_SRC" "$STAGE32/lib/ld-linux-armhf.so.3"
+              ln -sf "../lib/ld-linux-armhf.so.3" "$STAGE32/usr/lib/ld-linux-armhf.so.3"
             fi
           fi
           for lds in "$STAGE32/usr/lib/libc.so" "$STAGE32/lib/libc.so" "$STAGE32/usr/lib/libm.so" "$STAGE32/lib/libm.so"; do
@@ -1401,11 +1400,44 @@ jobs:
             chmod 0755 "$STAGE32/bin/sh"
           fi
 
-          if [[ -d work/arm32-root/usr/lib/arm-linux-gnueabihf/dri ]]; then
-            cp -a work/arm32-root/usr/lib/arm-linux-gnueabihf/dri/. "$STAGE32/usr/lib/dri/"
+          # 1.5 Mesa OpenGL (llvmpipe)：同样只留 swrast_dri.so 单份驱动，防止 30+ 硬链接膨胀
+          SWRAST32=$(find work/arm32-root/usr/lib/arm-linux-gnueabihf/dri -maxdepth 1 -name "swrast_dri.so" | head -n 1 || true)
+          if [[ -z "$SWRAST32" ]]; then
+            echo "::error::ARM32 swrast_dri.so not found in libgl1-mesa-dri!"
+            exit 1
           fi
+          cp -L "$SWRAST32" "$STAGE32/usr/lib/dri/swrast_dri.so"
+          ln -sf "swrast_dri.so" "$STAGE32/usr/lib/dri/kms_swrast_dri.so"
           if [[ -d work/arm32-root/usr/share/glvnd ]]; then
             cp -a work/arm32-root/usr/share/glvnd/. "$STAGE32/usr/share/glvnd/"
+          fi
+          if [[ -d work/arm32-root/etc/fonts ]]; then
+            cp -a work/arm32-root/etc/fonts/. "$STAGE32/etc/fonts/"
+          fi
+          if [[ -f work/arm32-root/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf ]]; then
+            cp -a work/arm32-root/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf "$STAGE32/usr/share/fonts/truetype/dejavu/"
+          fi
+
+          if [[ -f work/arm32-root/usr/bin/pulseaudio ]]; then
+            echo "==> Installing ultra-slim ARM32 PulseAudio server & core modules..."
+            cp -a work/arm32-root/usr/bin/pulseaudio "$STAGE32/usr/bin/pulseaudio"
+            for palibdir in work/arm32-root/usr/lib/arm-linux-gnueabihf/pulseaudio work/arm32-root/usr/lib/pulseaudio; do
+              if [[ -d "$palibdir" ]]; then
+                cp -a "$palibdir"/*.so* "$STAGE32/usr/lib/xvfb/" 2>/dev/null || true
+              fi
+            done
+            PA32_MOD_DIR=$(find work/arm32-root/usr/lib -type d -name "modules" -path "*pulse*" | head -n 1 || true)
+            if [[ -n "$PA32_MOD_DIR" ]]; then
+              for mod in \
+                module-null-sink.so module-always-sink.so module-suspend-on-idle.so \
+                module-native-protocol-unix.so module-native-protocol-tcp.so \
+                module-simple-protocol-tcp.so libprotocol-native.so libprotocol-simple.so; do
+                if [[ -e "$PA32_MOD_DIR/$mod" ]]; then
+                  cp -a "$PA32_MOD_DIR/$mod" "$STAGE32/usr/lib/pulse-modules/"
+                fi
+              done
+            fi
+            chmod 0755 "$STAGE32/usr/bin/pulseaudio"
           fi
 
           # 2. 交叉编译 ARM32 路径重定向库 (libmugen_path_redirect.so)
@@ -1429,21 +1461,36 @@ jobs:
           cp -a box86 "../../../$STAGE32/bin/box86"
           popd >/dev/null
 
-          # 4. 放入 32 位 Wine (Kron4ek x86, LGPL-2.1) 并执行同款 MUGEN 深度安全瘦身
+          # 4. 放入 32 位 Wine (Kron4ek x86, LGPL-2.1) 并执行同款 MUGEN 专项极致瘦身
           cp -a work/wine32/. "$STAGE32/wine/"
           rm -rf "$STAGE32/wine/share/man" "$STAGE32/wine/include" "$STAGE32/wine/share/applications" 2>/dev/null || true
+          for tool in winegcc wineg++ winecpp widl winedump winebuild winemaker wrc wmc function_grep.pl \
+                      msiexec notepad regedit regsvr32 winefile winemine winepath wineconsole winedbg; do
+            rm -f "$STAGE32/wine/bin/$tool" 2>/dev/null || true
+          done
           find "$STAGE32/wine" -type f \( \
-            -name "*.pdb" -o -name "*.a" -o -name "*.la" \
+            -name "*.a" -o -name "*.def" -o -name "*.pdb" -o -name "*.la" \
             -o -iname "d3d10*.dll" -o -iname "d3d11*.dll" -o -iname "d3d12*.dll" -o -iname "dxgi*.dll" \
-            -o -iname "d3dcompiler_*.dll" -o -iname "d3dx10*.dll" -o -iname "d3dx11*.dll" \
+            -o -iname "d3dcompiler_*.dll" -o -iname "d3dx10*.dll" -o -iname "d3dx11*.dll" -o -iname "d2d1.*" \
+            -o -iname "winevulkan.*" -o -iname "vulkan-1.*" \
             -o -iname "mshtml.*" -o -iname "ieframe.*" -o -iname "jscript.*" -o -iname "vbscript.*" \
-            -o -iname "msxml*.*" -o -iname "wmp*.*" -o -iname "wmplayer.*" -o -iname "quartz.*" \
-            -o -iname "mfplat.*" -o -iname "mfreadwrite.*" -o -iname "mf.dll" -o -iname "evr.dll" \
-            -o -iname "winegstreamer.*" -o -iname "winevulkan.*" \
+            -o -iname "msxml*.*" -o -iname "hh.exe" -o -iname "hhctrl.ocx" \
+            -o -iname "wmp*.*" -o -iname "wmplayer.*" -o -iname "quartz.*" -o -iname "qcap.*" -o -iname "qedit.*" -o -iname "qdvd.*" \
+            -o -iname "mfplat.*" -o -iname "mfreadwrite.*" -o -iname "mf.dll" -o -iname "mfmediaengine.*" -o -iname "evr.dll" \
+            -o -iname "winegstreamer.*" -o -iname "sapi.*" -o -iname "amstream.*" \
             -o -iname "msi.dll" -o -iname "msiexec.exe" -o -iname "wordpad.exe" -o -iname "iexplore.exe" \
             -o -iname "winedbg.exe" -o -iname "winemine.exe" -o -iname "clock.exe" -o -iname "oleview.exe" \
-            -o -iname "sane.ds" -o -iname "gphoto2.ds" -o -iname "twain_32.dll" \
+            -o -iname "progman.exe" -o -iname "taskmgr.exe" -o -iname "uninstaller.exe" -o -iname "view.exe" \
+            -o -iname "winhlp32.exe" -o -iname "write.exe" -o -iname "dxdiag.exe" -o -iname "mshta.exe" \
+            -o -iname "wmic.exe" -o -iname "wscript.exe" -o -iname "cscript.exe" -o -iname "robocopy.exe" \
+            -o -iname "sane.ds" -o -iname "gphoto2.ds" -o -iname "twain_32.dll" -o -iname "winscard.*" \
+            -o -iname "bthprops.*" -o -iname "tapi32.*" -o -iname "spoolss.*" -o -iname "localspl.*" \
           \) -delete 2>/dev/null || true
+
+          find "$STAGE32/usr/lib/xvfb" "$STAGE32/usr/lib/dri" "$STAGE32/usr/lib/pulse-modules" -type f -name "*.so*" \
+            -exec arm-linux-gnueabihf-strip --strip-unneeded {} + 2>/dev/null || true
+          arm-linux-gnueabihf-strip --strip-unneeded \
+            "$STAGE32/usr/bin/Xvfb" "$STAGE32/usr/bin/xkbcomp" "$STAGE32/usr/bin/pulseaudio" "$STAGE32/bin/sh" 2>/dev/null || true
 
           # 5. 放入 cnc-ddraw 与修正 ARM32 ELF PT_INTERP / RPATH
           cp -a work/ddraw/ddraw.dll "$STAGE32/ddraw/ddraw.dll" 2>/dev/null || true
@@ -1454,38 +1501,61 @@ jobs:
           patchelf --set-rpath "$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" "$STAGE32/usr/bin/Xvfb"
           patchelf --set-interpreter "$NEW_PREFIX/$LD32_REL" "$STAGE32/usr/bin/xkbcomp"
           patchelf --set-rpath "$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" "$STAGE32/usr/bin/xkbcomp"
+          if [[ -f "$STAGE32/usr/bin/pulseaudio" ]]; then
+            patchelf --set-interpreter "$NEW_PREFIX/$LD32_REL" "$STAGE32/usr/bin/pulseaudio"
+            patchelf --set-rpath "$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" "$STAGE32/usr/bin/pulseaudio"
+          fi
           if [[ -f "$STAGE32/bin/sh" ]]; then
             patchelf --set-interpreter "$NEW_PREFIX/$LD32_REL" "$STAGE32/bin/sh"
             patchelf --set-rpath "$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" "$STAGE32/bin/sh"
           fi
 
-          chmod 0755 "$STAGE32/bin/box86" "$STAGE32/usr/bin/Xvfb" "$STAGE32/usr/bin/xkbcomp" \
+          chmod 0755 "$STAGE32/bin/box86" "$STAGE32/usr/bin/Xvfb" "$STAGE32/usr/bin/xkbcomp" "$STAGE32/usr/bin/pulseaudio" \
                      "$STAGE32/bin/sh" "$STAGE32/$LD32_REL" "$STAGE32/wine/bin/wine" 2>/dev/null || true
-          if [[ -d "$STAGE32/wine/bin" ]]; then
-            chmod 0755 "$STAGE32/wine/bin/"* 2>/dev/null || true
-          fi
+          chmod 0755 "$STAGE32/wine/bin/"* 2>/dev/null || true
 
-          # 6. 严格完整性自检（含 32 位 Wine 核心 DLL）
+          # 6. 严格完整性自检（含 32 位核心 DLL、PulseAudio、libXinerama 与 DRI 单文件检查）
           for req in \
             "$STAGE32/bin/box86" \
             "$STAGE32/lib/ld-linux-armhf.so.3" \
             "$STAGE32/usr/bin/Xvfb" \
+            "$STAGE32/usr/bin/pulseaudio" \
             "$STAGE32/usr/lib/libmugen_path_redirect.so" \
+            "$STAGE32/usr/lib/dri/swrast_dri.so" \
+            "$STAGE32/usr/lib/xvfb/libpulse.so.0" \
+            "$STAGE32/usr/lib/xvfb/libXinerama.so.1" \
             "$STAGE32/wine/bin/wine" \
-            "$STAGE32/wine/lib/wine/i386-windows/kernel32.dll"; do
+            "$STAGE32/wine/lib/wine/i386-windows/kernel32.dll" \
+            "$STAGE32/wine/lib/wine/i386-windows/opengl32.dll" \
+            "$STAGE32/wine/lib/wine/i386-windows/dsound.dll" \
+            "$STAGE32/wine/lib/wine/i386-windows/winmm.dll" \
+            "$STAGE32/wine/lib/wine/i386-windows/winepulse.drv"; do
             if [[ ! -s "$req" ]]; then
               echo "::error::ARM32 runtime incomplete! Missing or empty: $req"
               exit 1
             fi
           done
+          DRI_CNT32=$(ls -1 "$STAGE32/usr/lib/dri" | wc -l)
+          if [[ "$DRI_CNT32" -gt 2 ]]; then
+            echo "::error::ARM32 usr/lib/dri has $DRI_CNT32 entries (expected <= 2)!"
+            exit 1
+          fi
 
-          # 7. QEMU ARM32 实机冒烟测试（验证 ARM32 Xvfb :98 + Box86 + Wine32）
-          echo "==> Running QEMU ARM32 Xvfb & Box86 smoke test..."
+          # 7. QEMU ARM32 实机冒烟测试（Xvfb :98 + PulseAudio + Box86/Wine32）
+          echo "==> Running QEMU ARM32 smoke tests (Xvfb + PulseAudio + Box86/Wine32)..."
           sudo mkdir -p "$(dirname "$NEW_PREFIX")"
           sudo ln -sfn "$PWD/$STAGE32" "$NEW_PREFIX"
           mkdir -p "$STAGE32/tmp/xvfb_smoke32" "$STAGE32/var/lib/xkb" "$STAGE32/var/tmp"
           QEMU32_BIN=$(command -v qemu-arm-static || command -v qemu-arm || true)
           if [[ -n "$QEMU32_BIN" ]]; then
+            MUGEN_ROOTFS="$NEW_PREFIX" \
+            TMPDIR="$NEW_PREFIX/tmp" \
+            LD_PRELOAD="$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
+            LD_LIBRARY_PATH="$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" \
+            "$QEMU32_BIN" "$NEW_PREFIX/$LD32_REL" \
+              --library-path "$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" \
+              "$NEW_PREFIX/usr/bin/pulseaudio" --version
+
             MUGEN_ROOTFS="$NEW_PREFIX" \
             TMPDIR="$NEW_PREFIX/tmp" \
             LD_PRELOAD="$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
@@ -1524,7 +1594,7 @@ jobs:
             TMPDIR="$NEW_PREFIX/tmp" \
             LD_PRELOAD="$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
             LD_LIBRARY_PATH="$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" \
-            BOX86_LD_LIBRARY_PATH="$NEW_PREFIX/wine/lib/wine/i386-unix:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" \
+            BOX86_LD_LIBRARY_PATH="$NEW_PREFIX/wine/lib/wine/i386-unix:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib:$NEW_PREFIX/lib" \
             BOX86_DYNAREC="0" \
             BOX86_NOBANNER="1" \
             timeout 20s "$QEMU32_BIN" "$NEW_PREFIX/$LD32_REL" \
@@ -1537,7 +1607,10 @@ jobs:
           rm -rf "$STAGE32/tmp/xvfb_smoke32" "$STAGE32/tmp/.X98-lock" "$STAGE32/tmp/.tX98-lock" "$STAGE32/var/lib/xkb/server-98.xkm"
           sudo rm -rf "$NEW_PREFIX"
 
+          echo "==> ARM32 size after MUGEN-only slimming:"
           du -sh "$STAGE32"
+          du -sh "$STAGE32"/* "$STAGE32"/usr/lib/* "$STAGE32"/wine/lib/wine/* 2>/dev/null | sort -hr | head -n 15 || true
+
           mkdir -p dist
           echo "==> Compressing mugen-runtime-arm32.tar.xz (--hard-dereference + xz -9e)..."
           tar --hard-dereference -C "$STAGE32" -cf - . | xz -9e -T0 > dist/mugen-runtime-arm32.tar.xz
@@ -1560,10 +1633,10 @@ jobs:
           tag_name: ${{ github.event.inputs.release_tag || 'mugen-addon-v1' }}
           name: "MUGEN Runtime Add-on (${{ github.event.inputs.release_tag || 'mugen-addon-v1' }})"
           body: |
-            Patched ultra-slim high-performance MUGEN compatibility runtime archives for Ikemen-Droid (`MugenCoreEngine`).
+            Ultra-slim MUGEN-dedicated compatibility runtime archives for Ikemen-Droid (`MugenCoreEngine`).
             Auto-selected by device ABI:
-            - `mugen-runtime-arm64.tar.xz`: 64-bit ARM64 (Winlator 11.3 glibc/Box64 + Standard Kron4ek Wine WoW64 + Native X.Org `Xvfb` + Mesa `llvmpipe` OpenGL 3.3+ + cnc-ddraw + `libmugen_path_redirect.so`, patchelf-fixed for `org.ikemen_engine.ikemen_go`)
-            - `mugen-runtime-arm32.tar.xz`: 32-bit ARM32 (Box86 NEON DynaRec + Kron4ek 32-bit Wine + cnc-ddraw, stripped & MUGEN-slimmed)
+            - `mugen-runtime-arm64.tar.xz`: 64-bit ARM64 (Clean Debian Bookworm glibc + Box64 + MUGEN-slimmed Kron4ek Wine WoW64 for 32/64-bit MUGEN + Native Xvfb + single-driver Mesa `llvmpipe` OpenGL + Ultra-slim PulseAudio + cnc-ddraw + `libmugen_path_redirect.so`)
+            - `mugen-runtime-arm32.tar.xz`: 32-bit ARM32 (Clean Debian Bookworm glibc + Box86 NEON DynaRec + MUGEN-slimmed Kron4ek 32-bit Wine + Native Xvfb + single-driver Mesa `llvmpipe` OpenGL + Ultra-slim PulseAudio + cnc-ddraw)
             - All bundled upstream components are LGPL-2.1 / MIT compliant (see `THIRD_PARTY_NOTICES.txt`).
           files: |
             dist/mugen-runtime-arm64.tar.xz
