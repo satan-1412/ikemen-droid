@@ -786,6 +786,26 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                     } catch (Throwable t) {
                         binDiag.append("  mugen.cfg dump err: ").append(t.getMessage()).append("\n");
                     }
+                    try {
+                        File gDir = (mGameRoot != null && !mGameRoot.isEmpty()) ? new File(mGameRoot) : null;
+                        if (gDir != null && gDir.isDirectory()) {
+                            File[] gFiles = gDir.listFiles();
+                            binDiag.append("  --- gameRoot DLLs ---\n    ");
+                            int dc = 0;
+                            if (gFiles != null) {
+                                for (File gf : gFiles) {
+                                    if (gf.isFile() && gf.getName().toLowerCase(Locale.US).endsWith(".dll")) {
+                                        binDiag.append(gf.getName()).append("(").append(gf.length()).append(") ");
+                                        dc++;
+                                    }
+                                }
+                            }
+                            if (dc == 0) binDiag.append("(none)");
+                            binDiag.append("\n");
+                        }
+                    } catch (Throwable t) {
+                        binDiag.append("  gameRoot DLLs err: ").append(t.getMessage()).append("\n");
+                    }
                     binDiag.append("  CMD=").append(cmd.toString()).append("\n");
                     appendHistoryLog(binDiag.toString());
 
@@ -1276,7 +1296,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             env.put("WINESERVER", wineServerElf.getAbsolutePath());
         }
         env.put("WINEDLLPATH", is64 ? (rt + "/opt/wine/lib/wine") : (rt + "/wine/lib/wine"));
-        env.put("WINEDEBUG", "-all,err+module,err+process,err+exec,err+wow,err+ntdll,err+loaddll,trace+x11drv,err+ddraw,err+d3d,err+wgl,err+gdi,trace+pulse,trace+mmdevapi,err+dsound,warn+dsound");
+        env.put("WINEDEBUG", "-all,err+module,err+process,err+exec,err+wow,err+ntdll,trace+loaddll,trace+x11drv,trace+win,err+ddraw,err+d3d,err+wgl,err+gdi,trace+pulse,trace+mmdevapi,trace+dsound,trace+winmm");
         env.put("WINEDLLOVERRIDES", isDirectxDdrawMode()
                 ? "mscoree,mshtml=;ddraw=n,b"
                 : "mscoree,mshtml=");
