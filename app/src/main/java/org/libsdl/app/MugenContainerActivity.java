@@ -670,8 +670,13 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                                     new File(rtDir, "usr/lib/libc.so.6"),
                                     new File(rtDir, "usr/bin/Xvfb"),
                                     new File(rtDir, "usr/lib/dri/swrast_dri.so"),
+                                    new File(rtDir, "usr/lib/xvfb/libGL.so.1"),
+                                    new File(rtDir, "usr/lib/xvfb/libpulse.so.0"),
                                     new File(rtDir, "opt/wine/lib/wine/x86_64-unix/ntdll.so"),
                                     new File(rtDir, "opt/wine/lib/wine/x86_64-unix/winex11.so"),
+                                    new File(rtDir, "opt/wine/lib/wine/x86_64-unix/winepulse.so"),
+                                    new File(rtDir, "opt/wine/lib/wine/x86_64-windows/winepulse.drv"),
+                                    new File(rtDir, "opt/wine/lib/wine/i386-windows/winepulse.drv"),
                                     new File(rtDir, "opt/wine/lib/wine/x86_64-windows/wow64.dll"),
                                     new File(rtDir, "opt/wine/lib/wine/x86_64-windows/kernel32.dll"),
                                     new File(rtDir, "opt/wine/lib/wine/i386-windows/kernel32.dll"),
@@ -686,8 +691,12 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                                     new File(rtDir, "usr/lib/libc.so.6"),
                                     new File(rtDir, "usr/bin/Xvfb"),
                                     new File(rtDir, "usr/lib/dri/swrast_dri.so"),
+                                    new File(rtDir, "usr/lib/xvfb/libGL.so.1"),
+                                    new File(rtDir, "usr/lib/xvfb/libpulse.so.0"),
                                     new File(rtDir, "wine/lib/wine/i386-unix/ntdll.so"),
                                     new File(rtDir, "wine/lib/wine/i386-unix/winex11.so"),
+                                    new File(rtDir, "wine/lib/wine/i386-unix/winepulse.so"),
+                                    new File(rtDir, "wine/lib/wine/i386-windows/winepulse.drv"),
                                     new File(rtDir, "wine/lib/wine/i386-windows/kernel32.dll"),
                                     new File(rtDir, "home/xuser/.wine/drive_c/windows/system32/kernel32.dll")
                             };
@@ -722,6 +731,60 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                             }
                         }
                         binDiag.append("\n");
+                    }
+                    try {
+                        File ur = new File(rtDir, "home/xuser/.wine/user.reg");
+                        if (ur.isFile()) {
+                            binDiag.append("  --- user.reg [X11 Driver / Drivers] ---\n");
+                            try (BufferedReader urBr = new BufferedReader(new InputStreamReader(new FileInputStream(ur), StandardCharsets.UTF_8))) {
+                                String ul;
+                                boolean inTarget = false;
+                                int dumped = 0;
+                                while ((ul = urBr.readLine()) != null && dumped < 30) {
+                                    String t = ul.trim();
+                                    if (t.startsWith("[")) {
+                                        inTarget = t.contains("Software\\\\Wine\\\\X11 Driver")
+                                                || t.contains("Software\\\\Wine\\\\Drivers");
+                                    }
+                                    if (inTarget && !t.isEmpty()) {
+                                        binDiag.append("    ").append(t).append("\n");
+                                        dumped++;
+                                    }
+                                }
+                                if (dumped == 0) binDiag.append("    (no matching sections)\n");
+                            }
+                        } else {
+                            binDiag.append("  user.reg [MISSING]\n");
+                        }
+                    } catch (Throwable t) {
+                        binDiag.append("  user.reg dump err: ").append(t.getMessage()).append("\n");
+                    }
+                    try {
+                        File mcfg = (mGameRoot != null && !mGameRoot.isEmpty()) ? new File(mGameRoot, "data/mugen.cfg") : null;
+                        if (mcfg != null && mcfg.isFile()) {
+                            binDiag.append("  --- mugen.cfg key lines ---\n");
+                            try (BufferedReader cfgBr = new BufferedReader(new InputStreamReader(new FileInputStream(mcfg), StandardCharsets.UTF_8))) {
+                                String cl;
+                                int dumped = 0;
+                                while ((cl = cfgBr.readLine()) != null && dumped < 25) {
+                                    String t = cl.trim();
+                                    if (t.isEmpty() || t.startsWith(";")) continue;
+                                    String low = t.toLowerCase(Locale.US);
+                                    if (low.startsWith("rendermode") || low.startsWith("fullscreen")
+                                            || low.startsWith("gamewidth") || low.startsWith("gameheight")
+                                            || low.startsWith("width") || low.startsWith("height")
+                                            || low.startsWith("sound") || low.startsWith("masterwavvolume")
+                                            || low.startsWith("masterbgmvolume") || low.startsWith("wavchannels")) {
+                                        binDiag.append("    ").append(t).append("\n");
+                                        dumped++;
+                                    }
+                                }
+                            }
+                        } else {
+                            binDiag.append("  mugen.cfg [MISSING]\n");
+                        }
+                    } catch (Throwable t) {
+                        binDiag.append("  mugen.cfg dump err: ").append(t.getMessage()).append("\n");
                     }
                     binDiag.append("  CMD=").append(cmd.toString()).append("\n");
                     appendHistoryLog(binDiag.toString());
@@ -1213,7 +1276,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             env.put("WINESERVER", wineServerElf.getAbsolutePath());
         }
         env.put("WINEDLLPATH", is64 ? (rt + "/opt/wine/lib/wine") : (rt + "/wine/lib/wine"));
-        env.put("WINEDEBUG", "-all,err+module,err+process,err+exec,err+wow,err+ntdll,err+loaddll,err+x11drv,warn+x11drv,err+ddraw,err+d3d,err+wgl,err+gdi,err+pulse,warn+pulse,err+mmdevapi,warn+mmdevapi,err+dsound,warn+dsound");
+        env.put("WINEDEBUG", "-all,err+module,err+process,err+exec,err+wow,err+ntdll,err+loaddll,trace+x11drv,err+ddraw,err+d3d,err+wgl,err+gdi,trace+pulse,trace+mmdevapi,err+dsound,warn+dsound");
         env.put("WINEDLLOVERRIDES", isDirectxDdrawMode()
                 ? "mscoree,mshtml=;ddraw=n,b"
                 : "mscoree,mshtml=");
@@ -1304,9 +1367,9 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             }
             if (updated.contains("[Software\\\\Wine\\\\Drivers]")) {
                 if (updated.matches("(?s).*\\[Software\\\\\\\\Wine\\\\\\\\Drivers\\][^\\[]*\"Audio\"=\"[^\"]*\".*")) {
-                    updated = updated.replaceAll("(?m)^\"Audio\"=\"[^\"]*\"$", "\"Audio\"=\"pulse\"");
+                    updated = updated.replaceAll("(?m)^\"Audio\"=\"[^\"]*\"[^\\r\\n]*$", "\"Audio\"=\"pulse\"");
                 } else {
-                    updated = updated.replace("[Software\\\\Wine\\\\Drivers]", "[Software\\\\Wine\\\\Drivers]\n\"Audio\"=\"pulse\"");
+                    updated = updated.replaceFirst("(?m)^(\\[Software\\\\\\\\Wine\\\\\\\\Drivers\\][^\\r\\n]*)$", "$1\n\"Audio\"=\"pulse\"");
                 }
             } else {
                 updated = updated + "\n[Software\\\\Wine\\\\Drivers]\n"
