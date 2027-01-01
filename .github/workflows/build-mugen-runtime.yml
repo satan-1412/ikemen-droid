@@ -1499,13 +1499,14 @@ jobs:
 
           if ! MUGEN_ROOTFS="$NEW_PREFIX" \
             TMPDIR="$NEW_PREFIX/tmp" \
-            LD_PRELOAD="$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
-            LD_LIBRARY_PATH="$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib" \
-            "$QEMU_BIN" "$NEW_PREFIX/$LD_REL" \
+            "$QEMU_BIN" \
+              -E "LD_PRELOAD=$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
+              -E "LD_LIBRARY_PATH=$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib" \
+              "$NEW_PREFIX/$LD_REL" \
               --library-path "$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib" \
               "$NEW_PREFIX/usr/bin/pulseaudio" --version; then
             echo "==> pulseaudio smoke failed, dumping LD_DEBUG=libs:"
-            LD_DEBUG=libs "$QEMU_BIN" "$NEW_PREFIX/$LD_REL" \
+            "$QEMU_BIN" -E "LD_DEBUG=libs" "$NEW_PREFIX/$LD_REL" \
               --library-path "$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib" \
               "$NEW_PREFIX/usr/bin/pulseaudio" --version 2>&1 | head -n 80 || true
             exit 1
@@ -1513,12 +1514,13 @@ jobs:
 
           MUGEN_ROOTFS="$NEW_PREFIX" \
           TMPDIR="$NEW_PREFIX/tmp" \
-          LD_PRELOAD="$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
-          LD_LIBRARY_PATH="$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
           LIBGL_DRIVERS_PATH="$NEW_PREFIX/usr/lib/dri" \
           LIBGL_ALWAYS_SOFTWARE="1" \
-          PATH="$NEW_PREFIX/usr/bin:$NEW_PREFIX/bin:/usr/bin:/bin" \
-          "$QEMU_BIN" "$NEW_PREFIX/$LD_REL" \
+          "$QEMU_BIN" \
+            -E "LD_PRELOAD=$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
+            -E "LD_LIBRARY_PATH=$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
+            -E "PATH=$NEW_PREFIX/usr/bin:$NEW_PREFIX/bin:/usr/bin:/bin" \
+            "$NEW_PREFIX/$LD_REL" \
             --library-path "$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
             "$NEW_PREFIX/usr/bin/Xvfb" :99 -screen 0 640x480x24 \
             -fbdir "$NEW_PREFIX/tmp/xvfb_smoke" \
@@ -1542,16 +1544,18 @@ jobs:
           cat work/xvfb_smoke.log || true
 
           # 严格断言 Box64 + Wine --version 必须成功输出 wine- 且零 GLIBC/缺库错误
+          # 注意：LD_PRELOAD/LD_LIBRARY_PATH 必须通过 qemu -E 仅传给 ARM64 guest，绝不能传给宿主机 x86_64 的 timeout/qemu！
           WINE_SMOKE_RC=0
           MUGEN_ROOTFS="$NEW_PREFIX" \
           TMPDIR="$NEW_PREFIX/tmp" \
-          LD_PRELOAD="$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
-          LD_LIBRARY_PATH="$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
           BOX64_LD_LIBRARY_PATH="$NEW_PREFIX/opt/wine/lib/wine/x86_64-unix:$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
           BOX64_DYNAREC="0" \
           BOX64_NOBANNER="1" \
-          PATH="$NEW_PREFIX/opt/wine/bin:$NEW_PREFIX/usr/local/bin:$NEW_PREFIX/usr/bin:$NEW_PREFIX/bin:/usr/bin:/bin" \
-          timeout 25s "$QEMU_BIN" "$NEW_PREFIX/$LD_REL" \
+          timeout 25s "$QEMU_BIN" \
+            -E "LD_PRELOAD=$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
+            -E "LD_LIBRARY_PATH=$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
+            -E "PATH=$NEW_PREFIX/opt/wine/bin:$NEW_PREFIX/usr/local/bin:$NEW_PREFIX/usr/bin:$NEW_PREFIX/bin:/usr/bin:/bin" \
+            "$NEW_PREFIX/$LD_REL" \
             --library-path "$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
             "$NEW_PREFIX/usr/local/bin/box64" "$NEW_PREFIX/opt/wine/bin/wine" --version \
             > work/wine_smoke.log 2>&1 || WINE_SMOKE_RC=$?
@@ -1924,12 +1928,13 @@ jobs:
             if ! MUGEN_ROOTFS="$NEW_PREFIX" \
               TMPDIR="$NEW_PREFIX/tmp" \
               GLIBC_TUNABLES="glibc.pthread.rseq=0" \
-              LD_PRELOAD="$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
-              LD_LIBRARY_PATH="$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib" \
-              "$QEMU32_BIN" "$NEW_PREFIX/$LD32_REL" \
+              "$QEMU32_BIN" \
+                -E "LD_PRELOAD=$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
+                -E "LD_LIBRARY_PATH=$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib" \
+                "$NEW_PREFIX/$LD32_REL" \
                 --library-path "$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib" \
                 "$NEW_PREFIX/usr/bin/pulseaudio" --version; then
-              LD_DEBUG=libs "$QEMU32_BIN" "$NEW_PREFIX/$LD32_REL" \
+              "$QEMU32_BIN" -E "LD_DEBUG=libs" "$NEW_PREFIX/$LD32_REL" \
                 --library-path "$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib/pulse-modules:$NEW_PREFIX/usr/lib" \
                 "$NEW_PREFIX/usr/bin/pulseaudio" --version 2>&1 | head -n 80 || true
               exit 1
@@ -1938,12 +1943,13 @@ jobs:
             MUGEN_ROOTFS="$NEW_PREFIX" \
             TMPDIR="$NEW_PREFIX/tmp" \
             GLIBC_TUNABLES="glibc.pthread.rseq=0" \
-            LD_PRELOAD="$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
-            LD_LIBRARY_PATH="$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
             LIBGL_DRIVERS_PATH="$NEW_PREFIX/usr/lib/dri" \
             LIBGL_ALWAYS_SOFTWARE="1" \
-            PATH="$NEW_PREFIX/usr/bin:$NEW_PREFIX/bin:/usr/bin:/bin" \
-            "$QEMU32_BIN" "$NEW_PREFIX/$LD32_REL" \
+            "$QEMU32_BIN" \
+              -E "LD_PRELOAD=$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
+              -E "LD_LIBRARY_PATH=$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
+              -E "PATH=$NEW_PREFIX/usr/bin:$NEW_PREFIX/bin:/usr/bin:/bin" \
+              "$NEW_PREFIX/$LD32_REL" \
               --library-path "$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
               "$NEW_PREFIX/usr/bin/Xvfb" :98 -screen 0 640x480x24 \
               -fbdir "$NEW_PREFIX/tmp/xvfb_smoke32" \
@@ -1975,12 +1981,13 @@ jobs:
             MUGEN_ROOTFS="$NEW_PREFIX" \
             TMPDIR="$NEW_PREFIX/tmp" \
             GLIBC_TUNABLES="glibc.pthread.rseq=0" \
-            LD_PRELOAD="$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
-            LD_LIBRARY_PATH="$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
             BOX86_LD_LIBRARY_PATH="$NEW_PREFIX/wine/lib/wine/i386-unix:$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
             BOX86_DYNAREC="0" \
             BOX86_NOBANNER="1" \
-            timeout 25s "$QEMU32_BIN" "$NEW_PREFIX/$LD32_REL" \
+            timeout 25s "$QEMU32_BIN" \
+              -E "LD_PRELOAD=$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
+              -E "LD_LIBRARY_PATH=$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
+              "$NEW_PREFIX/$LD32_REL" \
               --library-path "$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
               "$NEW_PREFIX/bin/box86" "$NEW_PREFIX/wine/bin/wine" --version \
               > work/wine32_smoke.log 2>&1 || WINE32_SMOKE_RC=$?
