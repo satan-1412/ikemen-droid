@@ -1610,20 +1610,19 @@ jobs:
           echo "------------------------------------------------------------------"
 
           WINE_EXEC_RC=0
-          mkdir -p "$STAGE/tmp/smoke_prefix64/drive_c/windows/system32" "$STAGE/tmp/smoke_prefix64/dosdevices"
-          ln -sfn "../drive_c" "$STAGE/tmp/smoke_prefix64/dosdevices/c:"
-          ln -sfn "/" "$STAGE/tmp/smoke_prefix64/dosdevices/z:"
+          rm -rf "$STAGE/tmp/smoke_prefix64"
+          mkdir -p "$STAGE/tmp/smoke_prefix64"
           MUGEN_ROOTFS="$NEW_PREFIX" \
           TMPDIR="$NEW_PREFIX/tmp" \
           DISPLAY="" \
           WINEPREFIX="$NEW_PREFIX/tmp/smoke_prefix64" \
-          WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe,wineboot.exe,services.exe,winedevice.exe,plugplay.exe,winevulkan=" \
+          WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe,services.exe,winedevice.exe,plugplay.exe,explorer.exe,winevulkan=" \
           WINEDEBUG="-all,err+module,err+ntdll" \
           BOX64_LD_LIBRARY_PATH="$NEW_PREFIX/opt/wine/lib/wine/x86_64-unix:$NEW_PREFIX/lib/x86_64-linux-gnu:$NEW_PREFIX/usr/lib/x86_64-linux-gnu" \
           BOX64_LD_PRELOAD="" \
           BOX64_DYNAREC="0" \
           BOX64_NOBANNER="1" \
-          timeout -k 5s 120s "$QEMU_BIN" \
+          timeout -k 5s 180s "$QEMU_BIN" \
             -E "LD_PRELOAD=$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
             -E "LD_LIBRARY_PATH=$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
             -E "PATH=$NEW_PREFIX/opt/wine/bin:$NEW_PREFIX/usr/local/bin:$NEW_PREFIX/usr/bin:$NEW_PREFIX/bin" \
@@ -2131,21 +2130,20 @@ jobs:
             cat work/wine32_smoke.log || true
 
             WINE32_EXEC_RC=0
-            mkdir -p "$STAGE32/tmp/smoke_prefix32/drive_c/windows/system32" "$STAGE32/tmp/smoke_prefix32/dosdevices"
-            ln -sfn "../drive_c" "$STAGE32/tmp/smoke_prefix32/dosdevices/c:"
-            ln -sfn "/" "$STAGE32/tmp/smoke_prefix32/dosdevices/z:"
+            rm -rf "$STAGE32/tmp/smoke_prefix32"
+            mkdir -p "$STAGE32/tmp/smoke_prefix32"
             MUGEN_ROOTFS="$NEW_PREFIX" \
             TMPDIR="$NEW_PREFIX/tmp" \
             DISPLAY="" \
             GLIBC_TUNABLES="glibc.pthread.rseq=0" \
             WINEPREFIX="$NEW_PREFIX/tmp/smoke_prefix32" \
-            WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe,wineboot.exe,services.exe,winedevice.exe,plugplay.exe,winevulkan=" \
+            WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe,services.exe,winedevice.exe,plugplay.exe,explorer.exe,winevulkan=" \
             WINEDEBUG="-all,err+module,err+ntdll" \
             BOX86_LD_LIBRARY_PATH="$NEW_PREFIX/wine/lib/wine/i386-unix:$NEW_PREFIX/lib/i386-linux-gnu:$NEW_PREFIX/usr/lib/i386-linux-gnu" \
             BOX86_LD_PRELOAD="" \
             BOX86_DYNAREC="0" \
             BOX86_NOBANNER="1" \
-            timeout -k 5s 120s "$QEMU32_BIN" \
+            timeout -k 5s 180s "$QEMU32_BIN" \
               -E "LD_PRELOAD=$NEW_PREFIX/usr/lib/libmugen_path_redirect.so" \
               -E "LD_LIBRARY_PATH=$NEW_PREFIX/lib:$NEW_PREFIX/usr/lib/xvfb:$NEW_PREFIX/usr/lib" \
               -E "PATH=$NEW_PREFIX/wine/bin:$NEW_PREFIX/bin:$NEW_PREFIX/usr/bin" \
