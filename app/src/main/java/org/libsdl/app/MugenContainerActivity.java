@@ -1296,7 +1296,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             env.put("WINESERVER", wineServerElf.getAbsolutePath());
         }
         env.put("WINEDLLPATH", is64 ? (rt + "/opt/wine/lib/wine") : (rt + "/wine/lib/wine"));
-        env.put("WINEDEBUG", "-all,err+module,err+process,err+exec,err+wow,err+ntdll,trace+loaddll,+x11drv,+win,err+ddraw,err+d3d,err+wgl,err+gdi,+pulse,+mmdevapi,+dsound,+winmm");
+        env.put("WINEDEBUG", "-all,err+module,err+process,err+exec,err+wow,err+ntdll,+x11drv,+win,err+ddraw,err+d3d,err+wgl,err+gdi,warn+gdi,err+pulse,err+mmdevapi,err+dsound,err+winmm");
         env.put("WINEDLLOVERRIDES", isDirectxDdrawMode()
                 ? "mscoree,mshtml=;ddraw=n,b"
                 : "mscoree,mshtml=");
@@ -1378,12 +1378,12 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             }
             String updated = text;
             if (updated.contains("[Software\\\\Wine\\\\X11 Driver]")) {
-                updated = updated.replace("\"Managed\"=\"N\"", "\"Managed\"=\"Y\"")
+                updated = updated.replace("\"Managed\"=\"Y\"", "\"Managed\"=\"N\"")
                         .replace("\"Decorated\"=\"Y\"", "\"Decorated\"=\"N\"");
             } else {
                 updated = updated + "\n[Software\\\\Wine\\\\X11 Driver]\n"
                         + "\"Decorated\"=\"N\"\n"
-                        + "\"Managed\"=\"Y\"\n"
+                        + "\"Managed\"=\"N\"\n"
                         + "\"UseTakeFocus\"=\"N\"\n";
             }
             if (updated.contains("[Software\\\\Wine\\\\Drivers]")) {
@@ -1797,14 +1797,14 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                             sampleRate,
                             android.media.AudioFormat.CHANNEL_OUT_STEREO,
                             android.media.AudioFormat.ENCODING_PCM_16BIT);
-                    int trackBuf = Math.max(minBuf, 4096);
+                    int trackBuf = Math.max(minBuf * 2, 16384);
                     android.media.AudioTrack track = null;
                     try {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                             track = new android.media.AudioTrack.Builder()
                                     .setAudioAttributes(new android.media.AudioAttributes.Builder()
-                                            .setUsage(android.media.AudioAttributes.USAGE_GAME)
-                                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
                                             .build())
                                     .setAudioFormat(new android.media.AudioFormat.Builder()
                                             .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
@@ -1813,7 +1813,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                                             .build())
                                     .setBufferSizeInBytes(trackBuf)
                                     .setTransferMode(android.media.AudioTrack.MODE_STREAM)
-                                    .setPerformanceMode(android.media.AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                                    .setPerformanceMode(android.media.AudioTrack.PERFORMANCE_MODE_NONE)
                                     .build();
                         } else {
                             track = new android.media.AudioTrack(
@@ -1826,17 +1826,32 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                         }
                         mAudioTrack = track;
                         track.play();
-                        byte[] buf = new byte[2048];
+                        byte[] buf = new byte[4096];
+                        long rxBytes = 0L;
+                        int maxPeak = 0;
+                        int lastWrite = 0;
+                        long lastStatMs = 0L;
                         while (!mShuttingDown && !Thread.currentThread().isInterrupted()) {
                             java.net.Socket s = null;
                             try {
                                 s = new java.net.Socket("127.0.0.1", pcmPort);
                                 s.setTcpNoDelay(true);
-                                mAudioDiagStatus = "streaming(native=" + nativePort + ",pcm=" + pcmPort + ")";
+                                mAudioDiagStatus = "connected(native=" + nativePort + ",pcm=" + pcmPort + ",rx=" + rxBytes + ")";
                                 java.io.InputStream is = s.getInputStream();
                                 int n;
                                 while (!mShuttingDown && (n = is.read(buf)) > 0) {
-                                    track.write(buf, 0, n);
+                                    rxBytes += n;
+                                    for (int i = 0; i + 1 < n; i += 2) {
+                                        int sample = (buf[i] & 0xFF) | (buf[i + 1] << 8);
+                                        int abs = sample < 0 ? -sample : sample;
+                                        if (abs > maxPeak) maxPeak = abs;
+                                    }
+                                    lastWrite = track.write(buf, 0, n);
+                                    long nowMs = System.currentTimeMillis();
+                                    if (nowMs - lastStatMs >= 1000L) {
+                                        lastStatMs = nowMs;
+                                        mAudioDiagStatus = "streaming(rx=" + rxBytes + ",peak=" + maxPeak + ",w=" + lastWrite + ")";
+                                    }
                                 }
                             } catch (Throwable ignored) {
                                 try { Thread.sleep(200L); } catch (InterruptedException ie) { break; }

@@ -106,6 +106,7 @@ public class MugenXServer {
     private volatile int mMapWindowCount = 0;
     private volatile int mPutImageCount = 0;
     private volatile int mCopyAreaCount = 0;
+    private volatile int mInjectedKeyCount = 0;
     private volatile String mLastPutInfo = "";
     private volatile String mLastProbeSignature = "";
     private int mSameProbeRepeatCount = 0;
@@ -203,7 +204,7 @@ public class MugenXServer {
     public String getLiveStatusText() {
         if (mUsingNativeXvfb) {
             return "Xvfb(:" + mDisplayNumber + ") " + mScreenWidth + "x" + mScreenHeight
-                    + " | frames:" + mTotalFrames;
+                    + " | frames:" + mTotalFrames + " | keys:" + mInjectedKeyCount;
         }
         StringBuilder sb = new StringBuilder();
         sb.append("X11:").append(mClients.size()).append("/").append(mTotalClients)
@@ -972,65 +973,50 @@ public class MugenXServer {
                 }
                 return;
             }
-            int focusCid = 0;
-            int focusArea = 0;
+            StringBuilder summary = new StringBuilder();
             StringBuilder sigSb = new StringBuilder();
-            List<String> winLines = new ArrayList<>();
+            sigSb.append(totalChildren).append(':');
+            for (int i = 0; i < nChildren; i++) {
+                int off = 32 + i * 4;
+                if (off + 4 > qtRep.length) break;
+                int cid = readLE32(qtRep, off);
 
-            for (int i = 0; i < nChildren && 32 + i * 4 + 4 <= qtRep.length; i++) {
-                int cid = readLE32(qtRep, 32 + i * 4);
+                // 只读查询：GetWindowAttributes (opcode=3)
+                byte[] wa = new byte[]{ 3, 0, 2, 0, 0, 0, 0, 0 };
+                writeLE32(wa, 4, cid);
+                out.write(wa);
+                out.flush();
+                byte[] waRep = readX11Reply(in);
+                if (waRep == null || waRep.length < 32) continue;
+                int mapState = waRep[26] & 0xFF; // 0=Unmapped, 1=Unviewable, 2=Viewable
+                int overrideRedir = waRep[27] & 0xFF;
+
+                // 只读查询：GetGeometry (opcode=14)
                 byte[] gg = new byte[]{ 14, 0, 2, 0, 0, 0, 0, 0 };
                 writeLE32(gg, 4, cid);
                 out.write(gg);
                 out.flush();
                 byte[] ggRep = readX11Reply(in);
-                if (ggRep == null) continue;
+                if (ggRep == null || ggRep.length < 24) continue;
+                int depth = ggRep[1] & 0xFF;
                 int wx = (short) readLE16(ggRep, 12);
                 int wy = (short) readLE16(ggRep, 14);
                 int ww = readLE16(ggRep, 16);
                 int wh = readLE16(ggRep, 18);
 
-                byte[] ga = new byte[]{ 3, 0, 2, 0, 0, 0, 0, 0 };
-                writeLE32(ga, 4, cid);
-                out.write(ga);
-                out.flush();
-                byte[] gaRep = readX11Reply(in);
-                int mapState = (gaRep != null) ? (gaRep[26] & 0xFF) : -1;
-
-                if (winLines.size() < 20) {
-                    winLines.add("Xvfb Win 0x" + Integer.toHexString(cid) + " " + ww + "x" + wh
-                            + " @" + wx + "," + wy + " map=" + mapState);
-                }
-                sigSb.append(cid).append(':').append(ww).append('x').append(wh)
-                     .append('m').append(mapState).append(';');
-
-                if (mapState == 2 && ww >= 320 && wh >= 200) {
-                    int area = ww * wh;
-                    if (area >= focusArea) {
-                        focusArea = area;
-                        focusCid = cid;
-                    }
-                }
+                if (summary.length() > 0) summary.append(", ");
+                summary.append("0x").append(Integer.toHexString(cid))
+                        .append("[ms=").append(mapState)
+                        .append(",or=").append(overrideRedir)
+                        .append(",d=").append(depth)
+                        .append(",").append(ww).append("x").append(wh)
+                        .append("@").append(wx).append(",").append(wy).append("]");
+                sigSb.append(cid).append(',').append(mapState).append(',').append(ww).append('x').append(wh).append(';');
             }
-            sigSb.append("tot=").append(totalChildren);
             String sig = sigSb.toString();
-            boolean changed = !sig.equals(mLastProbeSignature);
-            if (changed) {
+            if (!sig.equals(mLastProbeSignature) || (++mSameProbeRepeatCount % 10 == 0)) {
                 mLastProbeSignature = sig;
-                mSameProbeRepeatCount = 0;
-            } else {
-                mSameProbeRepeatCount++;
-            }
-            if (changed || (mSameProbeRepeatCount % 10 == 0)) {
-                for (String wl : winLines) logDiag(wl);
-                logDiag("Xvfb Probe #" + probeIndex + ": total=" + totalChildren);
-            }
-
-            if (focusCid != 0) {
-                byte[] foc = new byte[]{ 42, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-                writeLE32(foc, 4, focusCid);
-                out.write(foc);
-                out.flush();
+                logDiag("Xvfb Probe #" + probeIndex + ": children=" + totalChildren + " -> " + summary);
             }
         } catch (Throwable ignored) {
         } finally {
@@ -1122,6 +1108,7 @@ public class MugenXServer {
                 pkt[5] = (byte) keycode;
                 mXtestOut.write(pkt);
                 mXtestOut.flush();
+                mInjectedKeyCount++;
             } catch (Throwable t) {
                 closeXtestLocked();
             }
