@@ -63,9 +63,19 @@ public class MugenXRenderer {
     private volatile int mCurrentFps = 0;
     private volatile long mTotalPresentedFrames = 0;
     private Thread mRenderThread;
+    private volatile android.content.Context mAppContext = null;
+    private volatile int mTargetFps = 60;
 
     public MugenXRenderer(boolean vsyncEnabled) {
         this.mVsyncEnabled = vsyncEnabled;
+    }
+
+    public void attachContext(android.content.Context ctx) {
+        this.mAppContext = (ctx != null) ? ctx.getApplicationContext() : null;
+    }
+
+    public void setTargetFps(int fps) {
+        this.mTargetFps = fps;
     }
 
     public int getCurrentFps() {
@@ -163,9 +173,25 @@ public class MugenXRenderer {
 
         @Override
         public void run() {
+            try {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY);
+            } catch (Throwable ignored) {}
+
             if (!initEgl()) {
                 Log.e(TAG, "EGL14 init failed");
                 return;
+            }
+
+            Object adpfSession = null;
+            if (android.os.Build.VERSION.SDK_INT >= 31 && mAppContext != null) {
+                try {
+                    android.os.PerformanceHintManager phm =
+                            (android.os.PerformanceHintManager) mAppContext.getSystemService(android.content.Context.PERFORMANCE_HINT_SERVICE);
+                    if (phm != null) {
+                        long targetNs = (mTargetFps <= 0) ? 8_333_333L : (1_000_000_000L / Math.max(30, mTargetFps));
+                        adpfSession = phm.createHintSession(new int[]{ android.os.Process.myTid() }, targetNs);
+                    }
+                } catch (Throwable ignored) {}
             }
 
             long fpsWindowStart = System.nanoTime();
@@ -202,6 +228,8 @@ public class MugenXRenderer {
                         }
                     }
 
+                    long workStartNs = System.nanoTime();
+
                     if (surfDirty) {
                         destroyWindowSurface();
                         if (surf != null && surf.isValid()) {
@@ -221,9 +249,15 @@ public class MugenXRenderer {
                     if (texW > 0 && texH > 0) {
                         drawQuad(sw, sh, texW, texH);
                         EGL14.eglSwapBuffers(eglDisplay, eglSurface);
+                        long now = System.nanoTime();
+                        if (adpfSession != null && android.os.Build.VERSION.SDK_INT >= 31) {
+                            try {
+                                ((android.os.PerformanceHintManager.Session) adpfSession)
+                                        .reportActualWorkDuration(Math.max(1L, now - workStartNs));
+                            } catch (Throwable ignored) {}
+                        }
                         mTotalPresentedFrames++;
                         fpsCounter++;
-                        long now = System.nanoTime();
                         if (now - fpsWindowStart >= 1_000_000_000L) {
                             mCurrentFps = fpsCounter;
                             fpsCounter = 0;
@@ -232,6 +266,11 @@ public class MugenXRenderer {
                     }
                 }
             } finally {
+                if (adpfSession != null && android.os.Build.VERSION.SDK_INT >= 31) {
+                    try {
+                        ((android.os.PerformanceHintManager.Session) adpfSession).close();
+                    } catch (Throwable ignored) {}
+                }
                 releaseEgl();
             }
         }
@@ -262,6 +301,12 @@ public class MugenXRenderer {
         }
 
         private void createWindowSurface(Surface surface) {
+            if (android.os.Build.VERSION.SDK_INT >= 30 && surface != null && surface.isValid()) {
+                try {
+                    float rate = (mTargetFps <= 0) ? 120f : (float) Math.max(60, mTargetFps);
+                    surface.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+                } catch (Throwable ignored) {}
+            }
             int[] surfAttrib = { EGL14.EGL_NONE };
             eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, surface, surfAttrib, 0);
             if (eglSurface != EGL14.EGL_NO_SURFACE) {

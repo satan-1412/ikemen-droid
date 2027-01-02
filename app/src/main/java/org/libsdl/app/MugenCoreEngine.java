@@ -554,13 +554,26 @@ public final class MugenCoreEngine {
                     boolean setRender = false;
                     boolean setBuf = false;
                     boolean inP1Keys = false;
+                    boolean inP2Keys = false;
                     boolean syncedKeys = false;
+
+                    // 保留所有 P1 键 + ESC(SDL 27 / Allegro 59) + Start(SDL 13 / Allegro 67)，禁止 P2 或其它槽位冲突
+                    java.util.Set<Integer> reservedKeys = new java.util.HashSet<>();
+                    int[] p1Codes = isSdlKeymap
+                            ? new int[]{273, 274, 276, 275, 97, 98, 99, 120, 121, 122, 13, 27}
+                            : new int[]{84, 85, 82, 83, 1, 2, 3, 24, 25, 26, 67, 59};
+                    for (int code : p1Codes) reservedKeys.add(code);
+                    int[] p2FallbackPool = isSdlKeymap
+                            ? new int[]{105, 107, 106, 108, 117, 111, 112, 104, 110, 109, 303, 116, 103, 102, 100, 115, 119, 113, 101, 114}
+                            : new int[]{9, 11, 10, 12, 21, 15, 16, 8, 14, 13, 62, 20, 7, 6, 4, 19, 23, 17, 5, 18};
+                    java.util.Set<Integer> usedP2Keys = new java.util.HashSet<>();
 
                     for (int i = 0; i < lines.length; i++) {
                         String line = lines[i];
                         String trimmed = line.trim();
                         if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
                             inP1Keys = trimmed.equalsIgnoreCase("[P1 Keys]");
+                            inP2Keys = trimmed.equalsIgnoreCase("[P2 Keys]");
                             out.append(line);
                         } else if (inP1Keys && trimmed.contains("=")) {
                             int eq = trimmed.indexOf('=');
@@ -601,6 +614,29 @@ public final class MugenCoreEngine {
                             } else {
                                 out.append(line);
                             }
+                        } else if (inP2Keys && trimmed.contains("=") && !trimmed.startsWith(";")) {
+                            int eq = trimmed.indexOf('=');
+                            String rawKey = trimmed.substring(0, eq).trim();
+                            String rawVal = trimmed.substring(eq + 1).trim();
+                            int semi = rawVal.indexOf(';');
+                            if (semi >= 0) rawVal = rawVal.substring(0, semi).trim();
+                            int parsedCode = -1;
+                            try { parsedCode = Integer.parseInt(rawVal); } catch (Throwable ignored) {}
+                            if (parsedCode >= 0 && (reservedKeys.contains(parsedCode) || usedP2Keys.contains(parsedCode))) {
+                                int replacement = 0;
+                                for (int cand : p2FallbackPool) {
+                                    if (!reservedKeys.contains(cand) && !usedP2Keys.contains(cand)) {
+                                        replacement = cand;
+                                        break;
+                                    }
+                                }
+                                usedP2Keys.add(replacement);
+                                out.append(rawKey).append(" = ").append(replacement);
+                                syncedKeys = true;
+                            } else {
+                                if (parsedCode > 0) usedP2Keys.add(parsedCode);
+                                out.append(line);
+                            }
                         } else if (trimmed.startsWith("RenderMode")) {
                             out.append(line);
                             setRender = true;
@@ -608,7 +644,7 @@ public final class MugenCoreEngine {
                             out.append("SpriteDecompressionBufferSize = ").append(bufKB);
                             setBuf = true;
                         } else if (trimmed.startsWith("FullScreen")) {
-                            out.append(line);
+                            out.append("FullScreen = 1");
                         } else if (trimmed.startsWith("VRetrace")) {
                             out.append("VRetrace = 0");
                         } else if (trimmed.startsWith("GameSpeed")) {
@@ -653,6 +689,33 @@ public final class MugenCoreEngine {
     public static final class RuntimeManager {
         private static final String PREF_NAME = "mugen_runtime_prefs";
         private static final String KEY_HIDE_32BIT_WARN = "hide_32bit_warn";
+        private static final String KEY_LOG_MODE = "mugen_log_mode";
+        public static final String LOG_MODE_NONE = "none";
+        public static final String LOG_MODE_ENGINE = "engine";
+        public static final String LOG_MODE_FULL = "full";
+
+        public static String getLogMode(Context ctx) {
+            if (ctx == null) return LOG_MODE_NONE;
+            String m = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                    .getString(KEY_LOG_MODE, LOG_MODE_NONE);
+            if (LOG_MODE_FULL.equals(m) || LOG_MODE_ENGINE.equals(m) || LOG_MODE_NONE.equals(m)) {
+                return m;
+            }
+            return LOG_MODE_NONE;
+        }
+
+        public static void setLogMode(Context ctx, String mode) {
+            if (ctx == null) return;
+            String safe = (LOG_MODE_FULL.equals(mode) || LOG_MODE_ENGINE.equals(mode)) ? mode : LOG_MODE_NONE;
+            ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                    .edit().putString(KEY_LOG_MODE, safe).apply();
+        }
+
+        public static String getLogModeLabel(String mode) {
+            if (LOG_MODE_FULL.equals(mode)) return L("📋 日志模式：完整日志（排查用，可能轻微卡顿）");
+            if (LOG_MODE_ENGINE.equals(mode)) return L("📋 日志模式：引擎日志（仅 MUGEN 日志）");
+            return L("⚡ 日志模式：无日志模式（最流畅，隐藏日志按钮）");
+        }
 
         public static final String RELEASE_BASE_URL =
                 "https://github.com/satan-1412/ikemen-droid/releases/download/mugen-addon-v1/";
@@ -1189,6 +1252,29 @@ public final class MugenCoreEngine {
         LinearLayout.LayoutParams unLp = new LinearLayout.LayoutParams(-1, -2);
         unLp.topMargin = (int) (6 * density);
         envCard.addView(btnUninstall, unLp);
+
+        String initLogMode = RuntimeManager.getLogMode(ctx);
+        final Button btnLogMode = makeBtn(ctx, RuntimeManager.getLogModeLabel(initLogMode), 0xFF1E293B, 0xFF93C5FD, density);
+        LinearLayout.LayoutParams lmLp = new LinearLayout.LayoutParams(-1, -2);
+        lmLp.topMargin = (int) (6 * density);
+        btnLogMode.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String cur = RuntimeManager.getLogMode(ctx);
+                String next;
+                if (RuntimeManager.LOG_MODE_NONE.equals(cur)) {
+                    next = RuntimeManager.LOG_MODE_ENGINE;
+                } else if (RuntimeManager.LOG_MODE_ENGINE.equals(cur)) {
+                    next = RuntimeManager.LOG_MODE_FULL;
+                } else {
+                    next = RuntimeManager.LOG_MODE_NONE;
+                }
+                RuntimeManager.setLogMode(ctx, next);
+                btnLogMode.setText(RuntimeManager.getLogModeLabel(next));
+                Toast.makeText(ctx, RuntimeManager.getLogModeLabel(next), Toast.LENGTH_SHORT).show();
+            }
+        });
+        envCard.addView(btnLogMode, lmLp);
         root.addView(envCard, new LinearLayout.LayoutParams(-1, -2));
 
         // --- 卡片 2：MUGEN 整合包管理与 4GB 补丁工具 ---

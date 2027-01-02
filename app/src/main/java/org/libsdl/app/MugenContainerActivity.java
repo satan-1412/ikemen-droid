@@ -104,6 +104,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
     private volatile String mAudioDiagStatus = "not_started";
     private volatile String mPulseErrTail = "";
     private volatile String mRenderCfgStatus = "not_checked";
+    private volatile String mLogMode = MugenCoreEngine.RuntimeManager.LOG_MODE_NONE;
 
     public static boolean isAliveInstance() {
         MugenContainerActivity act = sActiveInstance;
@@ -193,13 +194,20 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         banBg.setColor(0xCC0F172A);
         banBg.setCornerRadius(16f);
         mStatusBanner.setBackground(banBg);
-        mStatusBanner.setClickable(true);
-        mStatusBanner.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                showLiveDiagnosticDialog();
-            }
-        });
+        mLogMode = MugenCoreEngine.RuntimeManager.getLogMode(this);
+        if (android.os.Build.VERSION.SDK_INT >= 24) {
+            try { getWindow().setSustainedPerformanceMode(true); } catch (Throwable ignored) {}
+        }
+        boolean allowLogUi = !MugenCoreEngine.RuntimeManager.LOG_MODE_NONE.equals(mLogMode);
+        mStatusBanner.setClickable(allowLogUi);
+        if (allowLogUi) {
+            mStatusBanner.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    showLiveDiagnosticDialog();
+                }
+            });
+        }
         FrameLayout.LayoutParams banLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         banLp.topMargin = 18;
         mRootLayout.addView(mStatusBanner, banLp);
@@ -234,7 +242,9 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         }
         mMySessionGen = ++sGlobalSessionGen;
         sActiveInstance = this;
-        setupFloatingLogButton();
+        if (!MugenCoreEngine.RuntimeManager.LOG_MODE_NONE.equals(mLogMode)) {
+            setupFloatingLogButton();
+        }
 
         File initRtDir = MugenCoreEngine.RuntimeManager.getRuntimeDir(this);
         String initShortRt = initRtDir.getAbsolutePath();
@@ -244,7 +254,11 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         }
 
         mXRenderer = new MugenXRenderer(false);
+        mXRenderer.attachContext(getApplicationContext());
+        mXRenderer.setTargetFps(mTargetFps);
         mXServer = new MugenXServer(xW, xH);
+        mXServer.setTargetFps(mTargetFps);
+        mXServer.setFullLoggingEnabled(MugenCoreEngine.RuntimeManager.LOG_MODE_FULL.equals(mLogMode));
         mXServer.setRuntimeContext(initRtDir, initShortRt);
         mXServer.setDirectFrameListener(new MugenXServer.DirectFrameListener() {
             private boolean firstFrameHiddenBanner = false;
@@ -299,23 +313,8 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
     }
 
     private void attachVramProxyIfNeeded() {
-        if ("vortek_vk".equals(mRendererMode)) {
-            Log.i(TAG, "Renderer is Vortek Vulkan; skipping GLES VRAM proxy.");
-            return;
-        }
-        try {
-            boolean is64 = MugenCoreEngine.RuntimeManager.isDevice64Bit();
-            long totalMB = MugenCoreEngine.getTotalMemoryMB(this);
-            String cachePath = new File(getCacheDir(), "mugen_vram_swap").getAbsolutePath();
-            new File(cachePath).mkdirs();
-            SDLActivity.nativeInitVramProxy(is64, totalMB, cachePath);
-            // 自动挂载到 Gladio / VirGL 渲染器动态库（若存在）
-            SDLActivity.nativeAttachRendererLib("libgladiorenderer.so");
-            SDLActivity.nativeAttachRendererLib("libvirglrenderer.so");
-            Log.i(TAG, "Attached gles_vram_proxy v7 to Gladio/VirGL renderer libs.");
-        } catch (Throwable t) {
-            Log.w(TAG, "VRAM proxy attach skipped: " + t.getMessage());
-        }
+        // Xvfb + MugenXRenderer 直传架构仅维护单张帧缓冲纹理，改由 MugenXRenderer 内置 ADPF 性能提示接管调频
+        Log.i(TAG, "Xvfb direct-frame pipeline active; skipping unused Gladio/VirGL VRAM proxy hook.");
     }
 
     private File findFirstExistingFile(File... candidates) {
@@ -351,7 +350,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                     if (read > 0) {
                         String text = new String(rawBytes, 0, read, StandardCharsets.UTF_8);
                         String patched = text.replaceAll("(?im)^\\s*RenderMode\\s*=\\s*[^\\r\\n]*$", "RenderMode = " + targetRender);
-                        patched = patched.replaceAll("(?im)^\\s*FullScreen\\s*=\\s*1\\b[^\\r\\n]*$", "FullScreen = 0");
+                        patched = patched.replaceAll("(?im)^\\s*FullScreen\\s*=\\s*0\\b[^\\r\\n]*$", "FullScreen = 1");
                         if (!patched.equals(text)) {
                             FileOutputStream fos = new FileOutputStream(cfg, false);
                             fos.write(patched.getBytes(StandardCharsets.UTF_8));
@@ -815,6 +814,36 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                     Map<String, String> env = pb.environment();
                     configureContainerEnv(env, rtDir, winePrefix);
 
+                    // 首次运行无 user.reg 时，移除 DISPLAY 静默完成 wineboot --init，避免弹出红酒杯初始化窗口
+                    if (!new File(winePrefix, "user.reg").exists()) {
+                        try {
+                            List<String> bootCmd = new ArrayList<>();
+                            for (int ci = 0; ci < cmd.size() - 1; ci++) {
+                                bootCmd.add(cmd.get(ci));
+                            }
+                            bootCmd.add("wineboot");
+                            bootCmd.add("--init");
+                            ProcessBuilder bootPb = new ProcessBuilder(bootCmd);
+                            bootPb.directory(new File(mGameRoot));
+                            bootPb.redirectErrorStream(true);
+                            Map<String, String> bootEnv = bootPb.environment();
+                            bootEnv.putAll(env);
+                            bootEnv.remove("DISPLAY");
+                            bootEnv.put("WINEDEBUG", "-all");
+                            Process bootProc = bootPb.start();
+                            try {
+                                java.io.InputStream bis = bootProc.getInputStream();
+                                byte[] sink = new byte[2048];
+                                while (bis.read(sink) != -1) { /* discard */ }
+                            } catch (Throwable ignored) {}
+                            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                                bootProc.waitFor(15, java.util.concurrent.TimeUnit.SECONDS);
+                            } else {
+                                bootProc.waitFor();
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+
                     final Process proc = pb.start();
                     mContainerProcess = proc;
                     mKeyPipeOut = proc.getOutputStream();
@@ -827,22 +856,41 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
                                 mStatusBanner.setVisibility(View.GONE);
                                 return;
                             }
-                            mStatusBanner.setText(MugenCoreEngine.L("🚀 MUGEN 初始化中(点此看日志)... ") + mXServer.getLiveStatusText());
+                            String bannerPrefix = MugenCoreEngine.RuntimeManager.LOG_MODE_NONE.equals(mLogMode)
+                                    ? MugenCoreEngine.L("🚀 MUGEN 启动中... ")
+                                    : MugenCoreEngine.L("🚀 MUGEN 初始化中(点此看日志)... ");
+                            mStatusBanner.setText(bannerPrefix + mXServer.getLiveStatusText());
                             mUiHandler.postDelayed(this, 1000L);
                         }
                     }, 1000L);
 
                     File logFile = new File(getCacheDir(), "mugen_runtime.log");
                     mLiveLogFile = logFile;
-                    FileOutputStream logFos = new FileOutputStream(logFile, false);
-                    BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
-                    String line;
-                    while ((line = br.readLine()) != null) {
-                        logFos.write((line + "\n").getBytes(StandardCharsets.UTF_8));
-                        logFos.flush();
+                    if (MugenCoreEngine.RuntimeManager.LOG_MODE_FULL.equals(mLogMode)) {
+                        java.io.BufferedOutputStream logBos = new java.io.BufferedOutputStream(
+                                new FileOutputStream(logFile, false), 16384);
+                        BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
+                        String line;
+                        int pendingLines = 0;
+                        long lastFlushMs = System.currentTimeMillis();
+                        while ((line = br.readLine()) != null) {
+                            logBos.write((line + "\n").getBytes(StandardCharsets.UTF_8));
+                            pendingLines++;
+                            long nowMs = System.currentTimeMillis();
+                            if (pendingLines >= 64 || nowMs - lastFlushMs >= 500L) {
+                                logBos.flush();
+                                pendingLines = 0;
+                                lastFlushMs = nowMs;
+                            }
+                        }
+                        logBos.flush();
+                        logBos.close();
+                    } else {
+                        // 无日志 / 引擎日志模式：原始字节流直接丢弃，零字符串分配、零磁盘写入
+                        java.io.InputStream is = proc.getInputStream();
+                        byte[] discardBuf = new byte[4096];
+                        while (is.read(discardBuf) != -1) { /* discard */ }
                     }
-                    logFos.flush();
-                    logFos.close();
 
                     final int exitCode = proc.waitFor();
                     Log.i(TAG, "MUGEN container exited with code " + exitCode);
@@ -1031,7 +1079,21 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
     }
 
     private String buildFullHistoryReport(int curExitCode) {
+        if (MugenCoreEngine.RuntimeManager.LOG_MODE_NONE.equals(mLogMode)) {
+            return MugenCoreEngine.L("当前为无日志模式（已关闭日志采集以获得最高帧率）。\n");
+        }
         StringBuilder sb = new StringBuilder();
+        if (MugenCoreEngine.RuntimeManager.LOG_MODE_ENGINE.equals(mLogMode)) {
+            sb.append("=== MUGEN ENGINE LOG (mugen.log) ===\n");
+            sb.append("EXE: ").append(mExePath).append(" | Renderer: ").append(mRendererMode)
+              .append(" [").append(mRenderCfgStatus).append("] | ExitCode: ").append(curExitCode).append("\n\n");
+            if (mGameRoot != null && !mGameRoot.isEmpty()) {
+                sb.append(readFullTextFile(new File(mGameRoot, "mugen.log"), 512 * 1024));
+            } else {
+                sb.append("(mugen.log not found)\n");
+            }
+            return sb.toString();
+        }
         sb.append("=== CURRENT LIVE STATE ===\n");
         sb.append("EXE: ").append(mExePath).append(" | Renderer: ").append(mRendererMode)
           .append(" [").append(mRenderCfgStatus).append("]")
@@ -1296,13 +1358,16 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             env.put("WINESERVER", wineServerElf.getAbsolutePath());
         }
         env.put("WINEDLLPATH", is64 ? (rt + "/opt/wine/lib/wine") : (rt + "/wine/lib/wine"));
-        env.put("WINEDEBUG", "-all,err+module,err+process,err+exec,err+wow,err+ntdll,+x11drv,+bitblt,+win,err+ddraw,err+d3d,err+wgl,err+gdi,warn+gdi,warn+pulse,err+pulse,fixme+pulse,err+mmdevapi,warn+mmdevapi,err+dsound,err+winmm");
+        boolean fullLog = MugenCoreEngine.RuntimeManager.LOG_MODE_FULL.equals(mLogMode);
+        env.put("WINEDEBUG", fullLog
+                ? "-all,err+module,err+process,err+exec,err+wow,err+ntdll,+x11drv,+bitblt,+win,err+ddraw,err+d3d,err+wgl,err+gdi,warn+gdi,warn+pulse,err+pulse,fixme+pulse,err+mmdevapi,warn+mmdevapi,err+dsound,err+winmm"
+                : "-all");
         env.put("WINEDLLOVERRIDES", isDirectxDdrawMode()
-                ? "mscoree,mshtml=;ddraw=n,b"
-                : "mscoree,mshtml=");
+                ? "mscoree,mshtml=;winemenubuilder.exe=d;ddraw=n,b"
+                : "mscoree,mshtml=;winemenubuilder.exe=d");
         env.put("SDL_AUDIODRIVER", "dsound");
         env.put("PULSE_SERVER", "tcp:127.0.0.1:" + mPulseNativePort);
-        env.put("PULSE_LATENCY_MSEC", "30");
+        env.put("PULSE_LATENCY_MSEC", "90");
         env.put("LC_ALL", mCjkLocale != null ? mCjkLocale : "zh_CN.UTF-8");
         env.put("LANG", mCjkLocale != null ? mCjkLocale : "zh_CN.UTF-8");
         String shortRt = rt;
@@ -1333,34 +1398,36 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         env.put("LIBGL_ALWAYS_INDIRECT", "0");
         env.put("GALLIUM_DRIVER", "llvmpipe");
         env.put("__GLX_VENDOR_LIBRARY_NAME", "mesa");
-        env.put("MESA_GL_VERSION_OVERRIDE", "3.3");
+        env.put("LP_NUM_THREADS", "4");
+        env.put("MESA_NO_ERROR", "1");
+        env.put("LP_PERF", "no_mipmap,no_brilinear");
         env.put("PATH", (is64 ? (rt + "/opt/wine/bin:") : (rt + "/wine/bin:"))
                 + rt + "/usr/local/bin:" + rt + "/usr/bin:" + rt + "/bin:/system/bin");
         env.put("MUGEN_RENDERER", mRendererMode != null ? mRendererMode : "gladio_vram");
         env.put("MUGEN_GAME_ROOT", mGameRoot != null ? mGameRoot : "");
 
-        // Box64 / Box86 兼顾稳定性与低延迟调优（WoW64/32位转译保持 STRONGMEM=1 防随机崩）
+        // Box64 / Box86 高性能转译调优（兼容模式自动回退 STRONGMEM=1 + BIGBLOCK=0）
         boolean perf = !"compatibility".equals(mBoxPreset);
         env.put("BOX64_DYNAREC", "1");
         env.put("BOX64_DYNACACHE", "0");
         env.put("BOX64_DYNAREC_NOHOSTEXT", "lrcpc2");
-        env.put("BOX64_DYNAREC_BIGBLOCK", perf ? "1" : "0");
-        env.put("BOX64_DYNAREC_STRONGMEM", "1");
+        env.put("BOX64_DYNAREC_BIGBLOCK", perf ? "3" : "0");
+        env.put("BOX64_DYNAREC_STRONGMEM", perf ? "0" : "1");
         env.put("BOX64_DYNAREC_FASTNAN", "1");
         env.put("BOX64_DYNAREC_FASTROUND", "1");
         env.put("BOX64_DYNAREC_SAFEFLAGS", "1");
         env.put("BOX64_DYNAREC_CALLRET", "1");
-        env.put("BOX64_DYNAREC_WAIT", "1");
-        env.put("BOX64_NOBANNER", "0");
-        env.put("BOX64_LOG", "1");
-        env.put("BOX64_DLSYM_ERROR", "1");
-        env.put("BOX64_SHOWSEGV", "1");
+        env.put("BOX64_DYNAREC_WAIT", perf ? "0" : "1");
+        env.put("BOX64_NOBANNER", fullLog ? "0" : "1");
+        env.put("BOX64_LOG", fullLog ? "1" : "0");
+        env.put("BOX64_DLSYM_ERROR", fullLog ? "1" : "0");
+        env.put("BOX64_SHOWSEGV", fullLog ? "1" : "0");
         env.put("BOX86_DYNAREC", "1");
-        env.put("BOX86_DYNAREC_STRONGMEM", "1");
+        env.put("BOX86_DYNAREC_STRONGMEM", perf ? "0" : "1");
         env.put("BOX86_DYNAREC_FASTNAN", "1");
         env.put("BOX86_DYNAREC_FASTROUND", "1");
-        env.put("BOX86_NOBANNER", "0");
-        env.put("BOX86_LOG", "1");
+        env.put("BOX86_NOBANNER", fullLog ? "0" : "1");
+        env.put("BOX86_LOG", fullLog ? "1" : "0");
         env.put("vblank_mode", "0");
     }
 

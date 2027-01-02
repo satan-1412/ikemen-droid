@@ -91,9 +91,35 @@ public class MugenXServer {
     private final int[] mKeycodeToKeysym = new int[256];
     private final Map<Integer, Integer> mKeysymToKeycode = new HashMap<>();
 
-    // 后台按键事件发送线程（彻底避免 UI 线程直接写 TCP Socket 触发 NetworkOnMainThreadException 闪退）
+    // 后台按键事件发送线程（提升至 URGENT_DISPLAY 优先级以压低出招输入延迟）
     private final java.util.concurrent.ExecutorService mKeyEventExecutor =
-            java.util.concurrent.Executors.newSingleThreadExecutor();
+            java.util.concurrent.Executors.newSingleThreadExecutor(new java.util.concurrent.ThreadFactory() {
+                @Override
+                public Thread newThread(final Runnable r) {
+                    Thread t = new Thread(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY);
+                            } catch (Throwable ignored) {}
+                            r.run();
+                        }
+                    }, "MugenKeyDispatch");
+                    t.setPriority(Thread.MAX_PRIORITY);
+                    return t;
+                }
+            });
+
+    private volatile boolean mFullLogging = false;
+    private volatile int mTargetFps = 60;
+
+    public void setFullLoggingEnabled(boolean enabled) {
+        mFullLogging = enabled;
+    }
+
+    public void setTargetFps(int fps) {
+        mTargetFps = fps;
+    }
 
     // 诊断日志环形缓冲（mXvfbDiagLog 专门置顶保存原生 Xvfb 输出，避免被后续 X11 客户端连接刷掉）
     private final List<String> mDiagLog = new ArrayList<>();
@@ -603,8 +629,14 @@ public class MugenXServer {
             long lastProbeMs = 0L;
             int probeCount = 0;
 
+            try {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY);
+            } catch (Throwable ignored) {}
+            int fpsCfg = mTargetFps;
+            final long targetFrameNs = (fpsCfg <= 0) ? 0L : (1_000_000_000L / Math.max(30, fpsCfg));
+            long nextFrameNs = System.nanoTime() + targetFrameNs;
+
             while (mRunning.get()) {
-                long frameStart = System.nanoTime();
                 if (!sawNonBlack) {
                     for (int pos = 0; pos + 3 < totalBytes; pos += sampleStep) {
                         int b = mapped.get(pos) & 0xFF;
@@ -612,16 +644,20 @@ public class MugenXServer {
                         int r = mapped.get(pos + 2) & 0xFF;
                         if ((r | g | b) != 0) {
                             sawNonBlack = true;
-                            logDiag("Xvfb first non-black frame detected!");
-                            probeAndFixXvfbWindows(0);
+                            if (mFullLogging) {
+                                logDiag("Xvfb first non-black frame detected!");
+                                probeAndFixXvfbWindows(0);
+                            }
                             break;
                         }
                     }
-                    long nowMs = System.currentTimeMillis();
-                    if (!sawNonBlack && nowMs - lastProbeMs >= 2000L) {
-                        lastProbeMs = nowMs;
-                        probeCount++;
-                        probeAndFixXvfbWindows(probeCount);
+                    if (!sawNonBlack && mFullLogging) {
+                        long nowMs = System.currentTimeMillis();
+                        if (nowMs - lastProbeMs >= 2000L) {
+                            lastProbeMs = nowMs;
+                            probeCount++;
+                            probeAndFixXvfbWindows(probeCount);
+                        }
                     }
                 }
                 if (sawNonBlack) {
@@ -631,10 +667,19 @@ public class MugenXServer {
                 if (dfl != null) {
                     dfl.onDirectFrameUpdated(mapped, width, height);
                 }
-                long elapsedMs = (System.nanoTime() - frameStart) / 1_000_000L;
-                long sleepMs = 16L - elapsedMs;
-                if (sleepMs > 1L) {
-                    try { Thread.sleep(sleepMs); } catch (InterruptedException ignored) { break; }
+                if (targetFrameNs > 0L) {
+                    long nowNs = System.nanoTime();
+                    long remainNs = nextFrameNs - nowNs;
+                    if (remainNs > 500_000L) {
+                        java.util.concurrent.locks.LockSupport.parkNanos(remainNs);
+                    }
+                    nextFrameNs += targetFrameNs;
+                    if (System.nanoTime() - nextFrameNs > targetFrameNs * 2L) {
+                        nextFrameNs = System.nanoTime() + targetFrameNs;
+                    }
+                } else {
+                    // 不限帧模式：极短让出防空转吃满单核
+                    java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L);
                 }
             }
         } catch (Throwable t) {
