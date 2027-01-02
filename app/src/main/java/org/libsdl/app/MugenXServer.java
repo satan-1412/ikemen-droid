@@ -472,7 +472,11 @@ public class MugenXServer {
 
             final Process proc = pb.start();
             mXvfbProcess = proc;
-            logDiag("Starting native Xvfb :" + mDisplayNumber + " (" + mScreenWidth + "x" + mScreenHeight + "x24)");
+            logDiag("Starting native Xvfb :" + mDisplayNumber + " (" + mScreenWidth + "x" + mScreenHeight + "x24) ext=" + (hasMesaDri ? "+GLX" : "-GLX") + " -MIT-SHM -Composite");
+            logDiag("Xvfb X11 libs: arm64_x11=" + new File(mRuntimeDir, "usr/lib/libX11.so.6").length()
+                    + " arm64_xext=" + new File(mRuntimeDir, "usr/lib/libXext.so.6").length()
+                    + " x64_x11=" + new File(mRuntimeDir, "usr/lib/x86_64-linux-gnu/libX11.so.6").length()
+                    + " x64_xext=" + new File(mRuntimeDir, "usr/lib/x86_64-linux-gnu/libXext.so.6").length());
 
             mXvfbLogThread = new Thread(new Runnable() {
                 @Override
