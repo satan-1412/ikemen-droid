@@ -425,6 +425,8 @@ jobs:
           #include <stdio.h>
           #include <stdlib.h>
           #include <string.h>
+          #include <sys/ipc.h>
+          #include <sys/shm.h>
           #include <sys/socket.h>
           #include <sys/stat.h>
           #include <sys/syscall.h>
@@ -507,6 +509,14 @@ jobs:
           static void *get_next_sym(const char *name) {
               resolve_real_dlsym();
               return real_dlsym_fn ? real_dlsym_fn(RTLD_NEXT, name) : NULL;
+          }
+
+          /* 拆除 Winlator 补丁版 glibc (android_sysvshm.c) 中未判空 getenv("ANDROID_SYSVSHM_SERVER") 导致的 strncpy(NULL) SIGSEGV */
+          __attribute__((constructor))
+          static void mugen_init_safe_env(void) {
+              if (!getenv("ANDROID_SYSVSHM_SERVER")) {
+                  setenv("ANDROID_SYSVSHM_SERVER", "", 0);
+              }
           }
 
           static const char *get_new_prefix(void) {
@@ -1206,6 +1216,31 @@ jobs:
               return real_syscall_fn(number, a1, a2, a3, a4, a5, a6);
           }
 
+          /* 拦截 SysV SHM，防止任何组件误触 Winlator glibc 补丁里的 android_sysvshm socket/NULL 崩溃 */
+          int shmget(key_t key, size_t size, int shmflg) {
+              (void)key; (void)size; (void)shmflg;
+              errno = ENOSYS;
+              return -1;
+          }
+
+          void *shmat(int shmid, const void *shmaddr, int shmflg) {
+              (void)shmid; (void)shmaddr; (void)shmflg;
+              errno = ENOSYS;
+              return (void *)-1;
+          }
+
+          int shmdt(const void *shmaddr) {
+              (void)shmaddr;
+              errno = ENOSYS;
+              return -1;
+          }
+
+          int shmctl(int shmid, int cmd, struct shmid_ds *buf) {
+              (void)shmid; (void)cmd; (void)buf;
+              errno = ENOSYS;
+              return -1;
+          }
+
           /* Android 无 SysV 共享内存且 TCP Xvfb 禁用 MIT-SHM；拦截 XShm* 避免 Box64 包装原生 libXext.so.6 时在 XShmCreateImage 触发 SIGSEGV，让 Wine 干净回退到 XCreateImage/XPutImage */
           int XShmQueryExtension(void *dpy) {
               (void)dpy;
@@ -1304,6 +1339,10 @@ jobs:
                   if (strcmp(symbol, "XShmCreateImage") == 0) return (void *)XShmCreateImage;
                   if (strcmp(symbol, "XShmAttach") == 0) return (void *)XShmAttach;
                   if (strcmp(symbol, "XShmDetach") == 0) return (void *)XShmDetach;
+                  if (strcmp(symbol, "shmget") == 0) return (void *)shmget;
+                  if (strcmp(symbol, "shmat") == 0) return (void *)shmat;
+                  if (strcmp(symbol, "shmdt") == 0) return (void *)shmdt;
+                  if (strcmp(symbol, "shmctl") == 0) return (void *)shmctl;
               }
               return real_dlsym_fn ? real_dlsym_fn(handle, symbol) : NULL;
           }
@@ -1392,6 +1431,88 @@ jobs:
           strip --strip-unneeded "$WINE_ROOT/bin/wine" "$WINE_ROOT/bin/wine64" "$WINE_ROOT/bin/wineserver" 2>/dev/null || true
           find "$WINE_ROOT/lib/wine" -type f -name "*.so" -exec strip --strip-unneeded {} + 2>/dev/null || true
 
+          # 用代理版 libXext.so.6 直接物理替换 XShm*（保留原库为 libXext_real.so.6 透传其他全部 Xext 函数）
+          # 彻底解决 Box64/Wine 10.0 在 X11DRV_CreateWindowSurface -> XShmCreateImage 绕过 LD_PRELOAD 触发 SIGSEGV 的问题
+          echo "==> Building ARM64 no-SHM proxy libXext.so.6..."
+          cat << 'XEXTEOF' > work/libxext_noshm.c
+          #include <stddef.h>
+
+          int XShmQueryExtension(void *dpy) {
+              (void)dpy;
+              return 0;
+          }
+
+          int XShmQueryVersion(void *dpy, int *major, int *minor, int *pixmaps) {
+              (void)dpy;
+              if (major) *major = 0;
+              if (minor) *minor = 0;
+              if (pixmaps) *pixmaps = 0;
+              return 0;
+          }
+
+          void *XShmCreateImage(void *dpy, void *visual, unsigned int depth, int format,
+                                char *data, void *shminfo, unsigned int width, unsigned int height) {
+              (void)dpy; (void)visual; (void)depth; (void)format;
+              (void)data; (void)shminfo; (void)width; (void)height;
+              return NULL;
+          }
+
+          int XShmAttach(void *dpy, void *shminfo) {
+              (void)dpy; (void)shminfo;
+              return 0;
+          }
+
+          int XShmDetach(void *dpy, void *shminfo) {
+              (void)dpy; (void)shminfo;
+              return 0;
+          }
+
+          int XShmPutImage(void *dpy, unsigned long d, void *gc, void *image,
+                           int src_x, int src_y, int dst_x, int dst_y,
+                           unsigned int src_width, unsigned int src_height, int send_event) {
+              (void)dpy; (void)d; (void)gc; (void)image;
+              (void)src_x; (void)src_y; (void)dst_x; (void)dst_y;
+              (void)src_width; (void)src_height; (void)send_event;
+              return 0;
+          }
+
+          int XShmGetImage(void *dpy, unsigned long d, void *image, int x, int y, unsigned long plane_mask) {
+              (void)dpy; (void)d; (void)image; (void)x; (void)y; (void)plane_mask;
+              return 0;
+          }
+
+          unsigned long XShmCreatePixmap(void *dpy, unsigned long d, char *data, void *shminfo,
+                                         unsigned int width, unsigned int height, unsigned int depth) {
+              (void)dpy; (void)d; (void)data; (void)shminfo;
+              (void)width; (void)height; (void)depth;
+              return 0;
+          }
+
+          int XShmPixmapFormat(void *dpy) {
+              (void)dpy;
+              return 0;
+          }
+
+          int XShmGetEventBase(void *dpy) {
+              (void)dpy;
+              return 0;
+          }
+          XEXTEOF
+          if [[ -e "$STAGE/usr/lib/xvfb/libXext.so.6" ]]; then
+            REAL_XEXT=$(readlink -f "$STAGE/usr/lib/xvfb/libXext.so.6")
+            cp -f "$REAL_XEXT" "$STAGE/usr/lib/xvfb/libXext_real.so.6"
+            rm -f "$STAGE/usr/lib/xvfb/libXext.so.6"*
+            patchelf --set-soname libXext_real.so.6 "$STAGE/usr/lib/xvfb/libXext_real.so.6"
+            aarch64-linux-gnu-gcc -shared -fPIC -O2 -Wall \
+              -Wl,-soname,libXext.so.6 \
+              -Wl,--no-as-needed -L"$STAGE/usr/lib/xvfb" -l:libXext_real.so.6 \
+              -Wl,-rpath,'$ORIGIN' \
+              work/libxext_noshm.c -o "$STAGE/usr/lib/xvfb/libXext.so.6"
+            ln -sf libXext.so.6 "$STAGE/usr/lib/xvfb/libXext.so"
+            chmod 0755 "$STAGE/usr/lib/xvfb/libXext.so.6" "$STAGE/usr/lib/xvfb/libXext_real.so.6"
+            aarch64-linux-gnu-readelf -d "$STAGE/usr/lib/xvfb/libXext.so.6" | grep -E 'SONAME|NEEDED|RPATH|RUNPATH'
+          fi
+
           # 基于 ELF DT_NEEDED 传递闭包精准裁剪 $STAGE/usr/lib/xvfb/（零缺库前提下砍掉全部冗余间接依赖）
           echo "==> Pruning unused shared libraries in $STAGE/usr/lib/xvfb via ELF DT_NEEDED closure..."
           python3 - "$STAGE" "aarch64-linux-gnu-readelf" << 'PYEOF'
@@ -1426,7 +1547,7 @@ jobs:
           # Wine / Box64 / Mesa 运行期 dlopen 白名单前缀（不出现在静态 NEEDED 但运行期动态加载）
           dlopen_prefixes = (
               "libGL.so", "libGLX.so", "libGLX_mesa.so", "libGLdispatch.so", "libGLU.so", "libglapi.so",
-              "libX11.so", "libX11-xcb.so", "libXext.so", "libXrender.so", "libXrandr.so",
+              "libX11.so", "libX11-xcb.so", "libXext.so", "libXext_real.so", "libXrender.so", "libXrandr.so",
               "libXfixes.so", "libXcursor.so", "libXi.so", "libXcomposite.so", "libXdamage.so",
               "libXinerama.so", "libXxf86vm.so", "libxcb", "libXau.so", "libXdmcp.so",
               "libfreetype.so", "libfontconfig.so", "libexpat.so", "libpng", "libbz2.so", "libbrotli",
@@ -1945,6 +2066,22 @@ jobs:
           find "$STAGE32/wine/lib/wine" -type f -name "*.so" -exec strip --strip-unneeded {} + 2>/dev/null || true
 
           # 同款 ELF DT_NEEDED 传递闭包裁剪 $STAGE32/usr/lib/xvfb/
+          echo "==> Building ARM32 no-SHM proxy libXext.so.6..."
+          if [[ -e "$STAGE32/usr/lib/xvfb/libXext.so.6" ]]; then
+            REAL_XEXT32=$(readlink -f "$STAGE32/usr/lib/xvfb/libXext.so.6")
+            cp -f "$REAL_XEXT32" "$STAGE32/usr/lib/xvfb/libXext_real.so.6"
+            rm -f "$STAGE32/usr/lib/xvfb/libXext.so.6"*
+            patchelf --set-soname libXext_real.so.6 "$STAGE32/usr/lib/xvfb/libXext_real.so.6"
+            arm-linux-gnueabihf-gcc -shared -fPIC -O2 -Wall -std=gnu11 \
+              -Wl,-soname,libXext.so.6 \
+              -Wl,--no-as-needed -L"$STAGE32/usr/lib/xvfb" -l:libXext_real.so.6 \
+              -Wl,-rpath,'$ORIGIN' \
+              work/libxext_noshm.c -o "$STAGE32/usr/lib/xvfb/libXext.so.6"
+            ln -sf libXext.so.6 "$STAGE32/usr/lib/xvfb/libXext.so"
+            chmod 0755 "$STAGE32/usr/lib/xvfb/libXext.so.6" "$STAGE32/usr/lib/xvfb/libXext_real.so.6"
+            arm-linux-gnueabihf-readelf -d "$STAGE32/usr/lib/xvfb/libXext.so.6" | grep -E 'SONAME|NEEDED|RPATH|RUNPATH'
+          fi
+
           echo "==> Pruning unused shared libraries in $STAGE32/usr/lib/xvfb via ELF DT_NEEDED closure..."
           python3 - "$STAGE32" "arm-linux-gnueabihf-readelf" << 'PYEOF'
           import os, re, subprocess, sys
@@ -1976,7 +2113,7 @@ jobs:
 
           dlopen_prefixes = (
               "libGL.so", "libGLX.so", "libGLX_mesa.so", "libGLdispatch.so", "libGLU.so", "libglapi.so",
-              "libX11.so", "libX11-xcb.so", "libXext.so", "libXrender.so", "libXrandr.so",
+              "libX11.so", "libX11-xcb.so", "libXext.so", "libXext_real.so", "libXrender.so", "libXrandr.so",
               "libXfixes.so", "libXcursor.so", "libXi.so", "libXcomposite.so", "libXdamage.so",
               "libXinerama.so", "libXxf86vm.so", "libxcb", "libXau.so", "libXdmcp.so",
               "libfreetype.so", "libfontconfig.so", "libexpat.so", "libpng", "libbz2.so", "libbrotli",
