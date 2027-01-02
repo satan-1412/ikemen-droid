@@ -1296,10 +1296,11 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
             env.put("WINESERVER", wineServerElf.getAbsolutePath());
         }
         env.put("WINEDLLPATH", is64 ? (rt + "/opt/wine/lib/wine") : (rt + "/wine/lib/wine"));
-        env.put("WINEDEBUG", "-all,err+module,err+process,err+exec,err+wow,err+ntdll,trace+loaddll,trace+x11drv,trace+win,err+ddraw,err+d3d,err+wgl,err+gdi,trace+pulse,trace+mmdevapi,trace+dsound,trace+winmm");
+        env.put("WINEDEBUG", "-all,err+module,err+process,err+exec,err+wow,err+ntdll,trace+loaddll,+x11drv,+win,err+ddraw,err+d3d,err+wgl,err+gdi,+pulse,+mmdevapi,+dsound,+winmm");
         env.put("WINEDLLOVERRIDES", isDirectxDdrawMode()
                 ? "mscoree,mshtml=;ddraw=n,b"
                 : "mscoree,mshtml=");
+        env.put("SDL_AUDIODRIVER", "waveout");
         env.put("PULSE_SERVER", "tcp:127.0.0.1:" + mPulseNativePort);
         env.put("PULSE_LATENCY_MSEC", "30");
         env.put("LC_ALL", mCjkLocale != null ? mCjkLocale : "zh_CN.UTF-8");
