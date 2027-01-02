@@ -1300,7 +1300,7 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         env.put("WINEDLLOVERRIDES", isDirectxDdrawMode()
                 ? "mscoree,mshtml=;ddraw=n,b"
                 : "mscoree,mshtml=");
-        env.put("SDL_AUDIODRIVER", "waveout");
+        env.put("SDL_AUDIODRIVER", "dsound");
         env.put("PULSE_SERVER", "tcp:127.0.0.1:" + mPulseNativePort);
         env.put("PULSE_LATENCY_MSEC", "30");
         env.put("LC_ALL", mCjkLocale != null ? mCjkLocale : "zh_CN.UTF-8");
@@ -1353,6 +1353,8 @@ public class MugenContainerActivity extends Activity implements MugenCoreEngine.
         env.put("BOX64_DYNAREC_WAIT", "1");
         env.put("BOX64_NOBANNER", "0");
         env.put("BOX64_LOG", "1");
+        env.put("BOX64_DLSYM_ERROR", "1");
+        env.put("BOX64_SHOWSEGV", "1");
         env.put("BOX86_DYNAREC", "1");
         env.put("BOX86_DYNAREC_STRONGMEM", "1");
         env.put("BOX86_DYNAREC_FASTNAN", "1");
