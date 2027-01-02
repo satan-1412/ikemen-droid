@@ -1206,6 +1206,37 @@ jobs:
               return real_syscall_fn(number, a1, a2, a3, a4, a5, a6);
           }
 
+          /* Android 无 SysV 共享内存且 TCP Xvfb 禁用 MIT-SHM；拦截 XShm* 避免 Box64 包装原生 libXext.so.6 时在 XShmCreateImage 触发 SIGSEGV，让 Wine 干净回退到 XCreateImage/XPutImage */
+          int XShmQueryExtension(void *dpy) {
+              (void)dpy;
+              return 0;
+          }
+
+          int XShmQueryVersion(void *dpy, int *major, int *minor, int *pixmaps) {
+              (void)dpy;
+              if (major) *major = 0;
+              if (minor) *minor = 0;
+              if (pixmaps) *pixmaps = 0;
+              return 0;
+          }
+
+          void *XShmCreateImage(void *dpy, void *visual, unsigned int depth, int format,
+                                char *data, void *shminfo, unsigned int width, unsigned int height) {
+              (void)dpy; (void)visual; (void)depth; (void)format;
+              (void)data; (void)shminfo; (void)width; (void)height;
+              return NULL;
+          }
+
+          int XShmAttach(void *dpy, void *shminfo) {
+              (void)dpy; (void)shminfo;
+              return 0;
+          }
+
+          int XShmDetach(void *dpy, void *shminfo) {
+              (void)dpy; (void)shminfo;
+              return 0;
+          }
+
           void *dlsym(void *handle, const char *symbol) {
               resolve_real_dlsym();
               if (handle != RTLD_NEXT) {
@@ -1268,6 +1299,11 @@ jobs:
                   if (strcmp(symbol, "realpath") == 0) return (void *)realpath;
                   if (strcmp(symbol, "__realpath_chk") == 0) return (void *)__realpath_chk;
                   if (strcmp(symbol, "syscall") == 0) return (void *)syscall;
+                  if (strcmp(symbol, "XShmQueryExtension") == 0) return (void *)XShmQueryExtension;
+                  if (strcmp(symbol, "XShmQueryVersion") == 0) return (void *)XShmQueryVersion;
+                  if (strcmp(symbol, "XShmCreateImage") == 0) return (void *)XShmCreateImage;
+                  if (strcmp(symbol, "XShmAttach") == 0) return (void *)XShmAttach;
+                  if (strcmp(symbol, "XShmDetach") == 0) return (void *)XShmDetach;
               }
               return real_dlsym_fn ? real_dlsym_fn(handle, symbol) : NULL;
           }
